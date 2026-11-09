@@ -9,6 +9,8 @@ import pytest
 import torch
 
 from vllm.utils.host_memory_lock import (
+    _DEFERRED_BIG_BUFFERS,
+    host_mlock_budget_bytes,
     iter_writable_shared_mappings,
     maybe_mlock_pinned_host_buffer,
     mlock_range,
@@ -19,6 +21,13 @@ pytestmark = pytest.mark.skipif(
     not hasattr(torch, "cuda") or not torch.cuda.is_available(),
     reason="pinned host memory needs an accelerator",
 )
+
+
+@pytest.fixture(autouse=True)
+def _clear_deferred_buffers():
+    _DEFERRED_BIG_BUFFERS.clear()
+    yield
+    _DEFERRED_BIG_BUFFERS.clear()
 
 
 def _vmflags_for(ptr: int) -> str:
@@ -89,3 +98,120 @@ def test_mlock_private_mappings_locks_plain_host_tensor():
     assert failed == 0
     assert locked >= tensor.nbytes
     assert " lo " in _vmflags_for(ptr)
+
+
+GIB = 2**30
+
+
+def test_host_mlock_budget_bytes_explicit_env(monkeypatch):
+    from vllm import envs
+
+    monkeypatch.setattr(envs, "VLLM_ROCM_MLOCK_HOST_MAX_GB", 2.0)
+    assert host_mlock_budget_bytes() == 2 * GIB
+
+
+def test_host_mlock_budget_bytes_auto(monkeypatch):
+    from vllm import envs
+    from vllm.utils import host_memory_lock as hml
+
+    monkeypatch.setattr(envs, "VLLM_ROCM_MLOCK_HOST_MAX_GB", 0.0)
+    monkeypatch.setattr(hml, "_memavailable_bytes", lambda: 100 * GIB)
+    assert host_mlock_budget_bytes() == 8 * GIB  # capped at 8 GiB
+    monkeypatch.setattr(hml, "_memavailable_bytes", lambda: 12 * GIB)
+    assert host_mlock_budget_bytes() == int(12 * GIB * 0.4)
+    monkeypatch.setattr(hml, "_memavailable_bytes", lambda: None)
+    assert host_mlock_budget_bytes() == 8 * GIB
+
+
+def test_mlock_shared_mappings_respects_budget(monkeypatch):
+    from vllm.utils import host_memory_lock as hml
+
+    calls: list[tuple] = []
+    fake_mappings = [
+        (0x1000, 0x1000 + 2 * GIB, "big"),
+        (0x9000, 0x9000 + 3 * GIB, "bigger"),
+    ]
+    monkeypatch.setattr(
+        hml, "iter_writable_shared_mappings", lambda: fake_mappings
+    )
+    monkeypatch.setattr(
+        hml, "mlock_range", lambda *a, **k: calls.append((a, k)) or None
+    )
+
+    locked, failed = mlock_shared_mappings(max_bytes=4 * GIB)
+
+    assert locked == 2 * GIB
+    assert failed == 0
+    assert calls == [((0x1000, 2 * GIB), {"onfault": True})]  # second one skipped
+
+
+def test_maybe_mlock_defers_big_buffer(monkeypatch):
+    from vllm.utils import host_memory_lock as hml
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        hml, "mlock_range", lambda *a, **k: calls.append(a) or None
+    )
+    monkeypatch.setattr(hml, "_DEFER_BIG_BYTES", 1 << 10)
+    monkeypatch.setattr(hml, "iter_writable_shared_mappings", lambda: [])
+    tensor = torch.empty(1 << 20, dtype=torch.uint8, device="cpu", pin_memory=True)
+
+    maybe_mlock_pinned_host_buffer(tensor)
+    assert calls == []  # not locked at allocation time
+    expected = (tensor.data_ptr(), tensor.nbytes, "pinned host buffer")
+    assert len(_DEFERRED_BIG_BUFFERS) == 1
+    assert _DEFERRED_BIG_BUFFERS[0] == expected
+
+    locked, failed = mlock_shared_mappings(
+        max_bytes=1 << 30, include_deferred=True
+    )
+    assert calls == [(tensor.data_ptr(), tensor.nbytes)]  # drained, plain mlock
+    assert locked == tensor.nbytes
+    assert failed == 0
+    assert _DEFERRED_BIG_BUFFERS == []
+
+
+def test_maybe_mlock_deferred_budget_exhausted_leaves_unlocked(monkeypatch):
+    from vllm.utils import host_memory_lock as hml
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        hml, "mlock_range", lambda *a, **k: calls.append(a) or None
+    )
+    monkeypatch.setattr(hml, "_DEFER_BIG_BYTES", 1 << 10)
+    tensor = torch.empty(1 << 20, dtype=torch.uint8, device="cpu", pin_memory=True)
+
+    maybe_mlock_pinned_host_buffer(tensor)
+    locked, failed = mlock_shared_mappings(max_bytes=1 << 10, include_deferred=True)
+
+    assert calls == []  # budget too small: left unlocked, not failed
+    assert locked == 0
+    assert failed == 0
+    assert _DEFERRED_BIG_BUFFERS == []  # consumed either way
+
+
+def test_maybe_mlock_skips_small_buffer_without_margin(monkeypatch):
+    from vllm.utils import host_memory_lock as hml
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        hml, "mlock_range", lambda *a, **k: calls.append(a) or None
+    )
+    monkeypatch.setattr(hml, "_memavailable_bytes", lambda: 1 * GIB)
+    tensor = torch.empty(1 << 20, dtype=torch.uint8, device="cpu", pin_memory=True)
+
+    maybe_mlock_pinned_host_buffer(tensor)
+    assert calls == []  # skipped: MemAvailable minus the buffer < margin
+    assert _DEFERRED_BIG_BUFFERS == []
+
+
+def test_mlock_shared_mappings_locks_pinned_buffer_still_works(monkeypatch):
+    """The pre-existing integration behavior survives budgeting."""
+    from vllm import envs
+
+    monkeypatch.setattr(envs, "VLLM_ROCM_MLOCK_HOST_MAX_GB", 32.0)
+    tensor = torch.empty(2 << 20, dtype=torch.uint8, device="cpu", pin_memory=True)
+    locked, failed = mlock_shared_mappings(min_bytes=1 << 20)
+    assert failed == 0
+    assert locked >= tensor.nbytes
+    assert " lo " in _vmflags_for(tensor.data_ptr())

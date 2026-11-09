@@ -580,11 +580,18 @@ class Worker(WorkerBase):
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         # The weight stream pins fresh host shmem blocks (staging copies plus
         # the host allocator's cached pin blocks) while it runs, and reclaim of
-        # those pages stops every KFD queue of this worker. Sweep them with
-        # mlock2(MLOCK_ONFAULT) while the load is still churning them.
+        # those pages stops every KFD queue of this worker. Sweeping them with
+        # mlock2(MLOCK_ONFAULT) while the load still churns them is opt-in
+        # (VLLM_ROCM_MLOCK_HOST_LOAD_SWEEP): the streaming page cache needs
+        # reclaimable memory, and even a budgeted load-time sweep starves it
+        # on small-RAM hosts. The post-load pass below protects serving.
         sweep_stop: threading.Event | None = None
         sweep_thread: threading.Thread | None = None
-        if envs.VLLM_ROCM_MLOCK_HOST_SHMEM and current_platform.is_rocm():
+        if (
+            envs.VLLM_ROCM_MLOCK_HOST_LOAD_SWEEP
+            and envs.VLLM_ROCM_MLOCK_HOST_SHMEM
+            and current_platform.is_rocm()
+        ):
             from vllm.utils.host_memory_lock import sweep_shared_mappings_until
 
             sweep_stop = threading.Event()
@@ -621,14 +628,16 @@ class Worker(WorkerBase):
         # offloaded expert host tensors are anonymous pages read through UVA.
         # Reclaim/compaction of the former stops every KFD queue of this
         # worker; swap of the latter stalls reading kernels in GPU page
-        # faults. Lock both now that the load stopped churning them.
+        # faults. Lock both now that the load stopped churning them. The big
+        # model tables deferred during the load are drained first, and both
+        # passes stay within the host mlock budget.
         if envs.VLLM_ROCM_MLOCK_HOST_SHMEM and current_platform.is_rocm():
             from vllm.utils.host_memory_lock import (
                 mlock_private_mappings,
                 mlock_shared_mappings,
             )
 
-            mlock_shared_mappings()
+            mlock_shared_mappings(include_deferred=True)
             mlock_private_mappings()
 
         # Preserve parallel weight loading, then use serving's thread count

@@ -166,6 +166,8 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_GFX906_TRITON_CAUSAL_CONV1D_UPDATE: bool = False
     VLLM_ROCM_GFX906_ALLOW_BF16: bool = False
     VLLM_ROCM_MLOCK_HOST_SHMEM: bool = True
+    VLLM_ROCM_MLOCK_HOST_MAX_GB: float = 0
+    VLLM_ROCM_MLOCK_HOST_LOAD_SWEEP: bool = False
     VLLM_WARM_LOCK_DETOKENIZER: bool = True
     VLLM_QWEN4EXP_GDN_CHUNK_PREFILL: bool = True
     VLLM_QWEN4EXP_HC_GEMV: bool = True
@@ -1478,6 +1480,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # with vm.compact_unevictable_allowed=0 to also stop compaction migration.
     "VLLM_ROCM_MLOCK_HOST_SHMEM": lambda: (
         os.getenv("VLLM_ROCM_MLOCK_HOST_SHMEM", "1").lower() in ("true", "1")
+    ),
+    # Per-pass byte budget (in GiB) for the shared-mapping mlock sweeps.
+    # 0 = auto: min(8 GiB, 40% of MemAvailable), so locking can never claim
+    # most of the host's reclaimable memory while a large model load streams.
+    "VLLM_ROCM_MLOCK_HOST_MAX_GB": lambda: float(
+        os.getenv("VLLM_ROCM_MLOCK_HOST_MAX_GB", "0") or "0"
+    ),
+    # Re-lock host mappings on a timer while the weights stream in. Off by
+    # default: the load's streaming page cache needs reclaimable memory, and
+    # even a budgeted load-time sweep starves it on small-RAM hosts. The
+    # post-load pass protects serving without this.
+    "VLLM_ROCM_MLOCK_HOST_LOAD_SWEEP": lambda: (
+        os.getenv("VLLM_ROCM_MLOCK_HOST_LOAD_SWEEP", "0").lower() in ("true", "1")
     ),
     # The frontend detokenizes on the output handler thread; under host memory
     # pressure its vocabulary pages get swapped out while the engine loads and
