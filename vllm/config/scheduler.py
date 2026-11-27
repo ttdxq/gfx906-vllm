@@ -42,6 +42,7 @@ class SchedulerConfig:
     DEFAULT_MAX_NUM_BATCHED_TOKENS: ClassVar[int] = 2048
     DEFAULT_MAX_NUM_BATCHED_TOKENS_FOR_BATCHED_DP: ClassVar[int] = 256
     DEFAULT_MAX_NUM_SEQS: ClassVar[int] = 128
+    MAX_AUTO_PREFILL_TOKENS: ClassVar[int] = 4096
 
     runner_type: RunnerType = "generate"
     """The runner type to launch for the model."""
@@ -59,6 +60,9 @@ class SchedulerConfig:
     This is usually equal to max_num_batched_tokens, but can be smaller in cases
     when the model might append tokens into the batch (such as speculative decoding).
     Defaults to max_num_batched_tokens."""
+
+    auto_prefill_chunk_size: bool = False
+    """Choose the scheduling budget after GPU weights have been loaded."""
 
     max_num_seqs: int = Field(default=DEFAULT_MAX_NUM_SEQS, ge=1)
     """Maximum number of sequences to be processed in a single iteration.

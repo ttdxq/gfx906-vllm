@@ -44,6 +44,7 @@ from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
+from vllm.utils.mem_constants import MiB_bytes
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -55,6 +56,7 @@ from vllm.v1.core.sched.diffusion_scheduler import (
 )
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.prefill_budget import prefill_probe_sizes
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.engine import FinishReason
@@ -83,6 +85,21 @@ from vllm.v1.structured_output import StructuredOutputGrammar, StructuredOutputM
 from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.parametrize(
+    ("capacity", "max_seqs", "free_mib", "expected"),
+    [
+        (4096, 32, 2560, [4096, 2048, 768, 256]),
+        (4096, 32, 2559, [2048, 768, 256]),
+        (4096, 32, 895, [256]),
+        (4096, 1024, 2560, [4096, 2048, 1024]),
+        (192, 1, 1024, [192]),
+        (4096, 32, 639, []),
+    ],
+)
+def test_prefill_probe_sizes(capacity, max_seqs, free_mib, expected):
+    assert prefill_probe_sizes(capacity, max_seqs, free_mib * MiB_bytes) == expected
 
 
 def test_make_scheduled_encoder_input_stats_output_embeddings():

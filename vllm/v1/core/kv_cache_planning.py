@@ -1454,6 +1454,25 @@ def _project_kv_cache_groups_to_worker(
     return projected_groups
 
 
+def get_kv_cache_memory_requirements(
+    vllm_config: VllmConfig,
+    kv_cache_specs: list[dict[str, KVCacheSpec]],
+    global_kv_cache_groups: list[KVCacheGroupSpec],
+) -> list[int]:
+    """Return the bytes each rank needs for a full-length request and null block."""
+    from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+
+    builder = get_kv_cache_config_builder(vllm_config)
+    requirements = []
+    for worker_spec in kv_cache_specs:
+        groups = _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
+        requirements.append(
+            _max_memory_usage_bytes_from_groups(builder, vllm_config, groups)
+            + _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+        )
+    return requirements
+
+
 def get_kv_cache_configs(
     vllm_config: VllmConfig,
     kv_cache_specs: list[dict[str, KVCacheSpec]],

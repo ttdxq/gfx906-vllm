@@ -93,6 +93,7 @@ from vllm.utils.mem_utils import (
 from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.core.sched.prefill_budget import PREFILL_RUNTIME_HEADROOM
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
@@ -652,8 +653,13 @@ class Worker(WorkerBase):
         with set_current_vllm_config(self.vllm_config):
             self.model_runner.reload_weights(*args, **kwargs)
 
+    def get_prefill_profile_free_memory(self) -> int:
+        torch.accelerator.empty_cache()
+        free_memory, _ = torch.accelerator.get_memory_info(self.device)
+        return free_memory
+
     @torch.inference_mode()
-    def determine_available_memory(self) -> int:
+    def determine_available_memory(self, prefill_tokens: int | None = None) -> int:
         """Profiles the peak memory usage of the model to determine how much
         memory can be used for KV cache without OOMs.
 
@@ -666,9 +672,13 @@ class Worker(WorkerBase):
             by adjusting the `gpu_memory_utilization` parameter.
 
         """
-        maybe_apply_startup_plan(self)
+        if prefill_tokens is None:
+            maybe_apply_startup_plan(self)
+        else:
+            self.scheduler_config.max_num_scheduled_tokens = prefill_tokens
 
-        if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
+        kv_cache_memory_bytes = self.cache_config.kv_cache_memory_bytes
+        if kv_cache_memory_bytes and prefill_tokens is None:
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
             with set_current_vllm_config(self.vllm_config):
@@ -762,14 +772,24 @@ class Worker(WorkerBase):
         )
         self.cudagraph_memory_estimate = cudagraph_memory_estimate
 
-        self.available_kv_cache_memory_bytes = (
-            self.requested_memory
-            - profile_result.non_kv_cache_memory
-            - cudagraph_memory_estimate_applied
+        runtime_headroom = PREFILL_RUNTIME_HEADROOM if prefill_tokens is not None else 0
+        non_kv_memory = (
+            profile_result.non_kv_cache_memory
+            + cudagraph_memory_estimate_applied
+            + runtime_headroom
         )
+        # A fixed KV reservation uses physical free memory rather than the
+        # utilization target, as it does for an explicitly sized batch.
+        budget = (
+            self.init_snapshot.free_memory
+            if prefill_tokens is not None and kv_cache_memory_bytes
+            else self.requested_memory
+        )
+        self.available_kv_cache_memory_bytes = budget - non_kv_memory
 
         if (
-            self.available_kv_cache_memory_bytes <= 0
+            prefill_tokens is None
+            and self.available_kv_cache_memory_bytes <= 0
             and self.cache_config.kv_cache_memory_bytes is None
             and current_platform.is_rocm()
             and abs(
@@ -791,9 +811,7 @@ class Worker(WorkerBase):
                     )
                     self.requested_memory = fallback_requested_memory
                     self.available_kv_cache_memory_bytes = (
-                        self.requested_memory
-                        - profile_result.non_kv_cache_memory
-                        - cudagraph_memory_estimate_applied
+                        self.requested_memory - non_kv_memory
                     )
                     logger.warning_once(
                         "gfx906 detected and default gpu_memory_utilization=0.9 "
@@ -1024,8 +1042,10 @@ class Worker(WorkerBase):
                 100 * diff / max(cuda_graph_memory_bytes, 1),
             )
 
-        if self.cache_config.kv_cache_memory_bytes is None and hasattr(
-            self, "peak_activation_memory"
+        if (
+            self.cache_config.kv_cache_memory_bytes is None
+            and not self.scheduler_config.auto_prefill_chunk_size
+            and hasattr(self, "peak_activation_memory")
         ):
             # Suggests optimal kv cache memory size if we rely on
             # memory_profiling to guess the kv cache memory size which

@@ -2544,10 +2544,15 @@ class EngineArgs:
         diffusion_config = self.create_diffusion_config()
         watermark_config = self.create_watermark_config()
 
+        auto_prefill_chunk_size = (
+            speculative_config is None
+            and self._supports_auto_prefill_chunk_size(model_config, parallel_config)
+        )
         self._set_default_max_num_seqs_and_batched_tokens_args(
             usage_context,
             model_config,
             parallel_config,
+            auto_prefill_chunk_size=auto_prefill_chunk_size,
         )
 
         assert self.max_num_batched_tokens is not None, (
@@ -2564,6 +2569,7 @@ class EngineArgs:
             runner_type=model_config.runner_type,
             max_num_batched_tokens=self.max_num_batched_tokens,
             max_num_scheduled_tokens=self.max_num_scheduled_tokens,
+            auto_prefill_chunk_size=auto_prefill_chunk_size,
             max_num_seqs=self.max_num_seqs,
             max_num_active_seqs=self.max_num_active_seqs,
             max_num_queued_reqs=self.max_num_queued_reqs,
@@ -3045,11 +3051,43 @@ class EngineArgs:
             logger.warning("Failed to determine min multimodal batched tokens: %s", e)
         return None
 
+    def _supports_auto_prefill_chunk_size(
+        self, model_config: ModelConfig, parallel_config: ParallelConfig
+    ) -> bool:
+        if (
+            self.max_num_batched_tokens is not None
+            or self.max_num_scheduled_tokens is not None
+            or self.num_gpu_blocks_override is not None
+            or not self.enable_chunked_prefill
+            or model_config.quantization != "gguf"
+            or model_config.hf_text_config.model_type
+            not in ("qwen4_exp", "qwen4_exp_text")
+            or not model_config.enforce_eager
+            or model_config.is_multimodal_model
+            or self.enable_lora
+            or parallel_config.use_ubatching
+            or parallel_config.enable_elastic_ep
+            or parallel_config.data_parallel_size > 1
+            or parallel_config.pipeline_parallel_size > 1
+            or parallel_config.prefill_context_parallel_size > 1
+            or parallel_config.decode_context_parallel_size > 1
+            or parallel_config.distributed_executor_backend not in (None, "mp", "uni")
+            or (self.max_num_seqs or 0) > SchedulerConfig.MAX_AUTO_PREFILL_TOKENS
+            or not current_platform.is_rocm()
+        ):
+            return False
+
+        from vllm.platforms.rocm import on_gfx906
+
+        return on_gfx906()
+
     def _set_default_max_num_seqs_and_batched_tokens_args(
         self,
         usage_context: UsageContext | None,
         model_config: ModelConfig,
         parallel_config: ParallelConfig,
+        *,
+        auto_prefill_chunk_size: bool = False,
     ):
         world_size = self.pipeline_parallel_size * self.tensor_parallel_size
         (
@@ -3085,6 +3123,9 @@ class EngineArgs:
                 self.max_num_seqs *= 2
 
         if orig_max_num_batched_tokens is None:
+            if auto_prefill_chunk_size:
+                self.max_num_batched_tokens = SchedulerConfig.MAX_AUTO_PREFILL_TOKENS
+
             assert model_config.max_model_len is not None, (
                 "max_model_len must be set by this point"
             )

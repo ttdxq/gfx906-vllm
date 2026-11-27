@@ -47,6 +47,7 @@ from vllm.utils.gc_utils import (
     maybe_attach_gc_debug_callback,
 )
 from vllm.utils.hashing import get_hash_fn_by_name
+from vllm.utils.mem_utils import format_gib
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
@@ -54,11 +55,11 @@ from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
     get_kv_cache_configs,
+    get_kv_cache_memory_requirements,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     generate_scheduler_kv_cache_config,
-    get_kv_cache_configs,
     get_request_block_hasher,
     init_none_hash,
     resolve_kv_cache_block_sizes,
@@ -66,6 +67,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.prefill_budget import prefill_probe_sizes
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
@@ -98,6 +100,8 @@ from vllm.v1.fault_tolerance.engine_core_sentinel import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheSpec,
     get_kv_cache_spec_kind,
     is_full_attention_spec,
 )
@@ -314,11 +318,18 @@ class EngineCore:
                 available_gpu_memory = [self.available_gpu_memory_for_kv_cache] * len(
                     kv_cache_specs
                 )
+            elif (
+                vllm_config.scheduler_config.auto_prefill_chunk_size
+                and vllm_config.scheduler_config.enable_chunked_prefill
+            ):
+                available_gpu_memory = self._profile_auto_prefill(
+                    kv_cache_specs, global_kv_cache_groups
+                )
             else:
                 # Profiles the peak memory usage of the model to determine how
                 # much memory can be allocated for kv cache.
                 available_gpu_memory = self.model_executor.determine_available_memory()
-                self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
+            self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
         else:
             # Attention free models don't need memory for kv cache
             available_gpu_memory = [0] * len(kv_cache_specs)
@@ -408,6 +419,64 @@ class EngineCore:
                 elapsed,
             )
         return scheduler_kv_cache_config
+
+    def _profile_auto_prefill(
+        self,
+        kv_cache_specs: list[dict[str, KVCacheSpec]],
+        kv_cache_groups: list[KVCacheGroupSpec],
+    ) -> list[int]:
+        config = self.vllm_config
+        scheduler = config.scheduler_config
+        free_memory = min(self.collective_rpc("get_prefill_profile_free_memory"))
+        candidates = prefill_probe_sizes(
+            scheduler.max_num_batched_tokens, scheduler.max_num_seqs, free_memory
+        )
+        if not candidates:
+            raise ValueError(
+                f"Auto prefill has only {format_gib(free_memory)} GiB free on its "
+                "most memory-constrained GPU after loading weights. Increase "
+                "expert offload or set --max-num-batched-tokens explicitly."
+            )
+
+        fixed_kv_bytes = config.cache_config.kv_cache_memory_bytes or None
+        required = (
+            [fixed_kv_bytes] * len(kv_cache_specs)
+            if fixed_kv_bytes is not None
+            else get_kv_cache_memory_requirements(
+                config, kv_cache_specs, kv_cache_groups
+            )
+        )
+
+        # Use one size for every rank before any forward using collectives.
+        for tokens in candidates:
+            available: list[int] = self.collective_rpc(
+                "determine_available_memory", args=(tokens,)
+            )
+            margin = min(
+                free - need for free, need in zip(available, required, strict=True)
+            )
+            logger.info(
+                "Auto prefill profiled %d tokens: minimum per-GPU KV margin %s GiB",
+                tokens,
+                format_gib(margin),
+            )
+            if margin >= 0:
+                break
+
+        if fixed_kv_bytes is not None:
+            if min(available) < fixed_kv_bytes:
+                raise ValueError(
+                    f"Auto prefill with {tokens} tokens leaves only "
+                    f"{format_gib(min(available))} GiB for KV on its most "
+                    f"memory-constrained GPU. Reduce --kv-cache-memory-bytes "
+                    f"({format_gib(fixed_kv_bytes)} GiB) or increase expert offload."
+                )
+            available = required
+        # When using --max-model-len auto, the normal KV planner can shorten
+        # the context if even the smallest profiled batch needs more headroom.
+        scheduler.max_num_scheduled_tokens = tokens
+        logger.info("Auto prefill selected %d scheduled tokens per step", tokens)
+        return available
 
     def _initialize_effective_attention_block_size(self) -> None:
         cache_config = self.vllm_config.cache_config

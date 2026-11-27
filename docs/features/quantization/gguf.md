@@ -59,7 +59,6 @@ vllm serve /path/to/Swift-1.5-Qwen3.8-Flash-Next-IQ2_XS-00001-of-00002.gguf \
   --dtype half \
   --max-model-len 32768 \
   --gpu-memory-utilization 0.90 \
-  --max-num-batched-tokens 256 \
   --max-num-seqs 32 \
   --mamba-ssm-cache-dtype float32 \
   --attention-config '{"indexer_kv_dtype": "fp16"}' \
@@ -67,9 +66,17 @@ vllm serve /path/to/Swift-1.5-Qwen3.8-Flash-Next-IQ2_XS-00001-of-00002.gguf \
   --enforce-eager
 ```
 
-The FP32 recurrent cache is independent of the FP16 QSA caches. Choose batch
-size and GPU memory utilization to fit the backbone, recurrent state, and
-attention cache together. On 32 GiB GPUs, smaller prefill batches may be needed.
+The FP32 recurrent cache is independent of the FP16 QSA caches. On gfx906,
+eager text-only Qwen4Exp GGUF serving with local single-GPU or tensor-parallel
+execution automatically chooses a batch token budget when both
+`--max-num-batched-tokens` and `--max-num-scheduled-tokens` are omitted. This
+mode applies to chunked prefill without speculative decoding or LoRA. The
+engine profiles candidates up to 4,096 tokens and uses the largest one that
+leaves enough memory on every rank for KV, recurrent state, and runtime
+attention scratch. A fixed `--kv-cache-memory-bytes` takes precedence over
+the utilization target for KV sizing. The scheduler still aligns prefill
+chunks to recurrent cache boundaries. The startup log reports the selected
+budget. Set `--max-num-batched-tokens` to use a fixed value.
 
 On gfx906, Qwen4Exp uses the parallel FLA chunk algorithm for GDN prefill,
 including continuation from FP32 recurrent state. Packed recurrent decode

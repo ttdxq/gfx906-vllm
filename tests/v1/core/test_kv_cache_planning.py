@@ -32,7 +32,9 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.core.kv_cache_planning import (
     check_enough_kv_cache_memory,
     estimate_max_model_len,
+    get_global_kv_cache_groups,
     get_kv_cache_groups,
+    get_kv_cache_memory_requirements,
     is_kv_cache_spec_uniform,
     kv_cache_groups_tp_replicas,
 )
@@ -1958,6 +1960,21 @@ def test_auto_fit_max_model_len_reserves_null_block():
     get_kv_cache_configs(vllm_config, [{"layer1": spec}], available_memory)
 
     assert vllm_config.model_config.max_model_len == 63 * block_size
+
+
+def test_prefill_kv_requirement_matches_hybrid_cache_planner():
+    config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    config.cache_config.kv_cache_layout = "LBNHC"
+    config.cache_config.mamba_cache_mode = "align"
+    worker_specs = [{"attn": new_kv_cache_spec(), "mamba": new_mamba_spec()}]
+    groups = get_global_kv_cache_groups(config, worker_specs)
+    (required,) = get_kv_cache_memory_requirements(config, worker_specs, groups)
+
+    with pytest.raises(ValueError, match="max seq len"):
+        get_kv_cache_configs(config, worker_specs, [required - 1])
+    (planned,) = get_kv_cache_configs(config, worker_specs, [required])
+    assert planned.num_blocks > 1
+    assert {tensor.size for tensor in planned.kv_cache_tensors} == {required}
 
 
 def test_check_enough_kv_cache_memory_reserves_null_block():

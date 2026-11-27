@@ -1055,8 +1055,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dummy_mm_inputs, mm_budget
                 )
 
+        profile_tokens = self.max_num_tokens
+        if self.scheduler_config.auto_prefill_chunk_size:
+            profile_tokens = (
+                self.scheduler_config.max_num_scheduled_tokens or profile_tokens
+            )
         hidden_states, sample_hidden_states = self._dummy_run(
-            self.max_num_tokens,
+            profile_tokens,
             skip_attn=True,
             is_profile=True,
             randomize_inputs=randomize_inputs,
