@@ -272,42 +272,66 @@ def test_scoped_max_split_ignores_async_allocator(monkeypatch):
 
 
 @pytest.mark.parametrize("kv_cache_memory_bytes", [None, 1])
-def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_bytes):
+def test_memory_profile_bounds_decode_logits_rows(tmp_path, kv_cache_memory_bytes):
     """ROCm decode workspace uses max_num_seqs during startup profiling."""
-    from vllm.config import get_current_vllm_config_or_none
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from vllm.config import get_current_vllm_config_or_none, set_current_vllm_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.network_utils import get_open_port
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _max_decode_logits_rows
 
-    config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=16),
-        speculative_config=SimpleNamespace(num_speculative_tokens=5),
+    model = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=128,
+            hidden_size=256,
+            intermediate_size=256,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            max_position_embeddings=128,
+        )
     )
+    model.save_pretrained(tmp_path)
+    config = EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="half",
+        attention_config={"backend": "TRITON_ATTN"},
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        max_num_seqs=16,
+        kv_cache_memory_bytes=kv_cache_memory_bytes,
+        speculative_config={"method": "ngram", "num_speculative_tokens": 5},
+    ).create_engine_config()
+    worker = gpu_worker.Worker(
+        config,
+        local_rank=0,
+        rank=0,
+        distributed_init_method=f"tcp://127.0.0.1:{get_open_port()}",
+    )
+    with set_current_vllm_config(config):
+        worker.init_device()
+        worker.load_model()
 
     class Profiled(Exception):
         pass
 
-    def profile_run(*, randomize_inputs=False):
-        assert randomize_inputs is True
+    def check_profile_context(module, args):
         # Without the config context, the helper falls back to all 32768
         # batched tokens, which would reserve 128 GiB at 1M context.
         assert _max_decode_logits_rows(32768) == 16 * (1 + 5)
         raise Profiled
 
-    worker = SimpleNamespace(
-        vllm_config=config,
-        randomize_dummy_inputs=True,
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_cache_memory_bytes),
-        model_runner=SimpleNamespace(profile_run=profile_run, model_memory_usage=0),
-        init_snapshot=SimpleNamespace(free_memory=2),
-        _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
-    )
-    monkeypatch.setattr(gpu_worker, "maybe_apply_startup_plan", lambda _: None)
-    monkeypatch.setattr(
-        gpu_worker, "memory_profiling", lambda *args, **kwargs: nullcontext()
-    )
+    hook = worker.model_runner.model.register_forward_pre_hook(check_profile_context)
 
     assert get_current_vllm_config_or_none() is None
-    with pytest.raises(Profiled):
-        gpu_worker.Worker.determine_available_memory(worker)
+    try:
+        with pytest.raises(Profiled):
+            worker.determine_available_memory()
+    finally:
+        hook.remove()
     assert get_current_vllm_config_or_none() is None
 
 
