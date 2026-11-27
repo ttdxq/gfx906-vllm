@@ -102,16 +102,6 @@ requires_flashinfer_replayssm_materialization = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(autouse=True)
-def _use_v1_model_runner_by_default(monkeypatch):
-    # Triton ReplaySSM is V1-only. FlashInfer V2 tests override this locally.
-    with monkeypatch.context() as patch:
-        patch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
-        envs.disable_envs_cache()
-        yield
-    envs.disable_envs_cache()
-
-
 def _check_replayssm_parity(
     vllm_runner,
     model_name,
@@ -138,14 +128,10 @@ def _check_replayssm_parity(
         **kwargs,
     )
     with vllm_runner(model_name, **common) as llm:
-        if expected_v2 is not None:
-            assert llm.llm.llm_engine.vllm_config.use_v2_model_runner is expected_v2
         baseline = llm.generate_greedy_logprobs(prompts, max_tokens=32, num_logprobs=5)
     with vllm_runner(
         model_name, use_replayssm=True, replayssm_buffer_len=16, **common
     ) as llm:
-        if expected_v2 is not None:
-            assert llm.llm.llm_engine.vllm_config.use_v2_model_runner is expected_v2
         replay = llm.generate_greedy_logprobs(prompts, max_tokens=32, num_logprobs=5)
         if speculative_config is not None:
             accepted = _metric_counts(llm.llm)["vllm:spec_decode_num_accepted_tokens"]

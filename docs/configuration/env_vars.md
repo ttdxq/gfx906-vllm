@@ -2,6 +2,9 @@
 
 vLLM uses the following environment variables to configure the system:
 
+GPU, CPU, and XPU workers use the current model runner by default. Remove
+`VLLM_USE_V2_MODEL_RUNNER` from existing launch environments.
+
 On ROCm, `VLLM_ROCM_MLOCK_HOST_SHMEM` protects GPU-registered host memory
 from kernel reclaim after model loading. `VLLM_ROCM_MLOCK_HOST_MAX_GB`
 sets the shared host mapping budget per worker in GiB. The automatic budget

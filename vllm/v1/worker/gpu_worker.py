@@ -13,7 +13,7 @@ from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
 from functools import partial
 from types import NoneType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -165,14 +165,10 @@ def _min_across_ranks(value: int) -> int:
     return all_reduce_int(get_world_group().cpu_group, value)
 
 
-def _num_workspace_lanes(vllm_config: VllmConfig, use_v2_model_runner: bool) -> int:
+def _num_workspace_lanes(vllm_config: VllmConfig) -> int:
     spec_config = vllm_config.speculative_config
     return (
-        2
-        if use_v2_model_runner
-        and spec_config is not None
-        and spec_config.uses_separate_workspace_lane
-        else 1
+        2 if spec_config is not None and spec_config.uses_separate_workspace_lane else 1
     )
 
 
@@ -645,11 +641,10 @@ class Worker(WorkerBase):
         if self.vllm_config.is_mm_encoder_only:
             from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
 
-            self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
+            return MMEncoderModelRunner(self.vllm_config, self.device)
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-        if self.rank == 0:
-            # If usage stat is enabled, collect relevant info.
-            report_usage_stats(self.vllm_config)
+        return GPUModelRunner(self.vllm_config, self.device)
 
     def handle_ft_command(self, ft_request):
         assert self.worker_sentinel is not None
@@ -866,7 +861,7 @@ class Worker(WorkerBase):
         ):
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
 
-        # Profile CUDA graph memory if graphs will be captured. The V2 runner
+        # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
         # ROCm is included: #44825 moved the profiler to
         # torch.accelerator.get_memory_info (reliable on ROCm, as used by
@@ -1466,11 +1461,8 @@ class Worker(WorkerBase):
 
     def _get_cudagraph_capture_context(self) -> AbstractContextManager[None]:
         """Let the configured profiler observe CUDA graph capture."""
-        if not self.use_v2_model_runner:
-            return nullcontext()
         if self.profiler is None:
-            model_runner = cast("GPUModelRunnerV2", self.model_runner)
-            if not model_runner.needs_cudagraph_capture():
+            if not self.model_runner.needs_cudagraph_capture():
                 return nullcontext()
             self.profiler = create_graph_capture_profiler(
                 self.profiler_config, global_rank=self.rank

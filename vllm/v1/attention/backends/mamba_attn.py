@@ -83,6 +83,8 @@ class BaseMambaAttentionMetadata:
     write_pos_d: torch.Tensor | None = None
     is_flush_d: torch.Tensor | None = None
     bc_pre_scratch: torch.Tensor | None = None
+    replayssm_seq_lens_d: torch.Tensor | None = None
+    replayssm_align_block_size: int = 0
     # ReplaySSM — FlashInfer checkpointing_ssu two-kernel scratch.
     replayssm_scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     # Contiguous cache-slot indices shared by all ReplaySSM tracker layers.
@@ -168,17 +170,12 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             self.decode_write_pos_d: torch.Tensor = torch.zeros(
                 (bc_scratch_bs,), dtype=torch.int32, device=device
             )
-            self.decode_is_flush_d: torch.Tensor = torch.empty(
-                (self.decode_cudagraph_max_bs,),
-                dtype=torch.int8,
-                device=device,
+            self.decode_is_flush_d: torch.Tensor = torch.zeros(
+                (bc_scratch_bs,), dtype=torch.int8, device=device
             )
             # B_cache shape = (ngroups, replayssm_buffer_len, dstate); the page
             # layout is (conv_state, ssm_state, x_cache, dt_cache, B_cache).
             bc_ngroups = kv_cache_spec.shapes[4][0]
-            bc_scratch_bs = max(
-                self.decode_cudagraph_max_bs, scheduler_config.max_num_seqs
-            )
             self.decode_bc_pre_scratch = torch.empty(
                 (
                     bc_scratch_bs,
@@ -463,8 +460,8 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             prefill_to_decode |= padded_prompt_tail_rows
 
         if torch.any(prefill_to_decode).item():
-            # ReplaySSM handles these rows as single-token flushes (see the
-            # write-position derivation below), same as the baseline decode path.
+            # ReplaySSM appends these rows to the ring left empty by the
+            # previous prefill chunk, like any other decode step.
             is_prefilling = is_prefilling.clone()
             is_prefilling[prefill_to_decode] = False
             common_attn_metadata = common_attn_metadata.replace(
@@ -585,6 +582,8 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             write_pos_d=write_pos_d,
             is_flush_d=is_flush_d,
             bc_pre_scratch=bc_pre_scratch,
+            replayssm_seq_lens_d=replayssm_seq_lens_d,
+            replayssm_align_block_size=replayssm_align_block_size,
             replayssm_scratch=replayssm_scratch,
             num_accepted_tokens=num_accepted_tokens,
             query_start_loc_d=query_start_loc_d,
@@ -639,14 +638,7 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                 # Planned on the GPU inside the graph; padded rows have
                 # NULL_BLOCK_ID slots and are planned as no-ops.
                 write_pos_d = self.decode_write_pos_d[:padded_bs]
-                write_pos_d[metadata.num_decodes :] = 0
-
-                self.decode_is_flush_d[: metadata.num_decodes].copy_(
-                    is_flush_d[: metadata.num_decodes],
-                    non_blocking=True,
-                )
                 is_flush_d = self.decode_is_flush_d[:padded_bs]
-                is_flush_d[metadata.num_decodes :] = 0
 
                 if self.decode_bc_pre_scratch is not None:
                     bc_pre_scratch = self.decode_bc_pre_scratch[:padded_bs]

@@ -22,7 +22,6 @@ from huggingface_hub import ResolvedRevision, constants
 from pydantic import ValidationError
 
 import vllm.config.vllm as vllm_config_module
-import vllm.envs as envs
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.compilation.backends import VllmBackend

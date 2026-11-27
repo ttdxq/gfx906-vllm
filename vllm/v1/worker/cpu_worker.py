@@ -22,7 +22,7 @@ from vllm.utils.cpu_resource_utils import (
 )
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.worker.cpu_model_runner import CPUModelRunner
+from vllm.v1.worker.cpu.model_runner import CPUModelRunner
 from vllm.v1.worker.gpu_worker import Worker, init_worker_distributed_environment
 from vllm.v1.worker.worker_base import CompilationTimes
 
@@ -155,7 +155,7 @@ class CPUWorker(Worker):
                 self.vllm_config, self.device
             )
         else:
-            self.model_runner = CPUModelRunner(self.vllm_config, torch.device("cpu"))
+            self.model_runner = CPUModelRunner(self.vllm_config, self.device)
 
     def sleep(self, level: int = 1) -> None:
         logger.warning("sleep mode is not supported on CPU, ignore it.")
