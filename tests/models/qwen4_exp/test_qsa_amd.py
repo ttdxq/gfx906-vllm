@@ -40,6 +40,63 @@ requires_qsa_kernels = pytest.mark.skipif(
 )
 
 
+def test_qsa_post_load_refreshes_checkpoint_scales(tmp_path, dist_init) -> None:
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import (
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
+
+    config = Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        hidden_size=128,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        eos_token_id=1,
+        ple_layer_ids=[],
+    )
+    config.save_pretrained(tmp_path)
+    model_config = ModelConfig(model=str(tmp_path), dtype="half", max_model_len=128)
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        scheduler_config=SchedulerConfig(
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            max_num_seqs=1,
+            is_encoder_decoder=False,
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        layer = Qwen4ExpQSAAttention(
+            vllm_config=vllm_config,
+            config=config,
+            layer_id=0,
+            prefix="model.layers.0.self_attn",
+        )
+        layer.load_state_dict(
+            {"_k_scale": torch.tensor(0.5), "_v_scale": torch.tensor(0.25)},
+            strict=False,
+        )
+        process_weights_after_loading(
+            torch.nn.Sequential(layer), model_config, torch.device("cpu")
+        )
+    assert layer._k_scale_float == 0.5
+    assert layer._v_scale_float == 0.25
+
+
 def test_ple_ngram_embedding_custom_op_uses_resident_weight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
