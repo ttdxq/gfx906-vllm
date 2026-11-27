@@ -53,6 +53,15 @@ For the IQ2_XS checkpoint, the Q4_0 PLE table occupies about 26.8 GiB of host
 memory across the tensor-parallel ranks, rather than about 95.4 GiB as FP16.
 GGUF checkpoints with more than one PLE table are currently unsupported.
 
+Single-request eager FP16 serving on gfx906 also caches supported CPU-offloaded
+GGUF experts in the prefill staging allocation. The allocation defaults to
+512 MiB and is controlled by `VLLM_GGUF_MOE_PREFILL_STAGING_MB`. Periodic
+refreshes retain selected experts in their existing slots and copy only newly
+selected experts, preserving packed quantization bytes. Reusing staging for
+prefill or changing the cache layout triggers a rebuild. The refresh interval
+is controlled by `VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH` (default: 256 decode steps);
+`VLLM_GGUF_MOE_EXPERT_CACHE=0` disables the cache.
+
 ```bash
 vllm serve /path/to/Swift-1.5-Qwen3.8-Flash-Next-IQ2_XS-00001-of-00002.gguf \
   --tensor-parallel-size 2 \

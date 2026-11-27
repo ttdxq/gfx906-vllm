@@ -165,6 +165,9 @@ def test_expert_cache_retains_refreshes_and_rebuilds(monkeypatch, interval):
             entry = check(layer, routes)
             assert entry.resident[7] and entry.resident[2]
     assert cache.refreshes == (3 if interval == 1 else 1)
+    for entry in cache.entries.values():
+        # Periodic refresh must not copy experts already in the same slots.
+        assert entry.stats[3].item() == 2 * pair_bytes
     refreshes = cache.refreshes
     miss = torch.tensor([[0, 6]], device=device, dtype=torch.int32)
     for layer in layers:
@@ -206,3 +209,85 @@ def test_expert_cache_retains_refreshes_and_rebuilds(monkeypatch, interval):
         pytest.raises(RuntimeError, match="one eager model stream"),
     ):
         cache.observe(layers[0].w1, layers[0].w2, routes)
+
+
+@pytest.mark.parametrize("slots", [1, 3, 8])
+@torch.inference_mode()
+def test_expert_cache_refresh_copies_only_incoming_experts(monkeypatch, slots):
+    """Mixed packed weights keep exact outputs as hot experts change slots."""
+    monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "1")
+    torch.manual_seed(4)
+    device = torch.device("cuda", torch.cuda.current_device())
+    layer = torch.nn.Module()
+    quant_types = (gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.Q5_0)
+    for name, quant in zip(("w1", "w2"), quant_types):
+        packed = gguf.quantize((torch.randn(8, 32, 256) * 0.01).numpy(), quant)
+        layer.register_parameter(
+            name,
+            torch.nn.Parameter(torch.from_numpy(packed).cuda(), requires_grad=False),
+        )
+    UVAOffloader(2**30, {"w1", "w2"}).wrap_modules(iter([layer]))
+    pair_bytes = sum(w[0].numel() * w.element_size() for w in layer.parameters())
+    pool = GGUFMoEStaging(device, slots * pair_bytes)
+    cache = GGUFMoEExpertCache(device, pool)
+    prompt = torch.tensor([[7, 2]] * 32, device=device, dtype=torch.int32)
+    cache.observe(layer.w1, layer.w2, prompt)
+    all_experts = torch.arange(8, device=device, dtype=torch.int32).view(1, -1)
+    x = torch.randn(1, 256, device=device, dtype=torch.float16)
+    quant_x = ops.ggml_quantize_row_q8_1(x)
+    expected = [
+        ops.ggml_moe_q8_vec(
+            quant_x, weight, all_experts, 8, int(q), 32, 1, 256, x.dtype
+        )
+        for weight, q in zip(layer.parameters(), quant_types)
+    ]
+    previous = set()
+    pointers = None
+    copied = 0
+    changes = 0
+    for step, expert in enumerate([7, 7, 1, 1, 1, 5, 5, 5, 2, 2]):
+        if step == 6:
+            # Invalidation must restore even experts that remain selected.
+            with pool.lease():
+                pool.buffer.fill_(255)
+            previous = set()
+        ids = torch.tensor([[expert, expert]], device=device, dtype=torch.int32)
+        entry = cache.observe(layer.w1, layer.w2, ids)
+        selected = set(entry.resident.nonzero().flatten().tolist())
+        assert len(selected) == slots
+        incoming = selected - previous
+        changes += bool(previous and incoming)
+        copied += len(incoming) * pair_bytes
+        assert entry.stats[3].item() == copied
+        retained = sorted(selected & previous)
+        for i, (actual_ptrs, quant) in enumerate(zip(entry.pointers, quant_types)):
+            if retained:
+                torch.testing.assert_close(
+                    actual_ptrs[retained], pointers[i][retained], rtol=0, atol=0
+                )
+            actual = torch.ops._C.ggml_moe_q8_vec_indirect(
+                quant_x, actual_ptrs, all_experts, int(quant), 32, 1, 256, x.dtype
+            )
+            torch.testing.assert_close(actual, expected[i], rtol=0, atol=0)
+        pointers = tuple(p.clone() for p in entry.pointers)
+        previous = selected
+    if slots < 8:
+        assert changes > 0
+    # Discovering another layer shrinks both allocations and changes their bases.
+    second_layer = torch.nn.Module()
+    for name, weight in layer.named_parameters():
+        second_layer.register_parameter(
+            name, torch.nn.Parameter(weight.clone(), requires_grad=False)
+        )
+    UVAOffloader(2**30, {"w1", "w2"}).wrap_modules(iter([second_layer]))
+    for current_layer in (layer, second_layer):
+        cache.observe(current_layer.w1, current_layer.w2, prompt)
+    for current_layer in (layer, second_layer):
+        cache.observe(current_layer.w1, current_layer.w2, prompt[:1])
+    for entry in cache.entries.values():
+        assert entry.slots == slots // 2
+        for i, (actual_ptrs, quant) in enumerate(zip(entry.pointers, quant_types)):
+            actual = torch.ops._C.ggml_moe_q8_vec_indirect(
+                quant_x, actual_ptrs, all_experts, int(quant), 32, 1, 256, x.dtype
+            )
+            torch.testing.assert_close(actual, expected[i], rtol=0, atol=0)
