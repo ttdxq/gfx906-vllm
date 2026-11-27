@@ -145,7 +145,7 @@ def test_tokenize_request_models_respect_max_total_tokens():
 def tokenizer_server():
     args = [
         "--dtype",
-        "bfloat16",
+        "float16",
         "--max-model-len",
         "8192",
         "--max-tokenize-tokens",
