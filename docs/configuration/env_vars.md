@@ -2,6 +2,18 @@
 
 vLLM uses the following environment variables to configure the system:
 
+On ROCm, `VLLM_ROCM_MLOCK_HOST_SHMEM` protects GPU-registered host memory
+from kernel reclaim after model loading. `VLLM_ROCM_MLOCK_HOST_MAX_GB`
+sets the shared host mapping budget per worker in GiB. The automatic budget
+is the smaller of 8 GiB and 40% of available host memory. If a PLE table
+exceeds that budget, the table stays unlocked. Check the startup log for
+the amount locked and left unlocked, then size an explicit budget for the
+actual host mappings and all workers sharing the machine. Device mappings
+under `/dev/dri` and `/dev/kfd` are excluded. Keep load-time sweeps disabled
+unless the host has enough memory for both the resident pages and weight
+loading. Locked pages can still migrate during compaction when the host's
+`vm.compact_unevictable_allowed` setting permits it.
+
 !!! warning
     Please note that `VLLM_PORT` and `VLLM_HOST_IP` set the port and ip for vLLM's **internal usage**. It is not the port and ip for the API server. If you use `--host $VLLM_HOST_IP` and `--port $VLLM_PORT` to start the API server, it will not work.
 

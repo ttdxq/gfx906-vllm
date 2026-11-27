@@ -70,7 +70,7 @@ def mlock_range(addr: int, num_bytes: int, *, onfault: bool = False) -> str | No
 
 
 def iter_writable_shared_mappings() -> list[tuple[int, int, str]]:
-    """Yield (start, end, name) of this process's writable MAP_SHARED mappings."""
+    """Yield writable MAP_SHARED mappings backed by host memory."""
     mappings = []
     with open("/proc/self/smaps") as smaps:
         for line in smaps:
@@ -80,6 +80,8 @@ def iter_writable_shared_mappings() -> list[tuple[int, int, str]]:
             fields = line.split(None, 5)
             if "w" in match[3] and "s" in match[3]:
                 name = fields[5].strip() if len(fields) > 5 else "(anonymous)"
+                if name.startswith(("/dev/dri/", "/dev/kfd")):
+                    continue
                 mappings.append((int(match[1], 16), int(match[2], 16), name))
     return mappings
 
@@ -150,10 +152,17 @@ def mlock_shared_mappings(
     """
     budget = host_mlock_budget_bytes() if max_bytes is None else max_bytes
     locked = failed = skipped = 0
+    deferred_ranges: list[tuple[int, int]] = []
 
     if include_deferred:
+        page_bytes = os.sysconf("SC_PAGE_SIZE")
         for ptr, nbytes, desc in _take_deferred_buffers():
-            if nbytes > budget - locked:
+            start = ptr - ptr % page_bytes
+            end = (ptr + nbytes + page_bytes - 1) // page_bytes * page_bytes
+            num_bytes = end - start
+            if any(lo <= start and end <= hi for lo, hi in deferred_ranges):
+                continue
+            if num_bytes > budget - locked:
                 logger.info(
                     "shared-mapping lock budget (%.2f GiB) exhausted; leaving"
                     " %.2f GiB %s unlocked",
@@ -164,7 +173,8 @@ def mlock_shared_mappings(
                 continue
             error = mlock_range(ptr, nbytes)
             if error is None:
-                locked += nbytes
+                locked += num_bytes
+                deferred_ranges.append((start, end))
                 logger.info(
                     "mlocked %.2f GiB deferred %s at 0x%x",
                     nbytes / 2**30,
@@ -183,6 +193,8 @@ def mlock_shared_mappings(
     for start, end, name in iter_writable_shared_mappings():
         num_bytes = end - start
         if num_bytes < min_bytes:
+            continue
+        if any(lo <= start and end <= hi for lo, hi in deferred_ranges):
             continue
         if num_bytes > budget - locked:
             skipped += num_bytes
@@ -272,9 +284,8 @@ def mlock_private_mappings(
     stalls behind major faults on the output handler thread. Also used by
     workers whose offloaded expert host tensors are read through UVA: a
     swapped expert page stalls the reading kernel in a GPU page fault.
-    Mappings smaller than ``min_bytes`` are skipped, and locking stops once
-    ``max_bytes`` has been locked so a process that hosts the model itself
-    is left alone.
+    Mappings smaller than ``min_bytes`` or larger than the remaining byte
+    budget are skipped.
     """
     if not os.path.exists("/proc/self/smaps"):
         return 0, 0
@@ -293,6 +304,8 @@ def mlock_private_mappings(
                         max_bytes / 2**30,
                     )
                     break
+                if num_bytes > max_bytes - locked:
+                    continue
                 error = mlock_range(int(match[1], 16), num_bytes, onfault=True)
                 if error is None:
                     locked += num_bytes

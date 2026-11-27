@@ -3,6 +3,8 @@
 
 """mlock helpers for GPU-registered host shmem (Linux-only)."""
 
+import ctypes
+import mmap
 import re
 
 import pytest
@@ -71,6 +73,36 @@ def test_mlock_shared_mappings_locks_pinned_buffer():
     assert " lo " in _vmflags_for(tensor.data_ptr())
 
 
+def test_host_lock_mappings_exclude_rocm_device_memory():
+    device_tensor = torch.empty(2 << 20, dtype=torch.uint8, device="cuda")
+
+    mappings = iter_writable_shared_mappings()
+
+    assert not any(
+        start <= device_tensor.data_ptr() < end for start, end, _ in mappings
+    )
+    assert all(
+        not name.startswith(("/dev/dri/", "/dev/kfd")) for _, _, name in mappings
+    )
+
+
+def test_deferred_buffer_is_charged_once():
+    from vllm.utils.host_memory_lock import _defer_pinned_buffer
+
+    size = 64 << 20
+    with mmap.mmap(-1, size, flags=mmap.MAP_SHARED) as mapping:
+        ptr = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
+        _defer_pinned_buffer(ptr, size)
+
+        locked, failed = mlock_shared_mappings(
+            min_bytes=size, max_bytes=2 * size, include_deferred=True
+        )
+
+        assert failed == 0
+        assert locked == size
+        assert " lo " in _vmflags_for(ptr)
+
+
 def test_maybe_mlock_pinned_host_buffer_opt_out(monkeypatch):
     from vllm import envs
     from vllm.utils import host_memory_lock as hml
@@ -98,6 +130,18 @@ def test_mlock_private_mappings_locks_plain_host_tensor():
     assert failed == 0
     assert locked >= tensor.nbytes
     assert " lo " in _vmflags_for(ptr)
+
+
+def test_mlock_private_mappings_does_not_exceed_budget():
+    from vllm.utils.host_memory_lock import mlock_private_mappings
+
+    with mmap.mmap(-1, 2 << 20, flags=mmap.MAP_PRIVATE) as mapping:
+        ptr = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
+        locked, failed = mlock_private_mappings(min_bytes=2 << 20, max_bytes=1 << 20)
+
+        assert locked == 0
+        assert failed == 0
+        assert " lo " not in _vmflags_for(ptr)
 
 
 GIB = 2**30
