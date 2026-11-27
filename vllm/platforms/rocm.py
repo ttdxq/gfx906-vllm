@@ -592,6 +592,12 @@ def _uses_turboquant(vllm_config: "VllmConfig | None") -> bool:
     )
 
 
+def _uses_ultraquant(vllm_config: "VllmConfig | None") -> bool:
+    """Whether the run's KV cache dtype is the UltraQuant 4-bit format."""
+    cache_config = getattr(vllm_config, "cache_config", None)
+    return cache_config is not None and cache_config.cache_dtype == "ultraquant_4bit"
+
+
 def _shares_layout_with_turboquant(backend_class: type["AttentionBackend"]) -> bool:
     """Whether this backend reads a KV cache layout TURBOQUANT reads too.
 
