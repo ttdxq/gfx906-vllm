@@ -681,9 +681,18 @@ class Worker(WorkerBase):
         if kv_cache_memory_bytes and prefill_tokens is None:
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
+            auto_expert_cache = self._uses_auto_gguf_expert_cache()
+            if auto_expert_cache:
+                torch.cuda.reset_peak_memory_stats(self.device)
             with set_current_vllm_config(self.vllm_config):
                 self.model_runner.profile_run(
                     randomize_inputs=self.randomize_dummy_inputs
+                )
+            if auto_expert_cache:
+                self._gguf_cache_profile_headroom = max(
+                    0,
+                    torch.cuda.max_memory_allocated(self.device)
+                    - torch.cuda.memory_allocated(self.device),
                 )
 
             msg = (
@@ -769,6 +778,9 @@ class Worker(WorkerBase):
         self.total_consumed = profile_result.total_consumed
         self.peak_activation_memory = (
             profile_result.transient_peak_headroom + cudagraph_memory_estimate_applied
+        )
+        self._gguf_cache_profile_headroom = max(
+            0, profile_result.transient_peak_headroom
         )
         self.cudagraph_memory_estimate = cudagraph_memory_estimate
 
@@ -1124,6 +1136,8 @@ class Worker(WorkerBase):
             else:
                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
 
+        self._reserve_gguf_expert_cache()
+
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
@@ -1155,6 +1169,40 @@ class Worker(WorkerBase):
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,
         )
+
+    def _uses_auto_gguf_expert_cache(self) -> bool:
+        from vllm.model_executor.layers.quantization.gguf_moe_staging import (
+            use_gfx906_qwen4exp_decode_defaults,
+        )
+
+        return (
+            "VLLM_GGUF_MOE_PREFILL_STAGING_MB" not in os.environ
+            and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE", "1") != "0"
+            and use_gfx906_qwen4exp_decode_defaults(self.vllm_config)
+            and not self.model_runner.supports_mm_inputs
+            and not self.vllm_config.num_speculative_tokens
+        )
+
+    def _reserve_gguf_expert_cache(self) -> None:
+        if not self._uses_auto_gguf_expert_cache():
+            return
+        from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+            _CACHES,
+        )
+
+        cache = _CACHES.get(self.device)
+        headroom = getattr(self, "_gguf_cache_profile_headroom", None)
+        if cache is None or not cache.entries or headroom is None:
+            return
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
+        free, total = torch.cuda.mem_get_info(self.device)
+        if self.cache_config.kv_cache_memory_bytes is None:
+            free = min(free, int(self.requested_memory) - (total - free))
+        # The dummy profile skips attention. Preserve the same additional
+        # live-cache workspace allowance as automatic prefill admission.
+        extra = max(0, free - headroom - PREFILL_RUNTIME_HEADROOM)
+        cache.reserve_extra_memory(extra)
 
     def _maybe_activate_jit_monitor(self) -> None:
         # When JIT warmup is disabled (e.g. enforce_eager), runtime JIT

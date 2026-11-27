@@ -3,13 +3,15 @@
 """Packed expert residency using the idle prefill staging allocation.
 
 Enabled by default for single-request eager FP16 qwen4_exp GGUF on gfx906
-without DBO. Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. The existing
-VLLM_GGUF_MOE_PREFILL_STAGING_MB budget bounds residency; the cache does not
-allocate another weight buffer. VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH controls
+without DBO. Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. An explicit
+VLLM_GGUF_MOE_PREFILL_STAGING_MB fixes residency capacity; otherwise eligible
+workers can grow the shared allocation within profiled memory headroom.
+VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH controls
 the refresh interval (256 decode steps by default). Filling the cache can
 outweigh savings on short outputs; other serving configurations retain opt-in.
 """
 
+import heapq
 import os
 from dataclasses import dataclass
 
@@ -17,10 +19,60 @@ import torch
 import triton
 import triton.language as tl
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
     _STAGING,
     GGUFMoEStaging,
 )
+
+logger = init_logger(__name__)
+
+
+def _allocate_slots(
+    rates: list[list[float]],
+    pair_bytes: list[int],
+    budget: int,
+    current: list[int],
+    horizon: int,
+) -> list[int]:
+    """Repartition only when predicted saved reads pay for displaced residents."""
+    ordered = [sorted(values, reverse=True) for values in rates]
+    best = current
+    best_gain = 0.0
+    current_hits = sum(sum(values[:n]) for values, n in zip(ordered, current))
+    for by_bytes in (False, True):
+        candidate = [0] * len(rates)
+        remaining = budget
+        queue = [
+            (-values[0] / (size if by_bytes else 1), i, 0)
+            for i, (values, size) in enumerate(zip(ordered, pair_bytes))
+            if values
+        ]
+        heapq.heapify(queue)
+        while queue:
+            score, i, n = heapq.heappop(queue)
+            if score >= 0 or pair_bytes[i] > remaining:
+                continue
+            candidate[i] += 1
+            remaining -= pair_bytes[i]
+            n += 1
+            if n < len(ordered[i]):
+                score = -ordered[i][n] / (pair_bytes[i] if by_bytes else 1)
+                heapq.heappush(queue, (score, i, n))
+        hits = sum(sum(values[:n]) for values, n in zip(ordered, candidate))
+        gain = sum(
+            (sum(values[:new]) - sum(values[:old])) * size * horizon
+            for values, new, old, size in zip(ordered, candidate, current, pair_bytes)
+        )
+        old_offset = new_offset = moved_bytes = 0
+        for old, new, size in zip(current, candidate, pair_bytes):
+            if old != new or old_offset != new_offset:
+                moved_bytes += new * size
+            old_offset += old * size
+            new_offset += new * size
+        if hits >= current_hits and gain > moved_bytes and gain > best_gain:
+            best, best_gain = candidate, gain
+    return best
 
 
 @triton.jit
@@ -59,6 +111,7 @@ class ExpertCacheEntry:
     layout: tuple[int, int] | None = None
     slot_experts: torch.Tensor | None = None
     pending: torch.Tensor | None = None
+    routes_per_token: int = 1
 
     @property
     def pair_bytes(self) -> int:
@@ -74,7 +127,7 @@ def _plan_cache_update(
     new_slots,
     pending,
     stats,
-    SLOTS: tl.constexpr,
+    SLOTS,
     PAIR_BYTES: tl.constexpr,
     REUSE: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -113,7 +166,7 @@ def _copy_pending_experts(
     weight,
     cached,
     pending,
-    SLOTS: tl.constexpr,
+    SLOTS,
     EXPERT_ELEMENTS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -135,7 +188,7 @@ class GGUFMoEExpertCache:
     Prefill invalidates residency before staging writes any weights. The first
     decode fills the hottest experts seen in prefill, then retains them across
     tokens. Periodic refresh retains selected residents and copies only incoming
-    experts, using accumulated routes without a host readback.
+    experts. Route counts are read back only when budgeting a refresh.
     """
 
     def __init__(self, device: torch.device, pool: GGUFMoEStaging):
@@ -148,6 +201,7 @@ class GGUFMoEExpertCache:
         self.refreshes = 0
         self.generation = -1
         self.stream: int | None = None
+        self.next_refresh = 1
         self.refresh_interval = max(
             1, int(os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "256"))
         )
@@ -183,6 +237,7 @@ class GGUFMoEExpertCache:
                 torch.full((experts,), -1, device=self.device, dtype=torch.int32),
             )
         entry = self.entries[key]
+        entry.routes_per_token = ids.shape[1]
         decode = 0 < ids.shape[0] <= decode_token_limit
         if not decode:
             if self.phase == "decode":
@@ -190,6 +245,7 @@ class GGUFMoEExpertCache:
                     value.counts.zero_()
                     value.stats.zero_()
                 self.steps = 0
+                self.next_refresh = 1
             self.phase = "prefill"
             self.ready = False
         else:
@@ -198,7 +254,7 @@ class GGUFMoEExpertCache:
                 self.ready = False
             if key == next(iter(self.entries)):
                 self.steps += 1
-                if (self.steps - 1) % self.refresh_interval == 0:
+                if self.steps >= self.next_refresh:
                     self.ready = False
             if not self.ready:
                 self._fill(stream)
@@ -213,6 +269,37 @@ class GGUFMoEExpertCache:
             BLOCK=256,
         )
         return entry if decode and self.ready and entry.slots else None
+
+    def reserve_extra_memory(self, available_bytes: int) -> int:
+        """Grow the shared allocation within measured spare memory at startup."""
+        with self.pool.lock:
+            if not self.entries or self.pool.max_bytes <= 0:
+                return 0
+            current = self.pool.buffer.numel() if self.pool.buffer is not None else 0
+            total_weights = sum(
+                entry.counts.numel() * entry.pair_bytes
+                for entry in self.entries.values()
+            )
+            target = min(total_weights, current + max(0, available_bytes))
+            target = target // (64 << 20) * (64 << 20)
+            if target <= current:
+                return 0
+            try:
+                buffer = torch.empty(target, device=self.device, dtype=torch.uint8)
+            except torch.cuda.OutOfMemoryError:
+                logger.warning("Keeping the existing GGUF expert cache after OOM")
+                return 0
+            self.pool.buffer = buffer
+            self.pool.max_bytes = target
+            self.pool.generation += 1
+            self.ready = False
+            for entry in self.entries.values():
+                entry.layout = None
+            logger.info(
+                "GGUF expert cache uses %.0f MiB after reserving runtime headroom",
+                target / 2**20,
+            )
+            return target - current
 
     def _fill(self, stream: torch.cuda.Stream) -> None:
         with self.pool.lock:
@@ -231,9 +318,40 @@ class GGUFMoEExpertCache:
             storage = self.pool.buffer
             storage.record_stream(stream)
             budget = storage.numel() // len(self.entries)
+            entries = list(self.entries.values())
+            capacities = [entry.slots for entry in entries]
+            if (
+                self.steps == 1
+                or sum(n * entry.pair_bytes for n, entry in zip(capacities, entries))
+                > storage.numel()
+                or any(entry.layout is None for entry in entries)
+            ):
+                capacities = [
+                    min(entry.counts.numel(), budget // entry.pair_bytes)
+                    for entry in entries
+                ]
+            if len(entries) > 1:
+                # One small readback per refresh, never per decode token.
+                counts = torch.cat([entry.counts for entry in entries]).cpu().tolist()
+                rates = []
+                start = 0
+                for entry in entries:
+                    values = counts[start : start + entry.counts.numel()]
+                    scale = entry.routes_per_token / max(sum(values), 1)
+                    rates.append([value * scale for value in values])
+                    start += len(values)
+                capacities = _allocate_slots(
+                    rates,
+                    [entry.pair_bytes for entry in entries],
+                    storage.numel(),
+                    capacities,
+                    min(16, self.refresh_interval)
+                    if self.steps == 1
+                    else self.refresh_interval,
+                )
             offset = 0
-            for entry in self.entries.values():
-                entry.slots = min(entry.counts.numel(), budget // entry.pair_bytes)
+            for entry, slots in zip(entries, capacities):
+                entry.slots = slots
                 selected = torch.topk(entry.counts, entry.slots, sorted=False).indices
                 entry.resident.zero_()
                 entry.resident.scatter_(0, selected, True)
@@ -298,11 +416,19 @@ class GGUFMoEExpertCache:
                     pointers.scatter_(0, entry.slot_experts.to(torch.int64), addresses)
                     offset += size
                 entry.layout = layout
-                # Let subsequent decode routes outweigh an old long prompt.
-                entry.counts.mul_(0.25)
+                if self.steps == 1:
+                    # Keep prefill ordering as a weak prior for unseen experts.
+                    entry.counts.div_(entry.counts.max().clamp_min(1))
+                else:
+                    entry.counts.mul_(0.25)
             self.ready = True
             self.generation = self.pool.generation
             self.refreshes += 1
+            self.next_refresh = self.steps + (
+                min(16, self.refresh_interval)
+                if self.steps == 1
+                else self.refresh_interval
+            )
 
 
 _CACHES: dict[torch.device, GGUFMoEExpertCache] = {}

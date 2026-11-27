@@ -211,6 +211,80 @@ def test_expert_cache_retains_refreshes_and_rebuilds(monkeypatch, interval):
         cache.observe(layers[0].w1, layers[0].w2, routes)
 
 
+@torch.inference_mode()
+def test_expert_cache_adapts_after_long_prefill(monkeypatch):
+    monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "256")
+    device = torch.device("cuda", torch.cuda.current_device())
+    w1 = torch.zeros((8, 32, 16), dtype=torch.uint8, device=device)
+    w2 = torch.ones_like(w1)
+    cache = GGUFMoEExpertCache(device, GGUFMoEStaging(device, 2 * 1024))
+    prompt = torch.tensor([[0, 1]] * 16384, device=device, dtype=torch.int32)
+    cache.observe(w1, w2, prompt)
+    decode = torch.tensor([[6, 7]], device=device, dtype=torch.int32)
+    for _ in range(17):
+        entry = cache.observe(w1, w2, decode)
+    assert entry.resident[6] and entry.resident[7]
+    assert not entry.resident[0] and not entry.resident[1]
+
+
+@pytest.mark.parametrize("interval,expected_slots", [(1, [4, 2]), (256, [6, 1])])
+@torch.inference_mode()
+def test_expert_cache_allocates_bytes_to_hot_layers(
+    monkeypatch, interval, expected_slots
+):
+    monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", str(interval))
+    device = torch.device("cuda", torch.cuda.current_device())
+    weights = [
+        tuple(
+            torch.zeros((8, 32, n), dtype=torch.uint8, device=device) for _ in range(2)
+        )
+        for n in (16, 32)
+    ]
+    # Six cheap experts and one expensive expert cover all observed routes.
+    pool = GGUFMoEStaging(device, 8 * 1024)
+    cache = GGUFMoEExpertCache(device, pool)
+    prompts = [
+        torch.tensor([[0, 1], [2, 3], [4, 5]] * 128, device=device, dtype=torch.int32),
+        torch.zeros((256, 2), device=device, dtype=torch.int32),
+    ]
+    for pair, prompt in zip(weights, prompts):
+        cache.observe(*pair, prompt)
+    for pair, prompt in zip(weights, prompts):
+        cache.observe(*pair, prompt[:1])
+    entries = list(cache.entries.values())
+    # With only one step to repay it, moving the partition costs more than
+    # its expected saved reads; the existing capacity must be retained.
+    assert [e.slots for e in entries] == expected_slots
+    assert sum(e.slots * e.pair_bytes for e in entries) <= pool.buffer.numel()
+
+
+@torch.inference_mode()
+def test_expert_cache_growth_respects_spare_bytes_and_rebuilds():
+    device = torch.device("cuda", torch.cuda.current_device())
+    weights = tuple(
+        torch.full((8, 1024, 8192), value, dtype=torch.uint8, device=device)
+        for value in (19, 37)
+    )
+    pool = GGUFMoEStaging(device, 64 << 20)
+    cache = GGUFMoEExpertCache(device, pool)
+    prompt = torch.arange(8, device=device, dtype=torch.int32).view(4, 2)
+    cache.observe(*weights, prompt)
+    cache.observe(*weights, prompt[:1])
+    old_storage = pool.buffer.data_ptr()
+    assert cache.reserve_extra_memory(0) == 0
+    assert cache.reserve_extra_memory(16 << 20) == 0
+    assert pool.buffer.data_ptr() == old_storage
+    assert cache.reserve_extra_memory(64 << 20) == 64 << 20
+    assert pool.buffer.numel() == 128 << 20
+    assert not cache.ready
+    entry = cache.observe(*weights, prompt[:1])
+    assert entry.slots == 8
+    assert entry.resident.all()
+    assert cache.reserve_extra_memory(1 << 30) == 0
+    assert pool.buffer[: 64 << 20].eq(19).all()
+    assert pool.buffer[64 << 20 :].eq(37).all()
+
+
 @pytest.mark.parametrize("slots", [1, 3, 8])
 @torch.inference_mode()
 def test_expert_cache_refresh_copies_only_incoming_experts(monkeypatch, slots):

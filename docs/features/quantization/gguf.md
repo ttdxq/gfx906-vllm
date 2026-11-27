@@ -54,12 +54,21 @@ memory across the tensor-parallel ranks, rather than about 95.4 GiB as FP16.
 GGUF checkpoints with more than one PLE table are currently unsupported.
 
 Single-request eager FP16 serving on gfx906 also caches supported CPU-offloaded
-GGUF experts in the prefill staging allocation. The allocation defaults to
-512 MiB and is controlled by `VLLM_GGUF_MOE_PREFILL_STAGING_MB`. Periodic
+GGUF experts in the prefill staging allocation. Profiling starts with a
+512 MiB allocation. For text serving without speculative decoding, startup
+can grow it after KV allocation and warmup using measured free memory, while
+reserving the profiled activation peak and 512 MiB for runtime workspaces.
+An explicit `VLLM_GGUF_MOE_PREFILL_STAGING_MB` fixes the capacity and disables
+automatic growth. The cache uses actual packed expert sizes and route frequencies
+to distribute space across layers, changing partitions only when predicted
+saved host reads exceed the cost of rebuilding displaced residents. Periodic
 refreshes retain selected experts in their existing slots and copy only newly
 selected experts, preserving packed quantization bytes. Reusing staging for
 prefill or changing the cache layout triggers a rebuild. The refresh interval
-is controlled by `VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH` (default: 256 decode steps);
+is controlled by `VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH` (default: 256 decode steps).
+The first refresh happens after at most 16 decode steps so a long prompt's
+route counts do not dominate generation. A small route-count readback occurs
+only during refresh, not on every token;
 `VLLM_GGUF_MOE_EXPERT_CACHE=0` disables the cache.
 
 ```bash
@@ -139,8 +148,10 @@ W1, W2, and successive layers reuse the same storage. Packed weights and
 quantized arithmetic are unchanged. CUDA Graph capture and smaller batches
 keep direct UVA reads.
 
-`VLLM_GGUF_MOE_PREFILL_STAGING_MB` bounds this buffer per device (default:
-512 MiB; set to `0` to disable). Matrices larger than the budget or with
+`VLLM_GGUF_MOE_PREFILL_STAGING_MB` fixes this buffer's capacity per device
+(initial default: 512 MiB; set to `0` to disable). Eligible expert-cache workers
+can grow the default allocation after warmup as described above.
+Matrices larger than the budget or with
 noncontiguous storage keep direct UVA reads. The buffer is allocated lazily
 and counted by the normal memory profiling run. If allocation fails, staging
 is disabled for that device. Leave sufficient space for this scratch buffer
