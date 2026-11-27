@@ -44,13 +44,12 @@ template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_1stage_push(RankData* _dp, RankSignals sg,
                                     Signal* self_sg, T* __restrict__ result,
-                                    int rank, int size) {
+                                    int rank, int size,
+                                    const T* local_input = nullptr) {
   using P = typename packed_t<T>::P;
   using A = typename packed_t<T>::A;
-  auto dp = *_dp;
-  // instantiated for all ngpus by the dispatch macro, only launched at
-  // world_size_ == 2 (runtime gate in allreduce()).
-  const P* mine = reinterpret_cast<const P*>(dp.ptrs[rank]);  // local, fresh
+  const P* mine = local_input ? reinterpret_cast<const P*>(local_input)
+                              : static_cast<const P*>(_dp->ptrs[rank]);
   P* peer_tmp = get_tmp_buf<P>(sg.signals[rank ^ 1]);
   P* my_tmp = get_tmp_buf<P>(self_sg);
   barrier_at_start<ngpus>(sg, self_sg, rank);
@@ -283,7 +282,8 @@ class CustomAllreduce {
    */
   template <typename T>
   void allreduce(cudaStream_t stream, T* input, T* output, int size,
-                 int threads = 512, int block_limit = defaultBlockLimit) {
+                 bool direct_push = false, int threads = 512,
+                 int block_limit = defaultBlockLimit) {
     auto d = packed_t<T>::P::size;
     if (size % d != 0)
       throw std::runtime_error(
@@ -294,6 +294,18 @@ class CustomAllreduce {
       throw std::runtime_error("max supported block limit is " +
                                std::to_string(kMaxBlocks) + ". Got " +
                                std::to_string(block_limit));
+
+    size /= d;
+    auto bytes = size * sizeof(typename packed_t<T>::P);
+    int blocks = std::min(block_limit, (size + threads - 1) / threads);
+
+#if defined(USE_ROCM)
+    if (direct_push) {
+      cross_device_reduce_1stage_push<T, 2><<<blocks, threads, 0, stream>>>(
+          nullptr, sg_, self_sg_, output, rank_, size, input);
+      return;
+    }
+#endif
 
     RankData* ptrs;
     cudaStreamCaptureStatus status;
@@ -310,10 +322,6 @@ class CustomAllreduce {
             " is not registered!");
       ptrs = it->second;
     }
-
-    size /= d;
-    auto bytes = size * sizeof(typename packed_t<T>::P);
-    int blocks = std::min(block_limit, (size + threads - 1) / threads);
 
     // Check environment variable once
     const char* env_algo = std::getenv("VLLM_CUSTOM_ALLREDUCE_ALGO");
