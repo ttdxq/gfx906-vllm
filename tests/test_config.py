@@ -471,7 +471,7 @@ def test_kda_recoverssm_derivation_is_revalidated():
         cache_config=SimpleNamespace(
             use_replayssm=True,
             use_kda_recoverssm=False,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
             replayssm_buffer_len=16,
         ),
         num_speculative_tokens=3,
@@ -494,7 +494,7 @@ def test_kda_recoverssm_derivation_is_revalidated():
     assert config.cache_config.use_replayssm
     assert config.cache_config.use_kda_recoverssm
 
-    config.cache_config.mamba_cache_mode = "align"
+    config.cache_config.enable_prefix_caching = True
     VllmConfig.validate_mamba_cached_kernel(config)
     config.cache_config.enable_prefix_caching = False
 
@@ -504,6 +504,7 @@ def test_kda_recoverssm_derivation_is_revalidated():
     assert not config.cache_config.use_kda_recoverssm
 
     config.model_config.architecture = "KimiLinearForCausalLM"
+    config.mamba_config.backend = MambaBackendEnum.TRITON
     config.parallel_config.pipeline_parallel_size = 2
     with pytest.raises(ValueError, match="pipeline_parallel_size=1"):
         VllmConfig.validate_mamba_cached_kernel(config)
@@ -739,7 +740,7 @@ def test_kv_offloading_does_not_skip_dcp_interleave_validation():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
             block_size=16,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=2,
@@ -4669,8 +4670,9 @@ def test_validate_mamba_align_subblock_prefill():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
             block_size=11392,
-            mamba_cache_mode="align",
+            enable_prefix_caching=True,
         ),
+        model_config=SimpleNamespace(is_hybrid=True),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
         ),

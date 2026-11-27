@@ -65,7 +65,7 @@ def noop_shutdown():
 
 
 def make_hybrid_gdn_kv_cache_config(
-    block_size: int, num_blocks: int = 16, mamba_cache_mode: str = "none"
+    block_size: int, num_blocks: int = 16, enable_prefix_caching: bool = False
 ) -> KVCacheConfig:
     gdn_spec = MambaSpec(
         block_size=block_size,
@@ -142,10 +142,10 @@ def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
 ):
     vllm_config = create_vllm_config(kv_connector="MooncakeConnector", kv_role=kv_role)
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
-    vllm_config.cache_config.mamba_cache_mode = "align"
+    vllm_config.cache_config.enable_prefix_caching = True
     block_size = vllm_config.cache_config.block_size
     kv_cache_config = make_hybrid_gdn_kv_cache_config(
-        block_size, num_blocks=64, mamba_cache_mode="align"
+        block_size, num_blocks=64, enable_prefix_caching=True
     )
     scheduler = create_scheduler(
         vllm_config,

@@ -1806,7 +1806,7 @@ def test_mamba_boundary_handoffs_do_not_pin_obsolete_blocks():
                         block_size=16,
                         shapes=((1,),),
                         dtypes=(torch.float32,),
-                        mamba_cache_mode="align",
+                        enable_prefix_caching=True,
                     ),
                 )
             ],
@@ -2316,7 +2316,7 @@ def make_kv_cache_config_hybrid_model(
             block_size=block_size,
             shapes=((1, 1),),
             dtypes=(torch.float32,),
-            mamba_cache_mode="align",
+            enable_prefix_caching=True,
         )
 
     return KVCacheConfig(
@@ -2352,7 +2352,7 @@ def make_kv_cache_config_three_types(
             block_size=block_size,
             shapes=((1, 1),),
             dtypes=(torch.float32,),
-            mamba_cache_mode="align",
+            enable_prefix_caching=True,
         )
     elif third_spec_type == "sliding_window":
         third_spec = _swa_layer(
@@ -2433,7 +2433,7 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
                     block_size=block_size,
                     shapes=(1, 1),
                     dtypes=(torch.float32,),
-                    mamba_cache_mode="align",
+                    enable_prefix_caching=True,
                 ),
             ),
         ],
@@ -2921,7 +2921,7 @@ def _make_hybrid_kv_cache_config(
             block_size=block_size,
             shapes=((1, 1),),
             dtypes=(torch.float32,),
-            mamba_cache_mode="align",
+            enable_prefix_caching=True,
         ),
     }
 
@@ -5808,7 +5808,7 @@ def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
                     block_size=block_size,
                     shapes=((1, 1),),
                     dtypes=(torch.float32,),
-                    mamba_cache_mode="align",
+                    enable_prefix_caching=True,
                     num_speculative_blocks=num_spec,
                 ),
             ),
@@ -6552,7 +6552,7 @@ def test_mamba_reachable_block_mask_sparsifies_retention():
         block_size=block_size,
         shapes=(1, 1),
         dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
     )
 
     def retained(retention_interval, num_prompt_tokens=256, end_block=16):
@@ -6590,7 +6590,7 @@ def test_mamba_reachable_block_mask_pins_shared_prefix():
         block_size=block_size,
         shapes=(1, 1),
         dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
     )
 
     def retained(retention_interval, shared_prefix_boundary, end_block=16):
@@ -7006,7 +7006,7 @@ def test_mamba_reachable_block_mask_ignores_dcp():
         block_size=16,
         shapes=(1, 1),
         dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
     )
 
     def get_mask(dcp_world_size):
@@ -7040,7 +7040,7 @@ def test_mamba_reachable_block_mask_large_dcp_stays_sparse():
         block_size=8,
         shapes=(1, 1),
         dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
     )
 
     def get_mask(dcp_world_size):

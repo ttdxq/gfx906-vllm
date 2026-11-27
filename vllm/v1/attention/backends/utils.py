@@ -1334,7 +1334,7 @@ def mamba_get_block_table_tensor(
       output (#requests, 1 + num_speculative_blocks), which are the last
       1 + num_speculative_blocks of each request.
     """
-    if mamba_cache_mode == "none":
+    if not enable_prefix_caching:
         return block_table
     else:
         assert isinstance(kv_cache_spec, MambaSpec)

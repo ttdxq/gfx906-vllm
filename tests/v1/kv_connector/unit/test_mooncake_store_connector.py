@@ -128,7 +128,7 @@ def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
         block_size=800,
         shapes=((1, 1),),
         dtypes=(torch.float32,),
-        mamba_cache_mode=mamba_mode,
+        enable_prefix_caching=enable_prefix_caching,
     )
     return KVCacheConfig(
         num_blocks=4,

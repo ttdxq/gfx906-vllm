@@ -380,7 +380,7 @@ def test_warmup_reserves_mamba_speculative_blocks(enable_prefix_caching):
 
     warmup_kernels(
         _make_runner(
-            [_attention_group(), _mamba_group(mamba_cache_mode)], NUM_SPEC_STEPS
+            [_attention_group(), _mamba_group(enable_prefix_caching)], NUM_SPEC_STEPS
         ),
         recorder.execute_model,
         recorder.sample_tokens,
@@ -413,8 +413,8 @@ def _hybrid_kv_cache_config(num_blocks: int) -> KVCacheConfig:
         kv_cache_groups=[
             _attention_group(),
             _circular_group(),
-            _mamba_group("none"),
-            _mamba_group("align"),
+            _mamba_group(False),
+            _mamba_group(True),
         ],
     )
 

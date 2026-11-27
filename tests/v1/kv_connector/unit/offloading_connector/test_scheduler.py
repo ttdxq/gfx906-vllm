@@ -7205,7 +7205,7 @@ class TestMambaHybridOffloadServing:
                         block_size=self.MAMBA_BLOCK,
                         shapes=((1, 1),),
                         dtypes=(torch.float32,),
-                        mamba_cache_mode="align",
+                        enable_prefix_caching=True,
                     ),
                 ),
             ],

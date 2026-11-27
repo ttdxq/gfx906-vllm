@@ -1064,7 +1064,7 @@ def test_async_load_reserves_blocks_for_promotion_margin(
     ids=["no_prefix_caching", "prefix_caching"],
 )
 def test_async_load_does_not_double_reserve_mamba_spec_blocks(
-    mamba_cache_mode, mamba_block_size, num_blocks
+    enable_prefix_caching, mamba_block_size, num_blocks
 ):
     """Two hybrid loads fit when Mamba's speculative states are counted once."""
     block_size = 16
@@ -1075,8 +1075,7 @@ def test_async_load_does_not_double_reserve_mamba_spec_blocks(
         num_speculative_tokens=num_spec_tokens,
         disable_hybrid_kv_cache_manager=False,
     )
-    vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
-    vllm_config.cache_config.enable_prefix_caching = mamba_cache_mode == "align"
+    vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     kv_cache_config = make_kv_cache_config(
         block_size,
         mamba_enabled=True,
