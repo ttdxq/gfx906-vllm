@@ -1248,8 +1248,6 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
     checkpoints.
     """
 
-    quant_config: CompressedTensorsConfig
-
     def __init__(self, quant_config: CompressedTensorsConfig):
         self.validate_kv_cache_scheme(quant_config.kv_cache_scheme)
         super().__init__(quant_config)
