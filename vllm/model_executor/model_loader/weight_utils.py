@@ -1625,9 +1625,10 @@ def _fill_random_fp8_codes(param: torch.Tensor, generator: torch.Generator) -> N
 @torch.no_grad()
 def initialize_single_dummy_weight(
     param: torch.Tensor,
-    low: float = -1e-3,
-    high: float = 1e-3,
+    low: float | None = None,
+    high: float | None = None,
     seed: int = 1234,
+    name: str = "",
 ) -> None:
     """Fill `param` with deterministic dummy values suited to its dtype.
 
@@ -2226,6 +2227,22 @@ def initialize_dummy_weights(
 
 
 # --- ported for newer callers ---
+def load_attention_sink(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+    """Load this rank's heads of a global sink; padded heads are set to -inf."""
+    tp_size = get_tensor_model_parallel_world_size()
+    heads = loaded_weight.numel()
+    if heads % tp_size:
+        raise ValueError(
+            f"Attention sink heads ({heads}) must be divisible by tp_size ({tp_size})"
+        )
+    local_heads = heads // tp_size
+    start = get_tensor_model_parallel_rank() * local_heads
+    default_weight_loader(
+        param[:local_heads], loaded_weight.narrow(0, start, local_heads)
+    )
+    param.data[local_heads:].fill_(-float("inf"))
+
+
 def make_attention_sink(
     num_heads: int, dtype: torch.dtype | None = None
 ) -> torch.nn.Parameter:
