@@ -44,6 +44,87 @@ _NATIVE_WEIGHT_TYPES = [
 _TEST_WEIGHT_STORAGE = []
 
 
+def _packed_moe_test_weights(qtype, experts, rows, cols):
+    block, size = gguf.GGML_QUANT_SIZES[qtype]
+    rng = np.random.default_rng(7319 + int(qtype))
+    data = rng.integers(0, 256, (experts, rows, cols // block, size), dtype=np.uint8)
+    # Every packed code is valid. Keep all possible FP16 scale fields finite;
+    # the codes and scales of different experts still differ.
+    scales = rng.uniform(0.001, 0.01, (*data.shape[:-1], 2)).astype(np.float16)
+    data[..., :4] = scales.view(np.uint8)
+    data[..., -4:] = scales.view(np.uint8)
+    return torch.tensor(data.reshape(experts, rows, -1), device="cuda")
+
+
+@pytest.mark.parametrize(
+    "qtype", [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 17, 18, 20, 21, 22, 23, 42]
+)
+@pytest.mark.parametrize("block_size", [32, 64])
+@pytest.mark.parametrize("tokens,top_k", [(67, 3), (641, 1)])
+@pytest.mark.parametrize("rows", [129, 256])
+@torch.inference_mode()
+def test_grouped_moe_prefill_tiles_match_legacy(qtype, block_size, tokens, top_k, rows):
+    """Wider tiles preserve quantized sums, expert routing, tails and graph replay."""
+    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
+    qtype = gguf.GGMLQuantizationType(qtype)
+    block, _ = gguf.GGML_QUANT_SIZES[qtype]
+    experts = 13
+    cols = 320 if block <= 64 else 768
+    weight = _packed_moe_test_weights(qtype, experts, rows, cols)
+    torch.manual_seed(7319)
+    x = torch.randn(tokens, cols, device="cuda", dtype=torch.float16) * 0.1
+    ids = torch.randint(
+        0, experts - 2, (tokens, top_k), device="cuda", dtype=torch.int32
+    )
+    ids[::3] = 0  # a hot expert, repeated routes, and two empty experts
+    aligned = moe_align_block_size(ids, ops.ggml_moe_get_block_size(qtype), experts)
+    expected = ops.ggml_moe_a8(x, weight, *aligned, qtype, rows, top_k, tokens)
+    assert torch.isfinite(expected).all()
+
+    aligned = moe_align_block_size(ids, block_size, experts)
+
+    def run():
+        return ops.ggml_moe_a8(
+            x, weight, *aligned, qtype, rows, top_k, tokens, block_size=block_size
+        )
+
+    actual = run()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    graph.replay()
+    torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("qtype", [6, 12, 17, 18, 21, 23])
+@pytest.mark.parametrize("tokens", [67, 195, 257])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@torch.inference_mode()
+def test_grouped_moe_prefill_dispatch_matches_legacy(monkeypatch, qtype, tokens, dtype):
+    """Automatic tiles retain the full mixed-quant MoE result across thresholds."""
+    experts, hidden, intermediate, top_k = 13, 256, 256, 3
+    w1 = _packed_moe_test_weights(qtype, experts, 2 * intermediate, hidden)
+    w2 = _packed_moe_test_weights(20, experts, hidden, intermediate)
+    torch.manual_seed(7319)
+    x = torch.randn(tokens, hidden, device="cuda", dtype=dtype) * 0.1
+    ids = torch.randint(0, experts - 2, (tokens, top_k), device="cuda")
+    ids[::3] = 0
+    weights = torch.softmax(torch.randn(tokens, top_k, device="cuda"), dim=-1)
+
+    def run():
+        return gguf_layer._fused_moe_gguf_impl(
+            x, w1, w2, weights, ids, qtype, 20, "silu"
+        )
+
+    monkeypatch.setenv("VLLM_GGUF_MOE_WIDE_MMQ", "0")
+    expected = run()
+    assert torch.isfinite(expected).all()
+    monkeypatch.setenv("VLLM_GGUF_MOE_WIDE_MMQ", "1")
+    torch.testing.assert_close(run(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES[:5])
 @pytest.mark.parametrize("cols", [64, 256, 320])
 @pytest.mark.parametrize("rows", [128, 129])

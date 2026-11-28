@@ -651,6 +651,7 @@ steps:
       - vllm/config/
       - tests/kernels/quantization
       - tests/kernels/quantization/test_rocm_skinny_gemms.py
+      - tests/kernels/test_gguf_mmvq.py
       - vllm/_aiter_ops.py
       - vllm/kernels/aiter_ops.py
       - vllm/platforms/rocm.py
@@ -665,6 +666,7 @@ steps:
       - image-build-amd
       commands:
       - pytest -v -s kernels/quantization -k "not test_nvfp4_dense_emulation"
+      - pytest -v -s kernels/test_gguf_mmvq.py -k grouped_moe_prefill
 
 - label: ":nvidia: (L4) MoE Kernels"
   key: kernels-moe-test

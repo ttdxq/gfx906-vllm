@@ -21,6 +21,7 @@
 #include "mmvq_schedule.cuh"
 #include "mmq.cuh"
 #include "moe.cuh"
+#include "moe_prefill.h"
 #include "moe_vec.cuh"
 
 // Q8 gemv
@@ -3082,7 +3083,12 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
                           torch::Tensor sorted_token_ids,
                           torch::Tensor expert_ids,
                           torch::Tensor num_tokens_post_padded, int64_t type,
-                          int64_t row, int64_t top_k, int64_t tokens) {
+                          int64_t row, int64_t top_k, int64_t tokens,
+                          int64_t block_size) {
+  TORCH_CHECK(block_size == 0 || block_size == 32 || block_size == 64,
+              "GGUF MoE block_size must be 0 (legacy), 32, or 64");
+  TORCH_CHECK(block_size == 0 || X.scalar_type() == at::ScalarType::Half,
+              "GGUF MoE wide tiles require FP16 activations");
   int64_t col = X.sizes()[1];
   int64_t padded = (col + 512 - 1) / 512 * 512;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
@@ -3095,6 +3101,20 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
   VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_moe_a8", [&] {
     quantize_row_q8_1_cuda((scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(),
                            col, tokens, stream);
+    if (block_size != 0) {
+      const GGUFMoePrefillArgs args{
+          W.data_ptr(), quant_X.data_ptr(), Y.data_ptr(),
+          sorted_token_ids.data_ptr<int>(), expert_ids.data_ptr<int>(),
+          num_tokens_post_padded.data_ptr<int>(), static_cast<int>(type),
+          static_cast<int>(W.stride(0)), static_cast<int>(col),
+          static_cast<int>(row), static_cast<int>(tokens),
+          static_cast<int>(padded), static_cast<int>(top_k),
+          static_cast<int>(sorted_token_ids.numel())};
+      TORCH_CHECK(block_size == 32 ? ggml_moe_prefill_32(args, stream)
+                                  : ggml_moe_prefill_64(args, stream),
+                  "Unsupported GGUF MoE quantization type for wide tiles");
+      return;
+    }
     switch (type) {
       case 2:
         ggml_moe_q4_0_q8_1_cuda(

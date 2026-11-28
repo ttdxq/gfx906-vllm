@@ -139,8 +139,8 @@ IQ2_XS, IQ3_S, and IQ4_NL experts use grouped quantized matrix multiplication fo
 prefill batches at or above `VLLM_GGUF_IQ_MOE_MMQ_MIN_TOKENS` (default: 192 on
 gfx906, 256 on other GPUs).
 The general `VLLM_GGUF_MOE_MMQ_MIN_TOKENS` threshold also applies. The IQ path
-uses 8-token tiles on ROCm and supports models with more than 256 experts and
-IQ4_NL input widths such as 320. Smaller batches and decode keep MMVQ.
+supports models with more than 256 experts and IQ4_NL input widths such as 320.
+Smaller batches and decode keep MMVQ.
 Set `VLLM_GGUF_IQ_MOE_MMQ=0` before starting the server to use MMVQ for these
 experts during prefill as well.
 
@@ -148,6 +148,21 @@ GGUF MoE selects the prefill algorithm independently for the gate/up and down
 projections. A supported down projection can use grouped MMQ while gate/up
 keeps MMVQ, and vice versa. Token alignment is shared only when both products
 use the same tile size. Decode retains its MMVQ path.
+
+On gfx906, FP16 grouped MMQ prefill can select wider 32- or 64-token tiles
+according to the number of routes per expert and the projection shape.
+The kernels reuse packed weights across more tokens and cover Q4_0/Q4_1,
+Q5_0/Q5_1, Q8_0, Q2_K through Q6_K, IQ2_XS/IQ2_S, IQ3_XXS/IQ3_S,
+IQ4_NL/IQ4_XS, and Q2_0. Selection uses each projection's actual quantization
+type, including mixed-quantization models. Small groups retain the original
+tiles to limit padding. Other devices, activation dtypes, and unsupported
+formats retain their existing dispatch. Q8_0 and Q4_K retain the original
+tiles because wider tiles did not provide consistent gains in the measured
+shapes. Automatic selection requires input and output widths of at least
+256 and an average of at least 24 routes per expert (48 for Q4_0/Q4_1,
+Q2_K/Q5_K/Q6_K, and IQ4_NL/IQ4_XS). It uses 64 tokens for Q4_0/Q4_1 and
+Q5_0/Q5_1, and 32 for other enabled formats. Set
+`VLLM_GGUF_MOE_WIDE_MMQ=0` before starting the server to disable the wider tiles.
 
 Eager prefill batches larger than four tokens share the W1 MMVQ output and
 Q8 activation scratch across layers and tail shapes. This scratch belongs

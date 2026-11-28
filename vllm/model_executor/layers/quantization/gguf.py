@@ -1012,6 +1012,36 @@ def _gguf_moe_use_mmq(qweight_type: int, num_tokens: int) -> bool:
     )
 
 
+def _gguf_moe_prefill_token_tile(
+    x: torch.Tensor, quant_type: int, routed_tokens: int, experts: int, rows: int
+) -> int:
+    """Choose a grouped tile without synchronizing routing counts to the host."""
+    if (
+        x.dtype != torch.float16
+        or quant_type not in MOE_MMQ_QUANT_TYPES
+        or x.shape[1] < 256
+        or rows < 256
+        or not current_platform.is_rocm()
+        or not _env_flag("VLLM_GGUF_MOE_WIDE_MMQ", True)
+    ):
+        return 0
+    from vllm.platforms.rocm import on_gfx906
+
+    if not on_gfx906() or routed_tokens < 24 * experts:
+        return 0
+    # Padding dominates sparse groups. Q4_K keeps its faster original tile;
+    # Q8_0 also retains it until a wider shape has a measured advantage.
+    if quant_type in (8, 12):
+        return 0
+    if quant_type in (2, 3, 10, 13, 14, 20, 23) and routed_tokens < 48 * experts:
+        return 0
+    # Q4/Q5 reuse packed blocks efficiently across 64 tokens. IQ/K loaders
+    # expand blocks in LDS and favor 32 tokens under uneven expert routing.
+    if quant_type in (2, 3, 6, 7):
+        return 64
+    return 32
+
+
 def _iq_mmq_beats_dequant(
     x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
 ) -> bool:
@@ -2155,7 +2185,10 @@ def _fused_moe_gguf_impl(
         alignments: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
         def mmq(inp, weight, weight_type, offloaded, product_top_k, tokens):
-            block_size = ops.ggml_moe_get_block_size(weight_type)
+            token_tile = _gguf_moe_prefill_token_tile(
+                inp, weight_type, topk_ids.numel(), E, weight.shape[1]
+            )
+            block_size = token_tile or ops.ggml_moe_get_block_size(weight_type)
             if block_size not in alignments:
                 alignments[block_size] = timer.record(
                     "align", lambda: moe_align_block_size(topk_ids, block_size, E)
@@ -2168,6 +2201,7 @@ def _fused_moe_gguf_impl(
                 weight.shape[1],
                 product_top_k,
                 tokens,
+                block_size=token_tile,
             )
 
         out = timer.record(

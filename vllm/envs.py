@@ -222,6 +222,7 @@ if TYPE_CHECKING:
     VLLM_GGUF_SHARED_ACTIVATION: bool = False
     VLLM_GGUF_Q8_0_M1_SPECIALIZE: bool = False
     VLLM_GGUF_MMQ_GRIDSWAP: bool = False
+    VLLM_GGUF_MOE_WIDE_MMQ: bool = True
     VLLM_MARLIN_USE_ATOMIC_ADD: bool = False
     VLLM_HUMMING_ONLINE_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
@@ -1777,6 +1778,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # L2-resident across the wave). Bit-identical block-order change.
     "VLLM_GGUF_MMQ_GRIDSWAP": lambda: (
         os.environ.get("VLLM_GGUF_MMQ_GRIDSWAP", "0") == "1"
+    ),
+    # Wider grouped GGUF MoE tiles use shape and quantization dispatch on gfx906.
+    "VLLM_GGUF_MOE_WIDE_MMQ": lambda: (
+        os.environ.get("VLLM_GGUF_MOE_WIDE_MMQ", "1").lower()
+        in {"1", "true", "yes", "on"}
     ),
     # Whether to use atomicAdd reduce in gptq/awq marlin kernel.
     "VLLM_MARLIN_USE_ATOMIC_ADD": lambda: (
