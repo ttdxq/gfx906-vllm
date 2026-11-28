@@ -9,6 +9,8 @@ import torch
 from vllm.models.qwen4_exp.amd.ops.qsa import qsa_sparse_paged_attention
 from vllm.models.qwen4_exp.amd.ops.qsa_decode import run_qsa_decode
 from vllm.models.qwen4_exp.amd.qsa_indexer import QSAIndexer
+from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
+from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -134,15 +136,27 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
         mapping = torch.tensor(
             [0 if step != 6 else -1], device="cuda", dtype=torch.int32
         )
-        raw = SimpleNamespace(
+        raw = QSAIndexerMetadata(
             num_actual_tokens=1,
             slot_mapping=torch.tensor([4 + position % 4], device="cuda"),
             block_table=torch.tensor([[1]], device="cuda", dtype=torch.int32),
             query_start_loc=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
             logical_positions=pos,
             token_to_req=mapping,
+            seq_lens=torch.tensor([position + 1], device="cuda", dtype=torch.int32),
+            visible_blocks=torch.tensor([(position + 1) // 4], device="cuda"),
+            k_work_metadata=torch.empty((0, 2), device="cuda", dtype=torch.int32),
+            num_decodes=1,
+            num_decode_tokens=1,
+            num_prefills=0,
+            num_prefill_tokens=0,
+            max_query_len=1,
+            decode_query_len=1,
+            max_seq_len=position + 1,
+            storage_block_size=4,
+            compress_ratio=4,
         )
-        compressed = SimpleNamespace(
+        compressed = QSAIndexerMetadata(
             slot_mapping=torch.tensor(
                 [position // 4 if position % 4 == 3 else -1], device="cuda"
             ),
@@ -151,11 +165,24 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
             token_to_req=mapping,
             logical_positions=pos,
             seq_lens=torch.tensor([position + 1], device="cuda", dtype=torch.int32),
+            query_start_loc=raw.query_start_loc,
+            visible_blocks=raw.visible_blocks,
+            num_actual_tokens=1,
+            num_decodes=1,
+            num_decode_tokens=1,
+            num_prefills=0,
+            num_prefill_tokens=0,
+            max_query_len=1,
+            decode_query_len=1,
+            max_seq_len=position + 1,
+            storage_block_size=4,
+            compress_ratio=4,
         )
-        main = SimpleNamespace(
+        main = Qwen4ExpQSAMetadata(
             slot_mapping=pos,
             block_table=table,
             num_actual_tokens=1,
+            max_query_len=1,
         )
         output = torch.full(
             (1, 12, 256), float("nan"), device="cuda", dtype=torch.float16
@@ -205,5 +232,7 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
                 torch.testing.assert_close(actual, wanted, rtol=2e-3, atol=2e-3)
             else:
                 torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
-    assert attn._native_decode_plans.builds == 1
-    assert attn._native_decode_plans.replays == 7
+    # Eight decode steps cross three compressed-context widths. Each new
+    # width needs its own launch plan; steps within a width still replay it.
+    assert attn._native_decode_plans.builds == 3
+    assert attn._native_decode_plans.replays == 5

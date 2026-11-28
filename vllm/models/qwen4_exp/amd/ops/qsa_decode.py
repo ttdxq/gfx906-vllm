@@ -133,10 +133,11 @@ class QSADecodePlans:
         self.builds = 0
         self.replays = 0
 
-    def run(self, anchors, body):
+    def run(self, anchors, selection_config, body):
         key = (
             torch.cuda.current_stream(anchors[0].device).cuda_stream,
             _layout(anchors),
+            selection_config,
         )
         entry = self.entries.get(key)
         if entry is not None:
@@ -211,4 +212,15 @@ def run_qsa_decode(attn, hidden, positions, qkv, output, gate, main, raw, compre
     plans = getattr(attn, "_native_decode_plans", None)
     if plans is None:
         attn._native_decode_plans = plans = QSADecodePlans()
-    plans.run(anchors, body)
+    # Selection workspaces and launch bounds also depend on host metadata.
+    # Tensor layouts alone stay unchanged when the compressed context grows.
+    columns = min(
+        compressed.block_table.shape[1]
+        * indexer.compressed_key_cache.kv_cache.shape[1],
+        (compressed.max_seq_len + indexer.compress_ratio - 1) // indexer.compress_ratio,
+    )
+    selection_config = (
+        columns,
+        compressed.num_prefills == 0 and compressed.decode_query_len == 1,
+    )
+    plans.run(anchors, selection_config, body)
