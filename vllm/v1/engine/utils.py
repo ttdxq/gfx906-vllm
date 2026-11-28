@@ -65,7 +65,7 @@ def get_engine_process_shutdown_timeout(
     enforce request draining. `None` (e.g. `AsyncLLM.shutdown()`) means no
     budget was given, so it receives the same cleanup window as zero.
     """
-    if request_timeout == 0 and process_timeout == 0:
+    if request_timeout == 0 and process_timeout in (0, None):
         if envs.is_set("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"):
             return float(envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
         if current_platform.is_rocm():
