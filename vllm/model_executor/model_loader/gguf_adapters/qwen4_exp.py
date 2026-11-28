@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import gguf
 import torch
 
-from .base import BaseGGUFWeightsAdapter
+from .base import BaseGGUFWeightsAdapter, get_mmproj_file
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -159,7 +159,78 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
                     name_map[f"{gguf_prefix}.{gguf_suffix}"] = (
                         f"{hf_prefix}.{hf_suffix}"
                     )
+        if get_mmproj_file(model_config) is not None:
+            name_map = {
+                source: (
+                    "model.language_model." + target.removeprefix("model.")
+                    if target.startswith("model.")
+                    else target
+                )
+                for source, target in name_map.items()
+            }
+            name_map.update(self._vision_name_map(model_config))
         return name_map
+
+    def _vision_name_map(self, model_config: ModelConfig) -> dict[str, str]:
+        vision = model_config.hf_config.vision_config
+        names = {
+            "v.patch_embd": "visual.patch_embed.proj",
+            "v.position_embd": "visual.pos_embed",
+            "v.post_ln": "visual.merger.norm",
+            "mm.0": "visual.merger.linear_fc1",
+            "mm.2": "visual.merger.linear_fc2",
+        }
+        for idx in range(vision.depth):
+            for gguf_name, hf_name in {
+                "ln1": "norm1",
+                "ln2": "norm2",
+                "attn_qkv": "attn.qkv",
+                "attn_out": "attn.proj",
+                "ffn_up": "mlp.linear_fc1",
+                "ffn_down": "mlp.linear_fc2",
+            }.items():
+                names[f"v.blk.{idx}.{gguf_name}"] = f"visual.blocks.{idx}.{hf_name}"
+        for idx in range(len(vision.deepstack_visual_indexes)):
+            for gguf_name, hf_name in {
+                "norm": "norm",
+                "fc1": "linear_fc1",
+                "fc2": "linear_fc2",
+            }.items():
+                names[f"v.deepstack.{idx}.{gguf_name}"] = (
+                    f"visual.deepstack_merger_list.{idx}.{hf_name}"
+                )
+        return {
+            f"{source}.{suffix}": f"{target}.{suffix}"
+            for source, target in names.items()
+            for suffix in ("weight", "bias")
+            if source != "v.position_embd" or suffix == "weight"
+        }
+
+    def transform_mmproj_weights(
+        self, weights, model_config, gguf_to_hf_name_map, mmproj_file
+    ):
+        reader = gguf.GGUFReader(str(mmproj_file), mode="c")
+        temporal_patch = next(
+            (
+                tensor
+                for tensor in reader.tensors
+                if tensor.name == "v.patch_embd.weight.1"
+            ),
+            None,
+        )
+        for name, weight in weights:
+            if name == "visual.patch_embed.proj.weight":
+                if temporal_patch is not None:
+                    temporal = torch.from_numpy(
+                        gguf.dequantize(
+                            temporal_patch.data,
+                            temporal_patch.tensor_type,
+                        )
+                    ).to(weight.dtype)
+                    weight = torch.stack((weight, temporal), dim=2)
+                elif weight.ndim == 4:
+                    weight = weight.unsqueeze(2)
+            yield name, weight
 
     def transform_weights(
         self,
@@ -190,6 +261,10 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
         if getattr(model_config, "architecture", None) != "Qwen4ExpMTP":
             for layer_id in text_config.ple_layer_ids:
                 ple_prefix = f"model.layers.{int(layer_id) - 1}.ple.ple_embedding"
+                if model_config.architecture == "Qwen4ExpForConditionalGeneration":
+                    ple_prefix = ple_prefix.replace(
+                        "model.", "model.language_model.", 1
+                    )
                 for config_name, buffer_name in {
                     "ple_layer_multipliers": "layer_multipliers",
                     "ple_head_offsets": "ngram_heads_offsets",

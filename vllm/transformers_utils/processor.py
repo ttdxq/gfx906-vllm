@@ -182,6 +182,7 @@ def get_processor_config(
     processor_name: str,
     revision: str | None = "main",
 ) -> dict:
+    processor_name = gguf_multimodal_processor_repo(processor_name) or processor_name
     config_file = [
         "processor_config.json",
         "preprocessor_config.json",
@@ -243,7 +244,7 @@ _cached_get_video_processor_cls_name = lru_cache(
 def get_video_processor_cls_name(
     model_config: "ModelConfig",
 ) -> str | None:
-    model = model_config.model
+    model = gguf_multimodal_processor_repo(model_config.model) or model_config.model
     revision = model_config.revision
     return _cached_get_video_processor_cls_name(model, revision=revision)
 

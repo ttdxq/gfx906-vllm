@@ -43,6 +43,23 @@ Swift-1.5-Qwen3.8-Flash-Next. Pass the first file of a numbered split; the
 loader finds the remaining files in the same directory. The config and text
 tokenizer are constructed from the GGUF metadata.
 
+Place a matching `mmproj-*.gguf` beside the model to enable Qwen4Exp images
+and video. The adapter reads the vision architecture and normalization values
+from the projector file, creates a local Qwen3-VL processor configuration,
+and loads the vision tower and merger. No separate processor download is
+needed. The projector output width must match the language model's hidden
+size. The split temporal patch kernels are combined during loading, and
+F32, F16 and BF16 vision weights retain their declared layout before casting
+to the runtime dtype.
+
+For example, add `--limit-mm-per-prompt '{"image": 2, "video": 1}'` to allow
+two images or one video per request. Set pixel and frame limits through
+`--mm-processor-kwargs` to fit the available memory. Device-side input
+normalization uses the same GGUF processor metadata as CPU preprocessing.
+Use `--language-model-only` to select the text architecture and omit the
+vision tower even when a projector file is present; this also preserves
+automatic text prefill sizing.
+
 The AMD QSA backend supports FP16 activations and FP16 main and indexer caches.
 Use `--dtype half` on gfx906. FP32 accumulation remains enabled for attention
 and normalization, and no BF16 opt-in is required.

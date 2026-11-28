@@ -853,6 +853,13 @@ class ModelConfig:
 
         if (
             check_gguf_file(self.model)
+            and hf_config.model_type == "qwen4_exp"
+            and language_model_only
+        ):
+            hf_config.architectures = ["Qwen4ExpForCausalLM"]
+
+        if (
+            check_gguf_file(self.model)
             and detect_gguf_multimodal(self.model) is None
             and getattr(hf_config, "model_type", "")
             in ("qwen3_5", "qwen3_5_text", "qwen35")
