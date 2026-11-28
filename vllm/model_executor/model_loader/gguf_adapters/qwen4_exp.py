@@ -132,7 +132,7 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
         # loader builds it unquantized; the q half stages behind a
         # transform-only name that transform_weights folds into the k part.
         # (When a checkpoint quantizes both halves they must share one ggml
-        # type: the merged module carries a single qweight_type.)
+        # type because the merged module carries a single qweight_type.)
         full_attn_maps = {
             "attn_q.weight": "self_attn.q_proj.weight",
             "attn_k.weight": "self_attn.k_proj.weight",
@@ -160,7 +160,6 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
                         f"{hf_prefix}.{hf_suffix}"
                     )
         return name_map
-
 
     def transform_weights(
         self,
