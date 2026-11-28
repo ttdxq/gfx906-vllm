@@ -311,7 +311,7 @@ torch::Tensor ggml_moe_a8(torch::Tensor X, torch::Tensor W,
                           torch::Tensor expert_ids,
                           torch::Tensor num_tokens_post_padded, int64_t type,
                           int64_t row, int64_t top_k, int64_t tokens,
-                          int64_t block_size);
+                          int64_t block_size, bool fused_silu);
 
 torch::Tensor ggml_moe_a8_vec(torch::Tensor X, torch::Tensor W,
                               torch::Tensor topk_ids, int64_t top_k,

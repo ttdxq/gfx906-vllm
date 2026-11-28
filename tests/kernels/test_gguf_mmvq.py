@@ -119,10 +119,55 @@ def test_grouped_moe_prefill_dispatch_matches_legacy(monkeypatch, qtype, tokens,
         )
 
     monkeypatch.setenv("VLLM_GGUF_MOE_WIDE_MMQ", "0")
+    monkeypatch.setenv("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", "0")
     expected = run()
     assert torch.isfinite(expected).all()
     monkeypatch.setenv("VLLM_GGUF_MOE_WIDE_MMQ", "1")
+    monkeypatch.setenv("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", "1")
     torch.testing.assert_close(run(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "qtype", [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 17, 18, 20, 21, 22, 23, 42]
+)
+@pytest.mark.parametrize("block_size", [0, 32, 64])
+@pytest.mark.parametrize("rows", [129, 256])
+@torch.inference_mode()
+def test_grouped_moe_prefill_fused_activation_matches_separate(qtype, block_size, rows):
+    """Fused SiLU/quantization preserves rounded activations and grouped products."""
+    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
+    block, _ = gguf.GGML_QUANT_SIZES[qtype]
+    cols = 320 if block <= 64 else 768
+    experts, tokens, top_k = 13, 67, 3
+    weight = _packed_moe_test_weights(qtype, experts, rows, cols)
+    torch.manual_seed(7319)
+    gate_up = torch.randn(tokens * top_k, 2 * cols, device="cuda", dtype=torch.float16)
+    gate_up[0].zero_()
+    activated = torch.empty_like(
+        gate_up[:, :cols], memory_format=torch.contiguous_format
+    )
+    torch.ops._C.silu_and_mul(activated, gate_up)
+    ids = torch.randint(
+        0, experts - 2, (tokens, top_k), device="cuda", dtype=torch.int32
+    )
+    ids[::3] = 0
+    aligned = moe_align_block_size(
+        ids, block_size or ops.ggml_moe_get_block_size(qtype), experts
+    )
+    args = (weight, *aligned, qtype, rows, 1, tokens * top_k)
+    expected = ops.ggml_moe_a8(activated, *args, block_size=block_size)
+    assert torch.isfinite(expected).all()
+
+    def run():
+        return ops.ggml_moe_a8(gate_up, *args, block_size=block_size, fused_silu=True)
+
+    torch.testing.assert_close(run(), expected, rtol=0, atol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    graph.replay()
+    torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES[:5])

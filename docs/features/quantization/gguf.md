@@ -164,6 +164,13 @@ Q2_K/Q5_K/Q6_K, and IQ4_NL/IQ4_XS). It uses 64 tokens for Q4_0/Q4_1 and
 Q5_0/Q5_1, and 32 for other enabled formats. Set
 `VLLM_GGUF_MOE_WIDE_MMQ=0` before starting the server to disable the wider tiles.
 
+Grouped GGUF MoE prefill fuses SiLU-and-multiply with Q8_1 quantization for the
+down projection. It preserves the intermediate activation dtype's rounding
+and avoids materializing the separate activated tensor. This applies to
+supported grouped MMQ formats, including mixed gate/up and down quantization.
+Other activations retain the separate path. Set
+`VLLM_GGUF_MOE_PREFILL_FUSED_ACT=0` to disable this fusion.
+
 Eager prefill batches larger than four tokens share the W1 MMVQ output and
 Q8 activation scratch across layers and tail shapes. This scratch belongs
 to each runner execution slot and grows only during warmup. Larger unwarmed

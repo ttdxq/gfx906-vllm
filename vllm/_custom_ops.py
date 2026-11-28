@@ -1116,6 +1116,7 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna3
         top_k: torch.SymInt,
         tokens: torch.SymInt,
         block_size: int = 0,
+        fused_silu: bool = False,
     ) -> torch.Tensor:
         tokens = X.size(0)
         return torch.empty((tokens * top_k, row), dtype=torch.float16, device=W.device)
@@ -2733,6 +2734,7 @@ def ggml_moe_a8(
     top_k: int,
     tokens: int,
     block_size: int = 0,
+    fused_silu: bool = False,
 ) -> torch.Tensor:
     return torch.ops._C.ggml_moe_a8(
         X,
@@ -2745,6 +2747,7 @@ def ggml_moe_a8(
         top_k,
         tokens,
         block_size,
+        fused_silu,
     )
 
 

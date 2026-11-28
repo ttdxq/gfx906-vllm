@@ -2184,9 +2184,18 @@ def _fused_moe_gguf_impl(
         )
         alignments: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
-        def mmq(inp, weight, weight_type, offloaded, product_top_k, tokens):
+        def mmq(
+            inp,
+            weight,
+            weight_type,
+            offloaded,
+            product_top_k,
+            tokens,
+            fused_silu=False,
+        ):
+            dispatch_input = inp[:, : inp.shape[1] // 2] if fused_silu else inp
             token_tile = _gguf_moe_prefill_token_tile(
-                inp, weight_type, topk_ids.numel(), E, weight.shape[1]
+                dispatch_input, weight_type, topk_ids.numel(), E, weight.shape[1]
             )
             block_size = token_tile or ops.ggml_moe_get_block_size(weight_type)
             if block_size not in alignments:
@@ -2202,6 +2211,7 @@ def _fused_moe_gguf_impl(
                 product_top_k,
                 tokens,
                 block_size=token_tile,
+                fused_silu=fused_silu,
             )
 
         out = timer.record(
@@ -2221,11 +2231,25 @@ def _fused_moe_gguf_impl(
                 )
             ),
         )
-        out = timer.record("act", lambda: act(out))
+        fused_silu = (
+            w2_mmq
+            and activation == "silu"
+            and _env_flag("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", True)
+        )
+        if not fused_silu:
+            out = timer.record("act", lambda: act(out))
         out = timer.record(
             "w2",
             lambda: (
-                mmq(out, w2, qweight_type2, w2_offloaded, 1, num_tokens * top_k)
+                mmq(
+                    out,
+                    w2,
+                    qweight_type2,
+                    w2_offloaded,
+                    1,
+                    num_tokens * top_k,
+                    fused_silu=fused_silu,
+                )
                 if w2_mmq
                 else ops.ggml_moe_a8_vec(
                     out,
