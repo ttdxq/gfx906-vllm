@@ -568,7 +568,7 @@ class TritonAttentionImpl(AttentionImpl):
         self.supports_quant_query_input = current_platform.is_cuda()
         if current_platform.is_rocm():
             # Enable GPUs with fp8 MMA support
-            from vllm.platforms.rocm import on_gfx11, on_gfx906, on_gfx90a
+            from vllm.platforms.rocm import on_gfx11, on_gfx90a, on_gfx906
 
             self.supports_quant_query_input = not (
                 on_gfx906() or on_gfx90a() or on_gfx11()
@@ -776,6 +776,8 @@ class TritonAttentionImpl(AttentionImpl):
         if self._kv_quant_mode == KVQuantMode.FP8_PER_TOKEN_HEAD:
             key_cache = key_cache.view(self.fp8_dtype)
             value_cache = value_cache.view(self.fp8_dtype)
+        if self._set_kv_ptr_range:
+            set_triton_ptr_range(kv_cache, key_cache, value_cache)
         return key_cache, value_cache
 
     def _forward_encoder_attention(
