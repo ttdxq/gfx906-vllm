@@ -14,6 +14,7 @@ outweigh savings on short outputs; other serving configurations retain opt-in.
 import heapq
 import os
 from dataclasses import dataclass
+from math import gcd
 
 import torch
 import triton
@@ -119,6 +120,32 @@ class ExpertCacheEntry:
 
 
 @triton.jit
+def _invalidate_staging_prefix(
+    resident,
+    slots,
+    pointers1,
+    pointers2,
+    base1,
+    base2,
+    scratch_end,
+    EXPERTS: tl.constexpr,
+    BYTES1: tl.constexpr,
+    BYTES2: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    experts = tl.arange(0, BLOCK)
+    valid = experts < EXPERTS
+    live = tl.load(resident + experts, valid, other=False)
+    p1 = tl.load(pointers1 + experts, valid, other=0)
+    p2 = tl.load(pointers2 + experts, valid, other=0)
+    lost = valid & live & ((p1 < scratch_end) | (p2 < scratch_end))
+    tl.store(resident + experts, False, lost)
+    tl.store(slots + experts, -1, lost)
+    tl.store(pointers1 + experts, base1 + experts.to(tl.int64) * BYTES1, lost)
+    tl.store(pointers2 + experts, base2 + experts.to(tl.int64) * BYTES2, lost)
+
+
+@triton.jit
 def _plan_cache_update(
     selected,
     resident,
@@ -137,7 +164,11 @@ def _plan_cache_update(
     experts = tl.load(selected + slots, valid, other=0).to(tl.int32)
     if REUSE:
         previous = tl.load(slot_experts + slots, valid, other=0)
-        keep = valid & tl.load(resident + previous, valid, other=0)
+        keep = (
+            valid
+            & tl.load(resident + previous, valid, other=0)
+            & (tl.load(old_slots + previous, valid, other=-1) == slots)
+        )
         fresh = valid & (tl.load(old_slots + experts, valid, other=-1) < 0)
     else:
         previous = tl.full((BLOCK,), 0, tl.int32)
@@ -185,7 +216,7 @@ def _copy_pending_experts(
 class GGUFMoEExpertCache:
     """One eager stream owns the shared staging/cache storage on this device.
 
-    Prefill invalidates residency before staging writes any weights. The first
+    Prefill invalidates residents covered by its staging prefix. The first
     decode fills the hottest experts seen in prefill, then retains them across
     tokens. Periodic refresh retains selected residents and copies only incoming
     experts. Route counts are read back only when budgeting a refresh.
@@ -202,6 +233,8 @@ class GGUFMoEExpertCache:
         self.generation = -1
         self.stream: int | None = None
         self.next_refresh = 1
+        self.staging_prefix = 0
+        self.staging_sources: dict[int, tuple[torch.Tensor, int]] = {}
         self.refresh_interval = max(
             1, int(os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "256"))
         )
@@ -269,6 +302,54 @@ class GGUFMoEExpertCache:
             BLOCK=256,
         )
         return entry if decode and self.ready and entry.slots else None
+
+    def prepare_staging(
+        self, scratch_bytes: int
+    ) -> dict[int, tuple[torch.Tensor, int]] | None:
+        """Protect source pointers while holding the staging lease's lock."""
+        if (
+            self.pool.buffer is None
+            or self.generation != self.pool.generation
+            or self.stream != torch.cuda.current_stream(self.device).cuda_stream
+            or not 0 < scratch_bytes <= self.pool.max_bytes
+        ):
+            return None
+        self.ready = False
+        if scratch_bytes <= self.staging_prefix:
+            return self.staging_sources
+        prefix = max(self.staging_prefix, scratch_bytes)
+        end = self.pool.buffer.data_ptr() + prefix
+        sources = {}
+        for entry in self.entries.values():
+            if not entry.slots or entry.layout is None:
+                continue
+            if prefix > self.staging_prefix:
+                _invalidate_staging_prefix[(1,)](
+                    entry.resident,
+                    entry.expert_slots,
+                    *entry.pointers,
+                    *(w.data_ptr() for w in entry.weights),
+                    end,
+                    EXPERTS=entry.counts.numel(),
+                    BYTES1=entry.weights[0][0].numel()
+                    * entry.weights[0].element_size(),
+                    BYTES2=entry.weights[1][0].numel()
+                    * entry.weights[1].element_size(),
+                    BLOCK=triton.next_power_of_2(entry.counts.numel()),
+                )
+            w1_bytes = entry.weights[0][0].numel() * entry.weights[0].element_size()
+            # W1 precedes W2; if even the last W1 slot is covered, no pair
+            # survives and a regular contiguous copy avoids pointer overhead.
+            if entry.layout[0] + (entry.slots - 1) * w1_bytes >= end:
+                cached_start = entry.layout[0]
+                for w, p in zip(entry.weights, entry.pointers):
+                    expert_bytes = w[0].numel() * w.element_size()
+                    alignment = gcd(w.data_ptr(), cached_start, expert_bytes, 16)
+                    sources[w.data_ptr()] = (p, alignment)
+                    cached_start += entry.slots * expert_bytes
+        self.staging_prefix = prefix
+        self.staging_sources = sources
+        return sources
 
     def reserve_extra_memory(self, available_bytes: int) -> int:
         """Grow the shared allocation within measured spare memory at startup."""
@@ -422,6 +503,8 @@ class GGUFMoEExpertCache:
                 else:
                     entry.counts.mul_(0.25)
             self.ready = True
+            self.staging_prefix = 0
+            self.staging_sources = {}
             self.generation = self.pool.generation
             self.refreshes += 1
             self.next_refresh = self.steps + (

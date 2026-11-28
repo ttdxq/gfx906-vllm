@@ -2023,6 +2023,7 @@ def _fused_moe_gguf(
     expert_cache_default: bool = False,
     expert_cache_decode_tokens: int = 1,
 ) -> torch.Tensor:
+    expert_cache = None
     if (
         os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE", str(int(expert_cache_default))) == "1"
         and w1_offloaded
@@ -2042,7 +2043,8 @@ def _fused_moe_gguf(
         from vllm.platforms.rocm import on_gfx906
 
         if on_gfx906():
-            entry = get_gguf_expert_cache(x.device).observe(
+            expert_cache = get_gguf_expert_cache(x.device)
+            entry = expert_cache.observe(
                 w1, w2, topk_ids, expert_cache_decode_tokens
             )
             if entry is not None:
@@ -2084,11 +2086,36 @@ def _fused_moe_gguf(
             _gguf_moe_prefill_workspace(x, w1, topk_ids.shape[1], qweight_type)
         )
         if staging is not None:
+            if expert_cache is None and _env_flag("VLLM_GGUF_MOE_PREFILL_REUSE", True):
+                from vllm.model_executor.layers.quantization import (
+                    gguf_moe_expert_cache,
+                )
+
+                # Other quantizations may share this allocation without using
+                # the indirect decode kernels. Their staging must also protect
+                # any existing residents outside the overwritten prefix.
+                expert_cache = gguf_moe_expert_cache._CACHES.get(x.device)
+            scratch_bytes = max(
+                (
+                    w.numel() * w.element_size()
+                    for w, offloaded in ((w1, w1_offloaded), (w2, w2_offloaded))
+                    if offloaded
+                    and w.is_contiguous()
+                    and w.numel() * w.element_size() <= staging.max_bytes
+                ),
+                default=0,
+            )
             stack.enter_context(
                 staging.lease(
                     topk_ids,
                     w1.shape[0],
                     compact=staging.can_compact(w1, w2, w1_offloaded, w2_offloaded),
+                    cache=(
+                        expert_cache
+                        if _env_flag("VLLM_GGUF_MOE_PREFILL_REUSE", True)
+                        else None
+                    ),
+                    scratch_bytes=scratch_bytes,
                 )
             )
         return _fused_moe_gguf_impl(

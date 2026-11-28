@@ -227,6 +227,85 @@ def test_expert_cache_adapts_after_long_prefill(monkeypatch):
     assert not entry.resident[0] and not entry.resident[1]
 
 
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("w1_rows,w2_rows,cols", [(32, 16, 256), (31, 17, 257)])
+@torch.inference_mode()
+def test_prefill_reuses_uncovered_residents_and_refills_overwritten_slots(
+    compact, w1_rows, w2_rows, cols
+):
+    """Staging keeps safe HBM sources across chunks and refills only lost slots."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    layers = []
+    for index in range(2):
+        layer = torch.nn.Module()
+        for name, rows in (("w1", w1_rows), ("w2", w2_rows)):
+            data = torch.arange(8 * rows * cols, device=device).to(torch.uint8)
+            layer.register_parameter(
+                name,
+                torch.nn.Parameter(
+                    data.view(8, rows, cols)
+                    + torch.arange(8, device=device, dtype=torch.uint8).view(8, 1, 1)
+                    * 17
+                    + index * 13,
+                    requires_grad=False,
+                ),
+            )
+        UVAOffloader(2**30, {"w1", "w2"}).wrap_modules(iter([layer]))
+        layers.append(layer)
+    pair_bytes = sum(w[0].numel() for w in layers[0].parameters())
+    pool = GGUFMoEStaging(device, 8 * pair_bytes)
+    cache = GGUFMoEExpertCache(device, pool)
+    prompt = torch.tensor([[7, 2, 1, 5]] * 32, device=device, dtype=torch.int32)
+    for layer in layers:
+        cache.observe(layer.w1, layer.w2, prompt)
+    for layer in layers:
+        cache.observe(layer.w1, layer.w2, prompt[:1])
+    entries = list(cache.entries.values())
+    generation = pool.generation
+    scratch = max(w.numel() for layer in layers for w in layer.parameters())
+    # Include a UVA miss, and enough experts to keep the compact route sparse.
+    routes = torch.tensor([[7, 2, 0]] * 32, device=device, dtype=torch.int32)
+    for _ in range(2):
+        for layer in layers:
+            cache.observe(layer.w1, layer.w2, prompt)
+            with pool.lease(
+                routes, 8, compact=compact, cache=cache, scratch_bytes=scratch
+            ):
+                assert pool.generation == generation
+                for weight in layer.parameters():
+                    staged = pool.stage(weight, True)
+                    expected = weight[torch.unique(routes)] if compact else weight
+                    torch.testing.assert_close(staged, expected, rtol=0, atol=0)
+    # The first layer is covered completely, two slots in the second survive.
+    assert entries[0].resident.sum().item() == 0
+    assert entries[1].resident.sum().item() == 2
+    retained = [entry.resident.clone() for entry in entries]
+    pointers = [tuple(p.clone() for p in entry.pointers) for entry in entries]
+    for layer, entry, keep, old_pointers in zip(layers, entries, retained, pointers):
+        cache.observe(layer.w1, layer.w2, prompt[:1])
+        assert entry.stats[3].item() == (4 - keep.sum().item()) * pair_bytes
+        for actual, old in zip(entry.pointers, old_pointers):
+            torch.testing.assert_close(actual[keep], old[keep], rtol=0, atol=0)
+    # Read all experts through the same pointer gather used by prefill.
+    with pool.lease(cache=cache, scratch_bytes=scratch):
+        for layer in layers:
+            for weight in layer.parameters():
+                torch.testing.assert_close(
+                    pool.stage(weight, True), weight, rtol=0, atol=0
+                )
+    # An unprotected writer must invalidate even surviving pointers.
+    with pool.lease():
+        pool.buffer.fill_(255)
+    with pool.lease(cache=cache, scratch_bytes=scratch):
+        assert pool.generation > generation
+        torch.testing.assert_close(pool.stage(layers[1].w1, True), layers[1].w1)
+    cache.observe(layers[0].w1, layers[0].w2, prompt[:1])
+    generation = pool.generation
+    with pool.lease(cache=cache, scratch_bytes=scratch // 2):
+        torch.testing.assert_close(pool.stage(layers[1].w1, True), layers[1].w1)
+        assert pool.generation == generation + 1
+
+
 @pytest.mark.parametrize("interval,expected_slots", [(1, [4, 2]), (256, [6, 1])])
 @torch.inference_mode()
 def test_expert_cache_allocates_bytes_to_hot_layers(

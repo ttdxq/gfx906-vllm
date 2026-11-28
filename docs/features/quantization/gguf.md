@@ -171,6 +171,14 @@ supported grouped MMQ formats, including mixed gate/up and down quantization.
 Other activations retain the separate path. Set
 `VLLM_GGUF_MOE_PREFILL_FUSED_ACT=0` to disable this fusion.
 
+When the eager expert cache is active, prefill staging preserves resident
+experts beyond its overwritten prefix and reads those packed weights from HBM.
+Overwritten slots fall back to UVA and are refilled before decode uses them.
+This shares the existing allocation without reserving additional memory.
+Packed-weight copies are format independent; resident experts still follow
+the cache's supported quantization formats, device, stream, and serving limits. Set
+`VLLM_GGUF_MOE_PREFILL_REUSE=0` to restore full invalidation on each staging lease.
+
 Eager prefill batches larger than four tokens share the W1 MMVQ output and
 Q8 activation scratch across layers and tail shapes. This scratch belongs
 to each runner execution slot and grows only during warmup. Larger unwarmed
