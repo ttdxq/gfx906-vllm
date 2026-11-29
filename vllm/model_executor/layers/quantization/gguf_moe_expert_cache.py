@@ -7,8 +7,9 @@ without DBO. Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. An explicit
 VLLM_GGUF_MOE_PREFILL_STAGING_MB fixes residency capacity; otherwise eligible
 workers can grow the shared allocation within profiled memory headroom.
 VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH controls
-the refresh interval (256 decode steps by default). Filling the cache can
-outweigh savings on short outputs; other serving configurations retain opt-in.
+the maximum refresh interval (256 decode steps by default). Early decode
+refreshes back off from 16 steps as route estimates accumulate. Filling the
+cache can outweigh savings on short outputs; other configurations retain opt-in.
 """
 
 import heapq
@@ -383,6 +384,12 @@ class GGUFMoEExpertCache:
             return target - current
 
     def _fill(self, stream: torch.cuda.Stream) -> None:
+        # A short decode sample must not freeze the prompt's expert selection
+        # for a full steady-state interval. Double the observation window until
+        # reaching the configured limit, without per-token host readbacks.
+        refresh_after = min(
+            self.refresh_interval, max(16, 1 << self.steps.bit_length())
+        )
         with self.pool.lock:
             if self.pool.max_bytes <= 0:
                 return
@@ -426,9 +433,7 @@ class GGUFMoEExpertCache:
                     [entry.pair_bytes for entry in entries],
                     storage.numel(),
                     capacities,
-                    min(16, self.refresh_interval)
-                    if self.steps == 1
-                    else self.refresh_interval,
+                    refresh_after,
                 )
             offset = 0
             for entry, slots in zip(entries, capacities):
@@ -507,11 +512,7 @@ class GGUFMoEExpertCache:
             self.staging_sources = {}
             self.generation = self.pool.generation
             self.refreshes += 1
-            self.next_refresh = self.steps + (
-                min(16, self.refresh_interval)
-                if self.steps == 1
-                else self.refresh_interval
-            )
+            self.next_refresh = self.steps + refresh_after
 
 
 _CACHES: dict[torch.device, GGUFMoEExpertCache] = {}

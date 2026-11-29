@@ -227,6 +227,48 @@ def test_expert_cache_adapts_after_long_prefill(monkeypatch):
     assert not entry.resident[0] and not entry.resident[1]
 
 
+@pytest.mark.parametrize("interval", [32, 256])
+@torch.inference_mode()
+def test_expert_cache_tracks_changing_early_decode_routes(monkeypatch, interval):
+    """Adapt after the first short decode sample, then back off when stable."""
+    monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", str(interval))
+    device = torch.device("cuda", torch.cuda.current_device())
+    weights = tuple(
+        torch.full((8, 32, 16), value, dtype=torch.uint8, device=device)
+        for value in (19, 37)
+    )
+    pair_bytes = sum(w[0].numel() for w in weights)
+    pool = GGUFMoEStaging(device, 2 * pair_bytes)
+    cache = GGUFMoEExpertCache(device, pool)
+    prompt = torch.tensor([[0, 1]] * 16384, device=device, dtype=torch.int32)
+    initial = torch.tensor([[6, 7]], device=device, dtype=torch.int32)
+    changed = torch.tensor([[2, 3]], device=device, dtype=torch.int32)
+    cache.observe(*weights, prompt)
+    for _ in range(17):
+        entry = cache.observe(*weights, initial)
+    assert entry.resident[6] and entry.resident[7]
+    for _ in range(32):
+        entry = cache.observe(*weights, changed)
+    assert entry.resident[2] and entry.resident[3]
+    # Exactly three pairs of experts were copied; steady refreshes retain them.
+    copied = 6 * pair_bytes
+    assert entry.stats[3].item() == copied
+    for _ in range(1024 - 49):
+        cache.observe(*weights, changed)
+    assert cache.refreshes <= (1024 + interval - 1) // interval + 4
+    assert cache.next_refresh - cache.steps <= interval
+    assert entry.stats[3].item() == copied
+    assert entry.stats[0].item() - entry.stats[1].item() <= 2 * (16 + 32)
+    # A new prompt resets the adaptation window and staging invalidation.
+    cache.observe(*weights, prompt)
+    with pool.lease():
+        pool.buffer.zero_()
+    cache.observe(*weights, initial)
+    assert cache.steps == 1
+    assert cache.next_refresh == 17
+    assert entry.stats[3].item() == 2 * pair_bytes
+
+
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("w1_rows,w2_rows,cols", [(32, 16, 256), (31, 17, 257)])
 @torch.inference_mode()

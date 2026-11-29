@@ -84,10 +84,14 @@ to distribute space across layers, changing partitions only when predicted
 saved host reads exceed the cost of rebuilding displaced residents. Periodic
 refreshes retain selected experts in their existing slots and copy only newly
 selected experts, preserving packed quantization bytes. Reusing staging for
-prefill or changing the cache layout triggers a rebuild. The refresh interval
-is controlled by `VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH` (default: 256 decode steps).
-The first refresh happens after at most 16 decode steps so a long prompt's
-route counts do not dominate generation. A small route-count readback occurs
+prefill or changing the cache layout triggers a rebuild. The maximum refresh
+interval is controlled by `VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH` (default: 256 decode steps).
+Early decode starts with an interval of at most 16 steps, then doubles the
+observation window until the configured limit. With the default setting,
+refreshes happen at steps 1, 17, 49, 113, 241, then every 256 steps. This adapts
+to changing routes after a long prompt without retaining an early short sample
+for a full steady-state interval. Partition changes must repay their copy cost
+within the next refresh window. A small route-count readback occurs
 only during refresh, not on every token;
 `VLLM_GGUF_MOE_EXPERT_CACHE=0` disables the cache.
 
