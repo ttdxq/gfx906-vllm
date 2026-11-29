@@ -4,7 +4,6 @@
 
 import os
 
-import numpy as np
 import torch
 
 from vllm.platforms import current_platform
@@ -26,6 +25,8 @@ ENABLE_GFX906_TRITON_MROPE = os.getenv("VLLM_GFX906_TRITON_MROPE", "1").lower() 
 def _triton_mrope_forward(
     q_ptr,
     k_ptr,
+    q_token_stride,
+    k_token_stride,
     cos,
     sin,
     num_tokens,
@@ -48,9 +49,9 @@ def _triton_mrope_forward(
     # and supports cos and sin cache with shape (3, num_tokens, rotary_dim // 2)
     # instead of (3, bsz, seq_len, head_dim), also supports interleaved rotary
     pid = tl.program_id(0)
-    # locate start address
-    q_ptr = q_ptr + pid * (n_qh * hd)
-    k_ptr = k_ptr + pid * (n_kh * hd)
+    # Large vision batches can exceed the 32-bit range for row offsets.
+    q_ptr = q_ptr + pid.to(tl.int64) * q_token_stride
+    k_ptr = k_ptr + pid.to(tl.int64) * k_token_stride
 
     # ####################################################################
     # get the cos(mθ_{i...d/2}) and sin(mθ_{i...d/2}) for token position
@@ -195,6 +196,9 @@ def triton_mrope(
             adjacent (GPT-J) layout.
 
     """
+    # Rows must be dense, but padding between rows is supported.
+    assert q.dim() == 2 and q.stride(-1) == 1
+    assert k.dim() == 2 and k.stride(-1) == 1
     n_row, n_q_head_head_dim = q.shape
     n_q_head = n_q_head_head_dim // head_size
     n_kv_head = k.shape[1] // head_size
@@ -202,10 +206,6 @@ def triton_mrope(
     pad_n_q_head = triton.next_power_of_2(n_q_head)
     pad_n_kv_head = triton.next_power_of_2(n_kv_head)
 
-    # ensure tensors passed into the kernel are contiguous.
-    # It will be no-op if they are already contiguous
-    q = q.contiguous()
-    k = k.contiguous()
     cos = cos.contiguous()
     sin = sin.contiguous()
 
@@ -217,6 +217,8 @@ def triton_mrope(
     _triton_mrope_forward[(n_row,)](
         q,
         k,
+        q.stride(0),
+        k.stride(0),
         cos,
         sin,
         n_row,
@@ -568,18 +570,3 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
             )
             for _ in range(3)
         ]
-
-    @staticmethod
-    def get_next_input_positions_tensor(
-        out: np.ndarray,
-        out_offset: int,
-        mrope_position_delta: int,
-        context_len: int,
-        num_new_tokens: int,
-    ):
-        values = np.arange(
-            mrope_position_delta + context_len,
-            mrope_position_delta + context_len + num_new_tokens,
-            dtype=out.dtype,
-        )
-        out[:, out_offset : out_offset + num_new_tokens] = values

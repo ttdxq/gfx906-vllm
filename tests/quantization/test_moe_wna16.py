@@ -11,6 +11,17 @@ from compressed_tensors.quantization import (
     QuantizationType,
 )
 
+from vllm.model_executor.layers.fused_moe import (
+    RoutedExperts,
+    UnquantizedFusedMoEMethod,
+)
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    RoutingMethodType,
+)
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16MoEBackend,
     _backend_incompatibility_reason,
@@ -29,10 +40,85 @@ from vllm.model_executor.layers.quantization.moe_wna16 import (
     MoeWNA16Method,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx906
 
 
 def test_map_wna16_backend_supports_triton():
     assert map_wna16_backend("triton") == WNA16MoEBackend.TRITON
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform.is_rocm() and on_gfx906()),
+    reason="Requires gfx906 native WNA16 and Torch fallback dispatch",
+)
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("group_size", [32, 64, 128, 256])
+def test_gfx906_moe_wna16_modular_output(
+    bits, group_size, default_vllm_config, workspace_init
+):
+    from tests.kernels.moe.utils import make_dummy_moe_config
+
+    width = 256
+    moe_config = make_dummy_moe_config(
+        num_experts=2,
+        experts_per_token=2,
+        hidden_dim=width,
+        intermediate_size=width,
+        in_dtype=torch.float16,
+    )
+    moe_config.moe_backend = "triton"
+    quant_config = MoeWNA16Config.from_config(
+        {
+            "quant_method": "gptq",
+            "bits": bits,
+            "group_size": group_size,
+            "desc_act": False,
+            "sym": True,
+        }
+    )
+    expert_map = ExpertMapManager(
+        max_num_batched_tokens=2,
+        top_k=2,
+        global_num_experts=2,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=moe_config.moe_parallel_config,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    with torch.device("cuda"):
+        layer = RoutedExperts(
+            "experts", torch.float16, moe_config, quant_config, expert_map
+        )
+        # One nonzero column in the gate, up, and down projections.
+        zero = 1 << (bits - 1)
+        packed_zero = zero if bits == 8 else zero | (zero << 4)
+        layer.w13_qweight.fill_(packed_zero)
+        layer.w2_qweight.fill_(packed_zero)
+        layer.w13_scales.fill_(0.5)
+        layer.w2_scales.fill_(0.5)
+        for expert in range(2):
+            layer.w13_qweight[expert, 0, 0] = packed_zero + expert + 1
+            layer.w13_qweight[expert, width, 0] = packed_zero + 2
+            layer.w2_qweight[expert, 0, 0] = packed_zero + 2
+
+        method = layer.quant_method
+        assert isinstance(method, MoeWNA16Method)
+        method.process_weights_after_loading(layer)
+        assert (method.moe_kernel is not None) == (group_size <= 128)
+
+        x = torch.zeros(2, width, dtype=torch.float16)
+        x[:, 0] = torch.tensor([1.0, -0.5])
+        topk_ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)
+        topk_weights = torch.tensor([[0.25, 0.75], [0.5, 0.5]])
+        expected = torch.zeros_like(x)
+        gate = x[:, :1].float() * (topk_ids + 1) * 0.5
+        expected[:, 0] = (torch.nn.functional.silu(gate) * x[:, :1] * topk_weights).sum(
+            1
+        )
+
+        result = layer.forward_modular(x, topk_weights, topk_ids)
+        torch.testing.assert_close(result, expected, atol=5e-4, rtol=2e-3)
 
 
 @pytest.mark.parametrize(
@@ -175,7 +261,6 @@ def test_compressed_tensors_nfirst_weights_pass_through_for_triton():
         backend=WNA16MoEBackend.TRITON,
         layer=torch.nn.Module(),
         quant_config=quant_config,
-        input_dtype=None,
         w13=w13,
         w2=w2,
         w13_scale=w13_scale,
@@ -205,7 +290,6 @@ def test_gptq_nfirst_weights_pass_through_for_triton():
         backend=WNA16MoEBackend.TRITON,
         layer=torch.nn.Module(),
         quant_config=quant_config,
-        input_dtype=None,
         w13=w13,
         w2=w2,
         w13_scale=w13_scale,
@@ -454,7 +538,7 @@ def test_xpu_platform_supports_moe_wna16():
 
 
 def _channelwise_int4_args() -> QuantizationArgs:
-    """A per-channel int4 checkpoint, which leaves ``group_size`` unset."""
+    """A per-channel int4 checkpoint, which leaves `group_size` unset."""
     args = QuantizationArgs(
         num_bits=4,
         type=QuantizationType.INT,
@@ -505,7 +589,7 @@ def test_wna16_oracle_accepts_unset_group_size(backend):
 def test_compressed_tensors_wna16_moe_marlin_prep_with_unset_group_size():
     """Load a per-channel checkpoint through the Marlin path end to end.
 
-    ``__init__`` and Marlin weight prep read ``group_size`` independently, so
+    `__init__` and Marlin weight prep read `group_size` independently, so
     both have to normalise the unset value. The post-repack shapes prove prep
     ran with the Marlin K/N rather than merely returning something.
     """
@@ -563,9 +647,9 @@ def test_compressed_tensors_wna16_moe_marlin_prep_with_unset_group_size():
 def test_moe_wna16_w13_qzeros_shard_split_int8_asym_gptq(monkeypatch):
     """8-bit asymmetric GPTQ MoE must split w13 zero-points by pack factor.
 
-    ``w13_qzeros`` is packed along the intermediate dim by ``bit8_pack_factor``,
+    `w13_qzeros` is packed along the intermediate dim by `bit8_pack_factor`,
     so the gate/up (w1/w3) boundary in the weight loader is
-    ``shard_size // bit8_pack_factor``. Hardcoding ``shard_size // 2`` only
+    `shard_size // bit8_pack_factor`. Hardcoding `shard_size // 2` only
     holds for 4-bit and raises a shape mismatch when loading an 8-bit
     (unpacked) checkpoint.
     """
@@ -633,3 +717,91 @@ def test_moe_wna16_w13_qzeros_shard_split_int8_asym_gptq(monkeypatch):
     expected_w3 = raw_w3.view(torch.uint8).T + 1
     assert torch.equal(layer.w13_qzeros[0, :intermediate].cpu(), expected_w1)
     assert torch.equal(layer.w13_qzeros[0, intermediate:].cpu(), expected_w3)
+
+
+def _routed_experts_layer() -> RoutedExperts:
+    layer = object.__new__(RoutedExperts)
+    layer.moe_config = FusedMoEConfig(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=128,
+        intermediate_size=128,
+        num_local_experts=4,
+        num_logical_experts=4,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=torch.bfloat16,
+        device="cpu",
+        routing_method=RoutingMethodType.Default,
+        intermediate_size_per_partition_unpadded=128,
+    )
+    return layer
+
+
+_GPTQ_BASE = {
+    "quant_method": "gptq",
+    "bits": 4,
+    "group_size": 128,
+    "desc_act": False,
+    "sym": True,
+}
+
+
+def _wna16_config(full_config: dict) -> MoeWNA16Config:
+    return MoeWNA16Config(
+        linear_quant_method=full_config.get("quant_method", "gptq"),
+        weight_bits=4,
+        group_size=128,
+        has_zp=False,
+        lm_head_quantized=False,
+        modules_to_not_convert=None,
+        full_config=full_config,
+    )
+
+
+_MAIN_EXPERTS = "language_model.model.layers.0.mlp.experts"
+_MTP_EXPERTS = "mtp.layers.0.mlp.experts"
+
+
+@pytest.mark.parametrize(
+    "extra, prefix, unquantized",
+    [
+        # The checkpoint keeps its MTP draft head out of quantization.
+        ({"dynamic": {r"-:.*mtp.*": {}}}, _MTP_EXPERTS, True),
+        # ... and its main-model experts stay quantized.
+        ({"dynamic": {r"-:.*mtp.*": {}}}, _MAIN_EXPERTS, False),
+        # A checkpoint that says nothing keeps every layer quantized.
+        ({}, _MTP_EXPERTS, False),
+        # A positive rule listed before the catch-all wins, as in
+        # navispace/Qwen3.6-35B-A3B-W8A16-GPTQ (its MTP experts are int8).
+        (
+            {"dynamic": {r"+:.*layers\.\d+\.mlp\.experts$": {}, "-:.*": {}}},
+            _MTP_EXPERTS,
+            False,
+        ),
+        # The quantized-module list names only the main model's experts.
+        (
+            {"modules_in_block_to_quantize": [f"{_MAIN_EXPERTS}.0.down_proj"]},
+            _MTP_EXPERTS,
+            True,
+        ),
+    ],
+)
+def test_moe_wna16_experts_follow_the_checkpoint_exclusions(
+    extra, prefix, unquantized, monkeypatch, default_vllm_config
+):
+    """Routed experts the checkpoint left unquantized must not get WNA16 kernels.
+
+    `--quantization moe_wna16` only knew `modules_to_not_convert`, so a GPTQ
+    checkpoint that declares its exclusions in `dynamic` rules or in
+    `modules_in_block_to_quantize` used to allocate `*_qweight` for a layer whose
+    weights are plain BF16.
+    """
+    monkeypatch.setattr(
+        moe_wna16, "select_wna16_moe_backend", lambda **kwargs: (None, None)
+    )
+    config = _wna16_config({**_GPTQ_BASE, **extra})
+
+    method = config.get_quant_method(_routed_experts_layer(), prefix)
+
+    assert isinstance(method, UnquantizedFusedMoEMethod) is unquantized

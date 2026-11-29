@@ -15,6 +15,7 @@ from transformers import (
     Gemma4VisionConfig,
     PretrainedConfig,
     PreTrainedTokenizerFast,
+    Qwen4ExpVisionConfig,
     SiglipVisionConfig,
 )
 
@@ -610,6 +611,80 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
     return config_dict
 
 
+def _qwen4exp_gguf_vision_config(mmproj_path: str) -> Qwen4ExpVisionConfig:
+    reader = gguf.GGUFReader(mmproj_path)
+    projector = _read_gguf_scalar(reader, "clip.projector_type")
+    if projector != "qwen3vl_merger":
+        raise ValueError(f"Unsupported Qwen4Exp GGUF projector: {projector!r}")
+    fields = {
+        "depth": "block_count",
+        "hidden_size": "embedding_length",
+        "intermediate_size": "feed_forward_length",
+        "num_heads": "attention.head_count",
+        "patch_size": "patch_size",
+        "spatial_merge_size": "spatial_merge_size",
+        "out_hidden_size": "projection_dim",
+    }
+    values = {}
+    for name, suffix in fields.items():
+        value = _read_gguf_scalar(reader, f"clip.vision.{suffix}")
+        if value is None:
+            raise ValueError(f"Qwen4Exp mmproj lacks clip.vision.{suffix}")
+        values[name] = int(value)
+    tensors = {tensor.name: tensor for tensor in reader.tensors}
+    position = tensors.get("v.position_embd.weight")
+    if position is None:
+        raise ValueError("Qwen4Exp mmproj lacks position embeddings")
+    values["num_position_embeddings"] = int(position.shape[1])
+    values["temporal_patch_size"] = 2 if "v.patch_embd.weight.1" in tensors else 1
+    config = Qwen4ExpVisionConfig(
+        **values,
+        rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
+    )
+    deepstack = _read_gguf_scalar(reader, "clip.vision.is_deepstack_layers", [])
+    if isinstance(deepstack, bool):
+        deepstack = [deepstack]
+    config.deepstack_visual_indexes = [
+        i for i, enabled in enumerate(deepstack) if enabled
+    ]
+    return config
+
+
+def _write_qwen4exp_gguf_processor(model: str, tokenizer_dir: Path) -> None:
+    mmproj = detect_gguf_multimodal(model)
+    if mmproj is None:
+        return
+    vision = _qwen4exp_gguf_vision_config(str(mmproj))
+    reader = gguf.GGUFReader(str(mmproj))
+    config = {
+        "processor_class": "Qwen3VLProcessor",
+        "patch_size": vision.patch_size,
+        "temporal_patch_size": vision.temporal_patch_size,
+        "merge_size": vision.spatial_merge_size,
+        "do_resize": True,
+        "do_rescale": True,
+        "rescale_factor": 1 / 255,
+        "do_normalize": True,
+        "do_convert_rgb": True,
+    }
+    for name in ("image_mean", "image_std"):
+        value = _read_gguf_scalar(reader, f"clip.vision.{name}")
+        if value is None:
+            raise ValueError(f"Qwen4Exp mmproj lacks clip.vision.{name}")
+        config[name] = value
+    for filename, extra in (
+        ("preprocessor_config.json", {"image_processor_type": "Qwen2VLImageProcessor"}),
+        (
+            "video_preprocessor_config.json",
+            {"video_processor_type": "Qwen3VLVideoProcessor"},
+        ),
+    ):
+        path = tokenizer_dir / filename
+        data = json.dumps(config | extra, indent=2) + "\n"
+        if not path.is_file() or path.read_text() != data:
+            path.write_text(data, encoding="utf-8")
+
+
 def gemma4_gguf_config_dict(model: str) -> dict | None:
     """Build a Gemma4 config from the model GGUF metadata."""
     try:
@@ -975,6 +1050,8 @@ def _materialize_gguf_tokenizer(
     config_json = json.dumps(config_dict, indent=2) + "\n"
     if not config_path.is_file() or config_path.read_text() != config_json:
         config_path.write_text(config_json, encoding="utf-8")
+    if family == "qwen4exp":
+        _write_qwen4exp_gguf_processor(model, tokenizer_dir)
     if (tokenizer_dir / "tokenizer.json").is_file():
         return str(tokenizer_dir)
 
@@ -1012,7 +1089,7 @@ def qwen4exp_gguf_tokenizer_path(model: str) -> str | None:
 
 @lru_cache
 def gguf_multimodal_processor_repo(model: str) -> str | None:
-    """Return the original HF repo needed for multimodal GGUF processing.
+    """Return the processor repository or local metadata directory for a GGUF.
 
     Reads one fixed metadata field from the (potentially very large) GGUF
     file, so the result is cached per model path; constructing GGUFReader
@@ -1025,6 +1102,9 @@ def gguf_multimodal_processor_repo(model: str) -> str | None:
         reader = gguf.GGUFReader(str(model))
     except Exception:
         return None
+
+    if _read_gguf_scalar(reader, "general.architecture") == "qwen4exp":
+        return qwen4exp_gguf_tokenizer_path(model)
 
     repo_url = _read_gguf_scalar(reader, "general.base_model.0.repo_url")
     if not isinstance(repo_url, str):
@@ -1064,6 +1144,17 @@ def maybe_patch_hf_config_from_gguf(
     if mmproj_path is not None:
         gemma4_vision_config = extract_gemma4_vision_config_from_gguf(str(mmproj_path))
         vision_config = extract_vision_config_from_gguf(str(mmproj_path))
+
+        if hf_config.model_type == "qwen4_exp":
+            hf_config.vision_config = _qwen4exp_gguf_vision_config(str(mmproj_path))
+            if (
+                hf_config.vision_config.out_hidden_size
+                != hf_config.text_config.hidden_size
+            ):
+                raise ValueError(
+                    "Qwen4Exp mmproj output width differs from text hidden size"
+                )
+            hf_config.architectures = ["Qwen4ExpForConditionalGeneration"]
 
         if gemma4_vision_config is not None and hf_config.model_type == "gemma4":
             hf_config.vision_config = gemma4_vision_config

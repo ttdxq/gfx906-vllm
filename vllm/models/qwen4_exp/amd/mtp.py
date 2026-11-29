@@ -6,8 +6,8 @@ The MTP draft model reuses the Qwen4Exp backbone (PLE/HC/MoE) but:
   - drops all multi-modal handling (text-only),
   - forces PLE off while keeping the main model's HC stream count,
   - fuses the backbone hidden and the new-token embedding via
-    ``residual_linear_shared`` (fc_embedding + shared fc_hidden) instead of
-    the ``Linear(2H, H)`` + repeat used by other MTP variants,
+    `residual_linear_shared` (fc_embedding + shared fc_hidden) instead of
+    the `Linear(2H, H)` + repeat used by other MTP variants,
   - emits TWO hidden streams per step (scheme A): a single stream [T, H]
     (final-mixer collapsed, fed to the LM head) and a pre-final-mixer
     multi stream [T, hc_count*H] (fed to the next draft step).
@@ -22,7 +22,6 @@ from transformers import Qwen4ExpTextConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, replace, set_current_vllm_config
-from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -35,7 +34,6 @@ from vllm.model_executor.models.interfaces import SupportsHCSP, SupportsPP
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
-    PPMissingLayer,
     WeightsMapper,
     get_draft_quant_config,
     get_fused_shared_expert_layers,
@@ -147,6 +145,7 @@ def _remap_mtp_weight_name(name: str) -> str | None:
 def _make_draft_vllm_config(
     vllm_config: VllmConfig,
     mtp_start_layer_idx: int,
+    num_mtp_layers: int,
 ) -> VllmConfig:
     """Ensure that the draft model config is set in the vLLM config."""
     speculative_config = vllm_config.speculative_config
@@ -181,6 +180,15 @@ def _make_draft_vllm_config(
                 draft_quant_config,
                 "quantized_layers",
                 _remap_quantized_layers(quantized_layers, mtp_start_layer_idx),
+            )
+        if draft_quant_config.get_name() == "quark":
+            draft_quant_config.apply_vllm_mapper(
+                WeightsMapper(
+                    orig_to_new_prefix={
+                        f"mtp.layers.{i}.": f"mtp.layers.{mtp_start_layer_idx + i}."
+                        for i in range(num_mtp_layers)
+                    }
+                )
             )
 
     draft_vllm_config = replace(
@@ -225,6 +233,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.draft_vllm_config = _make_draft_vllm_config(
             vllm_config,
             self.mtp_start_layer_idx,
+            self.num_mtp_layers,
         )
         with set_current_vllm_config(self.draft_vllm_config, prefix=prefix):
             self.embed_tokens = VocabParallelEmbedding(
@@ -314,39 +323,26 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         hc_count = self.hc_count
         hidden_size = self.hidden_size
 
-        # Branch on the inputs, not the rank: the drafter is built entirely on
-        # the last PP stage, where `is_first_rank` is False.
-        if intermediate_tensors is None:
-            assert hidden_states is not None
-            if inputs_embeds is None:
-                assert input_ids is not None
-                inputs_embeds = self.embed_input_ids(input_ids)
-            # Normalize the embedding and every HC hidden branch separately.
-            inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+        assert hidden_states is not None
+        if inputs_embeds is None:
+            assert input_ids is not None
+            inputs_embeds = self.embed_input_ids(input_ids)
+        # Normalize the embedding and every HC hidden branch separately.
+        inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
 
-            # Backbone hidden is multi-stream [T, hc_count*H] (scheme A:
-            # the main model truly emits the pre-final-mixer multi stream
-            # on the first step; subsequent steps reuse the prior draft
-            # step's multi stream).
-            num_tokens = hidden_states.shape[0]
-            hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
-            hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(
-                num_tokens, hc_count, hidden_size
-            )
-            expanded_embedding = inputs_embeds.unsqueeze(-2).expand(
-                -1, hc_count, -1
-            )
-            eh_input = torch.cat([expanded_embedding, hidden_states], dim=-1)
-            hidden_states, _ = self.eh_proj(eh_input.flatten(0, 1))
-            hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
-            hidden_states = hidden_states.flatten(-2)
-        else:
-            assert intermediate_tensors is not None
-            hidden_states = intermediate_tensors["hidden_states"]
+        # Keep the pre-final-mixer streams between draft steps.
+        num_tokens = hidden_states.shape[0]
+        hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(
+            num_tokens, hc_count, hidden_size
+        )
+        expanded_embedding = inputs_embeds.unsqueeze(-2).expand(-1, hc_count, -1)
+        eh_input = torch.cat([expanded_embedding, hidden_states], dim=-1)
+        hidden_states, _ = self.eh_proj(eh_input.flatten(0, 1))
+        hidden_states = hidden_states.reshape(num_tokens, hc_count * hidden_size)
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
@@ -362,15 +358,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             query_start_loc=None,
             ngram_context=None,
         )
-        if not get_pp_group().is_last_rank:
-            # As in the target model, PP carries a materialized tensor rather
-            # than the delayed hidden/output/injection tuple.
-            hidden_states = layer.mlp_hyper_connection.combine(
-                hidden_states, block_output, injection
-            )
-            return IntermediateTensors({"hidden_states": hidden_states})
-
-        # Last PP rank finalize. Keep both:
+        # Keep both:
         #   (A) sample_hidden_states [T, H]  -> single stream for the LM head
         #   (B) multi_hidden [T, hc_count*H] -> pre-final-mixer multi stream
         #       for the next draft step (zero extra compute, just kept).
@@ -444,21 +432,16 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             prefix=maybe_prefix(prefix, "mtp"),
         )
 
-        if get_pp_group().is_last_rank:
-            if config.tie_word_embeddings:
-                self.lm_head = self.model.embed_tokens
-            else:
-                with set_current_vllm_config(
-                    self.model.draft_vllm_config, prefix=prefix
-                ):
-                    self.lm_head = ParallelLMHead(
-                        config.vocab_size,
-                        config.hidden_size,
-                        quant_config=self.model.draft_vllm_config.quant_config,
-                        prefix=maybe_prefix(prefix, "lm_head"),
-                    )
+        if config.tie_word_embeddings:
+            self.lm_head = self.model.embed_tokens
         else:
-            self.lm_head = PPMissingLayer()
+            with set_current_vllm_config(self.model.draft_vllm_config, prefix=prefix):
+                self.lm_head = ParallelLMHead(
+                    config.vocab_size,
+                    config.hidden_size,
+                    quant_config=self.model.draft_vllm_config.quant_config,
+                    prefix=maybe_prefix(prefix, "lm_head"),
+                )
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (

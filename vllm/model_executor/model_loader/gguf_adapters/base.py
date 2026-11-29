@@ -40,6 +40,7 @@ _MULTIMODAL_GGUF_ARCHITECTURES = frozenset(
         "Gemma4ForConditionalGeneration",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
     }
 )
 

@@ -7,7 +7,7 @@ from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from threading import Lock
 from types import MappingProxyType
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import gguf
 import torch
@@ -52,6 +52,9 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 
 logger = init_logger(__name__)
 
@@ -495,8 +498,10 @@ class _GGUFMoEWorkspace:
                 stream.wait_event(self.done)
             self.buffer.record_stream(stream)
             output = self.buffer[:output_bytes].view(x.dtype).view(tokens * top_k, rows)
-            quant_x = self.buffer[quant_offset:size].view(torch.int32).view(
-                tokens, quant_cols
+            quant_x = (
+                self.buffer[quant_offset:size]
+                .view(torch.int32)
+                .view(tokens, quant_cols)
             )
             try:
                 yield output, quant_x
@@ -993,10 +998,7 @@ IQ_MOE_MMQ_QUANT_TYPES = {
     WeightType.IQ4_NL,
 }
 MOE_MMQ_QUANT_TYPES = (
-    STANDARD_QUANT_TYPES
-    | KQUANT_TYPES
-    | IQ_MOE_MMQ_QUANT_TYPES
-    | Q2_0_QUANT_TYPES
+    STANDARD_QUANT_TYPES | KQUANT_TYPES | IQ_MOE_MMQ_QUANT_TYPES | Q2_0_QUANT_TYPES
 )
 
 
@@ -1008,6 +1010,36 @@ def _gguf_moe_use_mmq(qweight_type: int, num_tokens: int) -> bool:
     return qweight_type not in IQ_MOE_MMQ_QUANT_TYPES or (
         ENABLE_GGUF_IQ_MOE_MMQ and num_tokens >= _gguf_iq_moe_mmq_min_tokens()
     )
+
+
+def _gguf_moe_prefill_token_tile(
+    x: torch.Tensor, quant_type: int, routed_tokens: int, experts: int, rows: int
+) -> int:
+    """Choose a grouped tile without synchronizing routing counts to the host."""
+    if (
+        x.dtype != torch.float16
+        or quant_type not in MOE_MMQ_QUANT_TYPES
+        or x.shape[1] < 256
+        or rows < 256
+        or not current_platform.is_rocm()
+        or not _env_flag("VLLM_GGUF_MOE_WIDE_MMQ", True)
+    ):
+        return 0
+    from vllm.platforms.rocm import on_gfx906
+
+    if not on_gfx906() or routed_tokens < 24 * experts:
+        return 0
+    # Padding dominates sparse groups. Q4_K keeps its faster original tile;
+    # Q8_0 also retains it until a wider shape has a measured advantage.
+    if quant_type in (8, 12):
+        return 0
+    if quant_type in (2, 3, 10, 13, 14, 20, 23) and routed_tokens < 48 * experts:
+        return 0
+    # Q4/Q5 reuse packed blocks efficiently across 64 tokens. IQ/K loaders
+    # expand blocks in LDS and favor 32 tokens under uneven expert routing.
+    if quant_type in (2, 3, 6, 7):
+        return 64
+    return 32
 
 
 def _iq_mmq_beats_dequant(
@@ -1991,6 +2023,7 @@ def _fused_moe_gguf(
     expert_cache_default: bool = False,
     expert_cache_decode_tokens: int = 1,
 ) -> torch.Tensor:
+    expert_cache = None
     if (
         os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE", str(int(expert_cache_default))) == "1"
         and w1_offloaded
@@ -2010,7 +2043,8 @@ def _fused_moe_gguf(
         from vllm.platforms.rocm import on_gfx906
 
         if on_gfx906():
-            entry = get_gguf_expert_cache(x.device).observe(
+            expert_cache = get_gguf_expert_cache(x.device)
+            entry = expert_cache.observe(
                 w1, w2, topk_ids, expert_cache_decode_tokens
             )
             if entry is not None:
@@ -2052,13 +2086,36 @@ def _fused_moe_gguf(
             _gguf_moe_prefill_workspace(x, w1, topk_ids.shape[1], qweight_type)
         )
         if staging is not None:
+            if expert_cache is None and _env_flag("VLLM_GGUF_MOE_PREFILL_REUSE", True):
+                from vllm.model_executor.layers.quantization import (
+                    gguf_moe_expert_cache,
+                )
+
+                # Other quantizations may share this allocation without using
+                # the indirect decode kernels. Their staging must also protect
+                # any existing residents outside the overwritten prefix.
+                expert_cache = gguf_moe_expert_cache._CACHES.get(x.device)
+            scratch_bytes = max(
+                (
+                    w.numel() * w.element_size()
+                    for w, offloaded in ((w1, w1_offloaded), (w2, w2_offloaded))
+                    if offloaded
+                    and w.is_contiguous()
+                    and w.numel() * w.element_size() <= staging.max_bytes
+                ),
+                default=0,
+            )
             stack.enter_context(
                 staging.lease(
                     topk_ids,
                     w1.shape[0],
-                    compact=staging.can_compact(
-                        w1, w2, w1_offloaded, w2_offloaded
+                    compact=staging.can_compact(w1, w2, w1_offloaded, w2_offloaded),
+                    cache=(
+                        expert_cache
+                        if _env_flag("VLLM_GGUF_MOE_PREFILL_REUSE", True)
+                        else None
                     ),
+                    scratch_bytes=scratch_bytes,
                 )
             )
         return _fused_moe_gguf_impl(
@@ -2154,8 +2211,20 @@ def _fused_moe_gguf_impl(
         )
         alignments: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
-        def mmq(inp, weight, weight_type, offloaded, product_top_k, tokens):
-            block_size = ops.ggml_moe_get_block_size(weight_type)
+        def mmq(
+            inp,
+            weight,
+            weight_type,
+            offloaded,
+            product_top_k,
+            tokens,
+            fused_silu=False,
+        ):
+            dispatch_input = inp[:, : inp.shape[1] // 2] if fused_silu else inp
+            token_tile = _gguf_moe_prefill_token_tile(
+                dispatch_input, weight_type, topk_ids.numel(), E, weight.shape[1]
+            )
+            block_size = token_tile or ops.ggml_moe_get_block_size(weight_type)
             if block_size not in alignments:
                 alignments[block_size] = timer.record(
                     "align", lambda: moe_align_block_size(topk_ids, block_size, E)
@@ -2168,6 +2237,8 @@ def _fused_moe_gguf_impl(
                 weight.shape[1],
                 product_top_k,
                 tokens,
+                block_size=token_tile,
+                fused_silu=fused_silu,
             )
 
         out = timer.record(
@@ -2187,11 +2258,25 @@ def _fused_moe_gguf_impl(
                 )
             ),
         )
-        out = timer.record("act", lambda: act(out))
+        fused_silu = (
+            w2_mmq
+            and activation == "silu"
+            and _env_flag("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", True)
+        )
+        if not fused_silu:
+            out = timer.record("act", lambda: act(out))
         out = timer.record(
             "w2",
             lambda: (
-                mmq(out, w2, qweight_type2, w2_offloaded, 1, num_tokens * top_k)
+                mmq(
+                    out,
+                    w2,
+                    qweight_type2,
+                    w2_offloaded,
+                    1,
+                    num_tokens * top_k,
+                    fused_silu=fused_silu,
+                )
                 if w2_mmq
                 else ops.ggml_moe_a8_vec(
                     out,

@@ -6,12 +6,8 @@ from typing import Any
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 logger = init_logger(__name__)
-
-# The dedicated hd256 kernel requires one 128-token page per tile.
-FA4_HD256_PAGE_SIZE = 128
 
 # Track whether upstream flash-attn is available on ROCm.
 # Set during module initialization and never modified afterwards.
@@ -53,9 +49,7 @@ elif current_platform.is_rocm():
 
         _ROCM_FLASH_ATTN_AVAILABLE = True
     except (ImportError, KeyError):
-        # ImportError: package missing. KeyError: the installed AMD
-        # flash-attn shim falls back to aiter, which raises KeyError for
-        # GPUs it does not support (e.g. gfx906); treat as unavailable.
+        # The AMD flash-attn shim can raise KeyError for unsupported GPUs.
 
         def flash_attn_varlen_func(*args: Any, **kwargs: Any) -> Any:  # type: ignore[no-redef,misc]
             package = "aiter" if on_gfx1250() else "flash-attn"
@@ -72,6 +66,14 @@ elif current_platform.is_rocm():
     from vllm import _custom_ops as ops
 
     reshape_and_cache_flash = ops.reshape_and_cache_flash
+else:
+
+    def _fa_unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise ImportError("flash_attn is not available on this platform")
+
+    flash_attn_varlen_func = _fa_unavailable
+    get_scheduler_metadata = _fa_unavailable
+    compile_flash_attn_varlen_func_from_specs = None  # type: ignore[assignment]
 
 
 def get_flash_attn_version(
@@ -79,9 +81,6 @@ def get_flash_attn_version(
     head_size: int | None = None,
     head_size_v: int | None = None,
     has_sinks: bool = False,
-    requires_softcap: bool = False,
-    kv_cache_block_size: int | None = None,
-    supports_fa4_hd256: bool = False,
 ) -> int | None:
     if current_platform.is_xpu():
         return 2
@@ -178,21 +177,6 @@ def get_flash_attn_version(
             )
             fa_version = 2
 
-        if fa_version == 4 and uses_fa4_hd256_kernel(head_size, head_size_v):
-            if not supports_fa4_hd256:
-                fa_version = 2
-            elif (
-                reason := _fa4_hd256_fallback_reason(
-                    has_sinks, requires_softcap, kv_cache_block_size, vllm_config
-                )
-            ) is not None:
-                logger.warning_once(
-                    "FA4's Blackwell head_size=256 kernel does not support %s, "
-                    "defaulting to FA version 2.",
-                    reason,
-                )
-                fa_version = 2
-
         # FA4 head dimensions on Blackwell are limited by TMEM capacity.
         if (
             fa_version == 4
@@ -212,8 +196,8 @@ def get_flash_attn_version(
             fa_version = 2
 
         if not is_fa_version_supported(fa_version):
-            logger.error(
-                "Cannot use FA version %d is not supported due to %s",
+            logger.warning_once(
+                "FlashAttention %d is not supported (%s); it will not be used.",
                 fa_version,
                 fa_version_unsupported_reason(fa_version),
             )
@@ -222,53 +206,6 @@ def get_flash_attn_version(
         return fa_version
     except (ImportError, AssertionError):
         return None
-
-
-def uses_fa4_hd256_kernel(
-    head_size: int | None, head_size_v: int | None = None
-) -> bool:
-    """Return whether FA4 uses its dedicated hd256 kernel."""
-    if head_size != 256:
-        return False
-    if head_size_v is not None and head_size_v != 256:
-        return False
-    capability = current_platform.get_device_capability()
-    return capability is not None and capability.major in (10, 11)
-
-
-def _fa4_hd256_fallback_reason(
-    has_sinks: bool,
-    requires_softcap: bool,
-    kv_cache_block_size: int | None,
-    vllm_config: Any,
-) -> str | None:
-    model_config = vllm_config.model_config if vllm_config is not None else None
-    cache_config = vllm_config.cache_config if vllm_config is not None else None
-    if has_sinks:
-        return "attention sinks"
-    if requires_softcap or (
-        # Keep model-level and per-layer version selection consistent.
-        model_config is not None
-        and getattr(model_config.hf_text_config, "attn_logit_softcapping", None)
-    ):
-        return "logits soft capping"
-    if cache_config is not None and is_quantized_kv_cache(cache_config.cache_dtype):
-        return f"quantized KV cache dtype {cache_config.cache_dtype}"
-    if kv_cache_block_size is not None and kv_cache_block_size % FA4_HD256_PAGE_SIZE:
-        # Larger blocks are split into 128-token kernel pages.
-        return f"a KV cache block size of {kv_cache_block_size}"
-    if model_config is not None:
-        if model_config.is_mm_prefix_lm:
-            return "mm_prefix bidirectional attention"
-        if model_config.rswa_window is not None:
-            return "R-SWA"
-    if (
-        vllm_config is not None
-        and vllm_config.parallel_config.decode_context_parallel_size > 1
-    ):
-        # DCP reuses an unsliced block table with a non-page-aligned length.
-        return "decode context parallelism"
-    return None
 
 
 def is_fa_version_supported(fa_version: int) -> bool:
@@ -289,9 +226,6 @@ def flash_attn_supports_kv_cache_dtype(
     head_size: int | None = None,
     head_size_v: int | None = None,
     has_sinks: bool = False,
-    requires_softcap: bool = False,
-    kv_cache_block_size: int | None = None,
-    supports_fa4_hd256: bool = False,
 ) -> bool:
     if kv_cache_dtype == "fp8_e5m2":
         return False
@@ -302,13 +236,10 @@ def flash_attn_supports_kv_cache_dtype(
         head_size=head_size,
         head_size_v=head_size_v,
         has_sinks=has_sinks,
-        requires_softcap=requires_softcap,
-        kv_cache_block_size=kv_cache_block_size,
-        supports_fa4_hd256=supports_fa4_hd256,
     )
     is_sm90 = current_platform.is_device_capability_family(90)
     sm90_fp8_kv_supported = fa_version == 3 or (
-        fa_version == 4 and head_size in (None, 512)
+        fa_version == 4 and head_size in (None, 512) and head_size_v in (None, 512)
     )
     return (sm90_fp8_kv_supported and is_sm90) or (
         fa_version == 4 and current_platform.is_device_capability_family(100)
@@ -316,7 +247,11 @@ def flash_attn_supports_kv_cache_dtype(
 
 
 def flash_attn_supports_quant_query_input() -> bool:
-    return not current_platform.is_xpu()
+    if current_platform.is_xpu():
+        from vllm.platforms.xpu import XPUPlatform
+
+        return XPUPlatform.support_fp8_query()
+    return True
 
 
 def flash_attn_supports_sinks() -> bool:
@@ -343,6 +278,8 @@ def flash_attn_supports_mla():
 
         except (ImportError, AssertionError):
             pass
+    elif current_platform.is_xpu():
+        return True
     return False
 
 
@@ -376,14 +313,3 @@ def is_flash_attn_varlen_func_available() -> bool:
         return _ROCM_FLASH_ATTN_AVAILABLE
 
     return False
-
-
-# --- Compatibility stubs for newer callers (unavailable on gfx906: the
-# flash-attn package pulls in aiter, which does not support this chip) ---
-def _fa_unavailable(*args, **kwargs):
-    raise ImportError("flash_attn is not available on this platform")
-
-
-flash_attn_varlen_func = _fa_unavailable
-get_scheduler_metadata = _fa_unavailable
-compile_flash_attn_varlen_func_from_specs = None

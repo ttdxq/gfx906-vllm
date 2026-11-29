@@ -4,7 +4,6 @@ import asyncio
 import os
 import socket
 import time
-import warnings
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from copy import copy
 from typing import Any
@@ -23,7 +22,11 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient, StreamingInput
-from vllm.entrypoints.serve.elastic_ep.middleware import set_scaling_elastic_ep
+from vllm.entrypoints.serve.elastic_ep.middleware import (
+    get_elastic_ep_rank_retired,
+    set_elastic_ep_rank_retired,
+    set_scaling_elastic_ep,
+)
 from vllm.exceptions import (
     EngineFaultedError,
     GenerationError,
@@ -35,33 +38,43 @@ from vllm.exceptions import (
     VLLMValidationError,
 )
 from vllm.inputs import EngineInput, PromptType
-from vllm.logger import init_logger
+from vllm.logger import configure_logging_if_needed, init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
 from vllm.platforms import current_platform
-from vllm.plugins.io_processors import get_io_processor
 from vllm.pooling_params import PoolingParams
-from vllm.profiler.wrapper import (
-    TorchProfilerWrapper,
-    create_frontend_profiler,
-)
+from vllm.profiler.wrapper import TorchProfilerWrapper, create_frontend_profiler
 from vllm.renderers import renderer_from_config
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
-from vllm.tracing import init_tracer
+from vllm.tracing import init_tracer, log_tracing_disabled_warning
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.async_utils import cancel_task_threadsafe
 from vllm.utils.collection_utils import as_list
-from vllm.v1.engine import CheckpointState, EngineCoreRequest, PauseMode
+from vllm.v1.engine import (
+    CheckpointState,
+    EngineCoreRequest,
+    EngineHealthState,
+    PauseMode,
+)
 from vllm.v1.engine.admission_control import SharedAdmissionStats
 from vllm.v1.engine.core_client import EngineCoreClient
-from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
+from vllm.v1.engine.exceptions import (
+    EngineDeadError,
+    EngineGenerateError,
+    EngineSleepingError,
+    EngineUnhealthyError,
+)
 from vllm.v1.engine.input_processor import InputProcessor
-from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
+from vllm.v1.engine.output_processor import (
+    OutputProcessor,
+    RequestOutputCollector,
+    StreamingInputOutputCollector,
+)
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.executor import Executor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
@@ -76,9 +89,6 @@ from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
 
-
-def _use_v1_async_multiprocessing() -> bool:
-    return not current_platform.is_rocm()
 
 class InputStreamError(Exception):
     """Wrapper for errors from the input stream generator.
@@ -124,7 +134,7 @@ class AsyncLLM(EngineClient):
             client_addresses: ZMQ addresses of an externally launched engine,
                 when not launching one in-process.
             client_count: Number of API-server clients sharing the engine.
-            client_index: Index of this client within ``client_count``.
+            client_index: Index of this client within `client_count`.
             aggregate_engine_logging: Whether to aggregate per-engine logs
                 into a single stat logger.
             stat_loggers: customized stat loggers for the engine.
@@ -137,14 +147,13 @@ class AsyncLLM(EngineClient):
             None
 
         """
+        configure_logging_if_needed(vllm_config.logging_config)
+
         # Ensure we can serialize custom transformer configs
         maybe_register_config_serialize_by_value()
 
         self.vllm_config = vllm_config
         self._elastic_ep_lock = asyncio.Lock()
-        self._profile_lock = asyncio.Lock()
-        self._profile_session_guard_enabled = client_count == 1
-        self._profile_session_active = False
         self.model_config = vllm_config.model_config
         self.scheduler_config = vllm_config.scheduler_config
         self.observability_config = vllm_config.observability_config
@@ -160,6 +169,8 @@ class AsyncLLM(EngineClient):
 
         has_custom_loggers = bool(custom_stat_loggers)
         self.log_stats = log_stats or has_custom_loggers
+        # Tracing reads the collected stats without enabling stat logging.
+        self.collect_stats = self.log_stats or tracing_endpoint is not None
         if not log_stats and has_custom_loggers:
             logger.info(
                 "AsyncLLM created with log_stats=False, "
@@ -182,17 +193,14 @@ class AsyncLLM(EngineClient):
         # Converts EngineCoreOutputs --> RequestOutput.
         self.output_processor = OutputProcessor(
             renderer.tokenizer,
-            log_stats=self.log_stats,
+            collect_stats=self.collect_stats,
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
             admission_stats=self.admission_stats,
         )
 
-        # The engine load streams tens of GiB through the page cache while
-        # this process idles, which pushes the tokenizer vocabulary into
-        # swap; the first long generation would then stall behind major
-        # faults on the output handler thread. Keep the frontend's private
-        # memory resident and fault the whole vocabulary up front.
+        # Keep the detokenizer vocabulary resident while weight loading
+        # streams model data through the page cache.
         if envs.VLLM_WARM_LOCK_DETOKENIZER and renderer.tokenizer is not None:
             from vllm.utils.host_memory_lock import mlock_private_mappings
             from vllm.v1.engine.detokenizer import warm_detokenizer_vocab
@@ -200,29 +208,32 @@ class AsyncLLM(EngineClient):
             mlock_private_mappings()
             warm_detokenizer_vocab(renderer.tokenizer)
 
-        # EngineCore (starts the engine in background process).
-        if _use_v1_async_multiprocessing():
-            # Hand the renderer to the client so it can start the frontend MM
-            # warmup only after engine-core fork (the why is in
-            # BaseRenderer.start_mm_warmup_in_background). The warmup is joined
-            # by reset_mm_cache / warmup / shutdown.
-            self.engine_core = EngineCoreClient.make_async_mp_client(
-                vllm_config=vllm_config,
-                executor_class=executor_class,
-                log_stats=self.log_stats,
-                client_addresses=client_addresses,
-                client_count=client_count,
-                client_index=client_index,
-                renderer=renderer,
-            )
-        else:
+        if (
+            current_platform.is_rocm()
+            and client_addresses is None
+            and client_count == 1
+            and vllm_config.parallel_config.data_parallel_size == 1
+            and not vllm_config.parallel_config.enable_fault_tolerance
+        ):
             self.engine_core = EngineCoreClient.make_client(
                 multiprocess_mode=False,
                 asyncio_mode=True,
                 vllm_config=vllm_config,
                 executor_class=executor_class,
-                log_stats=self.log_stats,
+                collect_stats=self.collect_stats,
             )
+        else:
+            # Frontend MM warmup begins after the engine-core fork.
+            self.engine_core = EngineCoreClient.make_async_mp_client(
+                vllm_config=vllm_config,
+                executor_class=executor_class,
+                collect_stats=self.collect_stats,
+                client_addresses=client_addresses,
+                client_count=client_count,
+                client_index=client_index,
+                renderer=renderer,
+            )
+        self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
 
         # Loggers.
         self.logger_manager: StatLoggerManager | None = None
@@ -249,18 +260,26 @@ class AsyncLLM(EngineClient):
 
         self.profiler = profiler
         self._frontend_profiler_injected = profiler is not None
-        self._frontend_profiler_worker_name = (
-            f"{socket.gethostname()}_{os.getpid()}.async_llm"
-        )
+        self._profile_lock = asyncio.Lock()
+        self._profile_session_guard_enabled = client_count == 1
+        self._profile_session_active = False
         if (
             not self._frontend_profiler_injected
-            and client_count == 1
             and vllm_config.profiler_config.should_profile_frontend
         ):
-            self.profiler = create_frontend_profiler(
-                vllm_config.profiler_config,
-                worker_name=self._frontend_profiler_worker_name,
-            )
+            if self._profile_session_guard_enabled:
+                self._frontend_profiler_worker_name = (
+                    f"{socket.gethostname()}_{os.getpid()}.async_llm"
+                )
+                self.profiler = create_frontend_profiler(
+                    vllm_config.profiler_config,
+                    worker_name=self._frontend_profiler_worker_name,
+                )
+            else:
+                logger.warning(
+                    "Frontend CPU profiling is disabled when multiple API server "
+                    "processes share an engine."
+                )
 
     @classmethod
     def from_vllm_config(
@@ -344,15 +363,15 @@ class AsyncLLM(EngineClient):
         Both limits return HTTP 503 (Service Unavailable) so that load
         balancers and client SDKs retry on a different instance.
 
-        - ``max_num_queued_reqs``: approximate global cap on the number of
-          unfinished requests (waiting + running). A request with ``n > 1``
-          counts as ``n`` slots.
-        - ``max_num_queued_tokens``: TTFT QoS — cap on the total prompt
+        - `max_num_queued_reqs`: approximate global cap on the number of
+          unfinished requests (waiting + running). A request with `n > 1`
+          counts as `n` slots.
+        - `max_num_queued_tokens`: TTFT QoS — cap on the total prompt
           tokens of requests still in prefill.
 
-        Note: ``get_num_queued_tokens`` uses ``prompt_len`` for all prefilling requests.
+        Note: `get_num_queued_tokens` uses `prompt_len` for all prefilling requests.
         Chunked prefill progress and prefix-cache hits are not subtracted because the
-        scheduler's ``num_computed_tokens`` and ``num_cached_tokens`` are only
+        scheduler's `num_computed_tokens` and `num_cached_tokens` are only
         propagated to the API server after prefill completes. The overestimation is
         conservative — earlier rejection, preserving TTFT targets.
 
@@ -363,8 +382,8 @@ class AsyncLLM(EngineClient):
         Raises:
             EngineFaultedError: If the engine has faulted and is awaiting
                 FT recovery.
-            QueueOverflowError: If ``max_num_queued_reqs`` would be exceeded.
-            MaxQueuedTokensError: If ``max_num_queued_tokens`` would be exceeded.
+            QueueOverflowError: If `max_num_queued_reqs` would be exceeded.
+            MaxQueuedTokensError: If `max_num_queued_tokens` would be exceeded.
 
         """
         if (
@@ -386,7 +405,7 @@ class AsyncLLM(EngineClient):
                 else self.get_num_unfinished_requests()
             )
             if current_requests + n > max_num_reqs:
-                logger.info(
+                logger.debug(
                     "Request queue full - rejecting request %s "
                     "(current=%d, n=%d, max=%d).",
                     request_id,
@@ -394,20 +413,27 @@ class AsyncLLM(EngineClient):
                     n,
                     max_num_reqs,
                 )
+                self._record_admission_rejection("max_num_queued_reqs")
                 raise QueueOverflowError()
 
         max_queued_tokens = self.scheduler_config.max_num_queued_tokens
         if max_queued_tokens is not None:
             current_tokens = self.get_num_queued_tokens()
             if current_tokens >= max_queued_tokens:
-                logger.info(
+                logger.debug(
                     "Max queued tokens reached - rejecting request %s "
                     "(current_tokens=%d, max=%d).",
                     request_id,
                     current_tokens,
                     max_queued_tokens,
                 )
+                self._record_admission_rejection("max_num_queued_tokens")
                 raise MaxQueuedTokensError()
+
+    def _record_admission_rejection(self, reason: str) -> None:
+        """Increment the frontend admission rejection counter if logging is on."""
+        if self.logger_manager is not None:
+            self.logger_manager.record_admission_rejection(reason)
 
     async def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         if not hasattr(self, "_supported_tasks"):
@@ -439,6 +465,10 @@ class AsyncLLM(EngineClient):
         """Add new request to the AsyncLLM."""
         if self.errored:
             raise EngineDeadError()
+
+        if trace_headers and self.observability_config.otlp_traces_endpoint is None:
+            log_tracing_disabled_warning()
+            trace_headers = None
 
         is_pooling = isinstance(params, PoolingParams)
 
@@ -487,6 +517,13 @@ class AsyncLLM(EngineClient):
                     "AsyncLLM.add_request() was passed a request_id parameter that "
                     "does not match the EngineCoreRequest.request_id attribute. The "
                     "latter will be used, and the former will be ignored."
+                )
+            request_params = request.params
+            if isinstance(request_params, SamplingParams):
+                # This request object is owned by the engine from here on.
+                self.input_processor.apply_watermarking(
+                    request_params,
+                    self.input_processor.resolve_watermarking(request_params),
                 )
         else:
             if isinstance(prompt, dict) and "type" in prompt:
@@ -641,7 +678,9 @@ class AsyncLLM(EngineClient):
         self.input_processor.assign_request_id(final_req)
         internal_req_id = final_req.request_id
 
-        queue = RequestOutputCollector(sampling_params.output_kind, internal_req_id)
+        queue = StreamingInputOutputCollector(
+            sampling_params.output_kind, internal_req_id
+        )
 
         async def handle_inputs():
             cancelled = False
@@ -649,6 +688,13 @@ class AsyncLLM(EngineClient):
             any_added = False
             try:
                 async for input_chunk in input_stream:
+                    # Stop once the session has finished (aborted or errored).
+                    # There is no await between this check and the ADD send,
+                    # so any chunk already sent precedes the engine abort.
+                    if any_added and not self.output_processor.has_request(
+                        internal_req_id
+                    ):
+                        break
                     sp = input_chunk.sampling_params
                     if sp:
                         self._validate_streaming_input_sampling_params(sp)
@@ -684,8 +730,10 @@ class AsyncLLM(EngineClient):
                 if not cancelled:
                     if any_added:
                         # Send empty final request to indicate that inputs have
-                        # finished. Don't send if cancelled (session was aborted).
-                        await self._add_request(final_req, None, None, 0, queue)
+                        # finished. Don't send if cancelled or if the session
+                        # already finished (aborted or errored).
+                        if self.output_processor.has_request(internal_req_id):
+                            await self._add_request(final_req, None, None, 0, queue)
                     elif not errored:
                         queue.put(STREAM_FINISHED)
 
@@ -862,7 +910,7 @@ class AsyncLLM(EngineClient):
         # object, or else it won't be garbage collected and cleaned up properly.
         engine_core = self.engine_core
         output_processor = self.output_processor
-        log_stats = self.log_stats
+        collect_stats = self.collect_stats
         # We use a mutable list for logger_manager so that it can be updated
         # during elastic EP scaling (see scale_elastic_ep) without creating
         # a circular reference via self.
@@ -881,7 +929,7 @@ class AsyncLLM(EngineClient):
                     num_outputs = len(outputs.outputs)
 
                     iteration_stats = (
-                        IterationStats() if (log_stats and num_outputs) else None
+                        IterationStats() if (collect_stats and num_outputs) else None
                     )
 
                     # Split outputs into chunks of at most
@@ -903,7 +951,10 @@ class AsyncLLM(EngineClient):
 
                         # 2) Process EngineCoreOutputs.
                         processed_outputs = output_processor.process_outputs(
-                            outputs_slice, outputs.timestamp, iteration_stats
+                            outputs_slice,
+                            outputs.timestamp,
+                            iteration_stats,
+                            weight_version=outputs.weight_version,
                         )
                         # NOTE: RequestOutputs are pushed to their queues.
                         assert not processed_outputs.request_outputs
@@ -930,10 +981,19 @@ class AsyncLLM(EngineClient):
                             iteration_stats=iteration_stats,
                             mm_cache_stats=renderer.stat_mm_cache(),
                         )
-
-                    await asyncio.sleep(0)
             except Exception as e:
-                logger.exception("AsyncLLM output_handler failed.")
+                if not isinstance(e, EngineDeadError):
+                    logger.exception("AsyncLLM output_handler failed.")
+                elif get_elastic_ep_rank_retired():
+                    logger.info(
+                        "[Elastic EP] Retired rank stopped receiving EngineCore outputs"
+                    )
+                elif engine_core.resources.stop_requested:
+                    logger.info(
+                        "Engine core gone during shutdown; output handler exiting"
+                    )
+                else:
+                    logger.exception("AsyncLLM output_handler failed.")
                 output_processor.propagate_error(e)
 
         self.output_handler = asyncio.create_task(output_handler())
@@ -968,6 +1028,7 @@ class AsyncLLM(EngineClient):
             sampling_params=SamplingParams(
                 max_tokens=1,
                 extra_args={"kv_transfer_params": dict(kv_transfer_params)},
+                watermarking=False,
             ),
             pooling_params=None,
             arrival_time=time.time(),
@@ -982,37 +1043,26 @@ class AsyncLLM(EngineClient):
         self,
         *,
         mode: PauseMode = "abort",
-        wait_for_inflight_requests: bool | None = None,
         clear_cache: bool = True,
     ) -> None:
         """Pause generation to allow model weight updates.
 
         All mode handling (abort / wait / keep) and cache clearing is done
-        in the engine. In ``abort`` and ``wait`` mode, new requests are rejected
-        with ``RetryableRequestError`` from when the pause starts until
-        :meth:`resume_generation`; ``keep`` accepts and queues them.
+        in the engine. In `abort` and `wait` mode, new requests are rejected
+        with `RetryableRequestError` from when the pause starts until
+        `resume_generation`; `keep` accepts and queues them.
 
         Args:
             mode: How to handle in-flight requests:
-                - ``"abort"``: Abort all in-flight requests immediately
+                - `"abort"`: Abort all in-flight requests immediately
                   (default).
-                - ``"wait"``: Wait for in-flight requests to complete.
-                - ``"keep"``: Freeze requests in queue; they resume on
-                  :meth:`resume_generation`.
-            wait_for_inflight_requests: DEPRECATED: use mode argument.
+                - `"wait"`: Wait for in-flight requests to complete.
+                - `"keep"`: Freeze requests in queue; they resume on
+                  `resume_generation`.
             clear_cache: Whether to clear KV cache and prefix cache after
-                draining. Set to ``False`` to preserve cache for faster resume.
+                draining. Set to `False` to preserve cache for faster resume.
 
         """
-        if wait_for_inflight_requests:
-            warnings.warn(
-                "The `wait_for_inflight_requests` parameter in "
-                "`AsyncLLM.pause_generation()` is deprecated. "
-                "Please use `mode` argument instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            mode = "wait"
         if clear_cache:
             await self.renderer.clear_mm_cache_async()
         await self.engine_core.pause_generation_async(
@@ -1027,7 +1077,7 @@ class AsyncLLM(EngineClient):
         await asyncio.sleep(0.02)
 
     async def resume_generation(self) -> None:
-        """Resume generation after :meth:`pause_generation`."""
+        """Resume generation after `pause_generation`."""
         await self.engine_core.resume_scheduler_async()
 
     async def is_paused(self) -> bool:
@@ -1131,8 +1181,94 @@ class AsyncLLM(EngineClient):
 
     async def check_health(self) -> None:
         logger.debug("Called check_health.")
+        if get_elastic_ep_rank_retired():
+            return
         if self.errored:
             raise self.dead_error
+
+    async def check_health_generate(self, timeout_s: float) -> None:
+        """Check that every EngineCore can run the model.
+
+        Each EngineCore reports whether it is sleeping or busy; an idle one
+        runs a forward probe.
+
+        Args:
+            timeout_s: How long to wait for each EngineCore before reporting
+                `probe_timeout`.
+
+        Raises:
+            EngineDeadError: If the EngineCore is dead.
+            EngineUnhealthyError: If the engine is not ready. `reason` and
+                `details` describe why.
+
+        """
+        await self.check_health()
+        engine_ranks = self.engine_core.get_engine_ranks()
+        tasks = {rank: self._health_probe_task(rank) for rank in engine_ranks}
+        # asyncio.wait never cancels the probes, so a caller timing out or
+        # disconnecting leaves them running for the next caller.
+        await asyncio.wait(tasks.values(), timeout=timeout_s)
+        self._raise_if_unhealthy(tasks, timeout_s)
+
+    def _health_probe_task(self, engine_rank: int) -> asyncio.Task[EngineHealthState]:
+        """Concurrent `/health_generate` callers share one in-flight probe per
+        engine."""
+        task = self._health_probe_tasks.get(engine_rank)
+        if task is None or task.done():
+            task = asyncio.create_task(
+                self.engine_core.check_health_generate_async(engine_rank)
+            )
+            task.add_done_callback(
+                lambda done: None if done.cancelled() else done.exception()
+            )
+            self._health_probe_tasks[engine_rank] = task
+        return task
+
+    def _raise_if_unhealthy(
+        self,
+        tasks: dict[int, asyncio.Task[EngineHealthState]],
+        timeout: float,
+    ) -> None:
+        states: dict[int, EngineHealthState] = {}
+        timed_out: list[int] = []
+        failed: dict[int, BaseException] = {}
+        for rank, task in tasks.items():
+            if not task.done():
+                timed_out.append(rank)
+                continue
+            if self._health_probe_tasks.get(rank) is task:
+                del self._health_probe_tasks[rank]
+            exc = asyncio.CancelledError() if task.cancelled() else task.exception()
+            if isinstance(exc, EngineDeadError):
+                raise exc
+            if exc is not None:
+                failed[rank] = exc
+            else:
+                states[rank] = task.result()
+
+        def ranks_in(state: EngineHealthState) -> list[int]:
+            return [rank for rank, s in states.items() if s == state]
+
+        if sleeping := ranks_in(EngineHealthState.SLEEPING):
+            raise EngineSleepingError(
+                f"Engine is sleeping or paused (engine ranks: {sleeping})",
+                engine_ranks=sleeping,
+            )
+        if timed_out:
+            raise EngineUnhealthyError(
+                f"Health check timed out after {timeout:g}s "
+                f"(engine ranks: {timed_out})",
+                reason="probe_timeout",
+                engine_ranks=timed_out,
+                timeout_s=timeout,
+            )
+        if failed:
+            raise EngineUnhealthyError(
+                f"Health check failed (engine ranks: {list(failed)})",
+                reason="probe_failed",
+                engine_ranks=list(failed),
+                error=repr(next(iter(failed.values()))),
+            )
 
     async def start_profile(
         self,
@@ -1196,22 +1332,24 @@ class AsyncLLM(EngineClient):
     async def reset_encoder_cache(self) -> None:
         await self.engine_core.reset_encoder_cache_async()
 
-    async def sleep(self, level: int = 1, mode: PauseMode = "abort") -> None:
+    async def sleep(
+        self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
+    ) -> None:
         if level >= 1:
             await self.renderer.clear_mm_cache_async()
-        await self.engine_core.sleep_async(level, mode)
+        await self.engine_core.sleep_async(level, mode, reset_connector)
 
         if self.logger_manager is not None:
             self.logger_manager.record_sleep_state(1, level)
 
-    async def release_kv_cache_memory(self) -> None:
+    async def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         await self.renderer.clear_mm_cache_async()
-        await self.engine_core.release_kv_cache_memory_async()
+        await self.engine_core.release_kv_cache_memory_async(reset_connector)
 
         if self.logger_manager is not None:
             self.logger_manager.record_sleep_state(1, 0)
 
-    async def wake_up(self, tags: list[str] | None = None) -> None:
+    async def wake_up(self, tags: list[str] | None = None) -> bool:
         fully_awake = await self.engine_core.wake_up_async(tags)
 
         if self.logger_manager is not None and fully_awake:
@@ -1234,6 +1372,9 @@ class AsyncLLM(EngineClient):
 
     async def is_sleeping(self) -> bool:
         return await self.engine_core.is_sleeping_async()
+
+    async def compute_weight_checksums(self) -> list[dict[str, str]]:
+        return await self.engine_core.compute_weight_checksums_async()
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""
@@ -1286,8 +1427,13 @@ class AsyncLLM(EngineClient):
                 "waiting for requests to drain before scaling"
             )
             await self.wait_for_requests_to_drain(drain_timeout)
-        except BaseException:
-            set_scaling_elastic_ep(False)
+        except BaseException as e:
+            if self.vllm_config.parallel_config.data_parallel_external_lb:
+                await self.engine_core.abort_external_elastic_ep(
+                    str(e) or type(e).__name__
+                )
+            else:
+                set_scaling_elastic_ep(False)
             raise
 
     async def scale_elastic_ep(
@@ -1300,7 +1446,8 @@ class AsyncLLM(EngineClient):
     async def _scale_elastic_ep(
         self, new_data_parallel_size: int, drain_timeout: int
     ) -> None:
-        old_data_parallel_size = self.vllm_config.parallel_config.data_parallel_size
+        parallel_config = self.vllm_config.parallel_config
+        old_data_parallel_size = parallel_config.data_parallel_size
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
                 "Data parallel size is already %s, skipping scale",
@@ -1308,9 +1455,8 @@ class AsyncLLM(EngineClient):
             )
             return
 
-        await self.engine_core.prepare_elastic_ep(new_data_parallel_size)
-
-        # recreate stat loggers
+        # recreate stat loggers before the new engines start: they send
+        # scheduler stats as soon as they come up.
         if new_data_parallel_size > old_data_parallel_size and self.log_stats:
             # TODO(rob): fix this after talking with Ray team.
             # This resets all the prometheus metrics since we
@@ -1327,13 +1473,42 @@ class AsyncLLM(EngineClient):
                 self._logger_ref[0] = self.logger_manager
             self.logger_manager.log_engine_initialized()
 
+        await self.engine_core.prepare_elastic_ep(new_data_parallel_size)
+
         set_scaling_elastic_ep(True)
         if envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:
             await self._drain_requests_for_elastic_ep(drain_timeout)
 
-        await self.engine_core.commit_elastic_ep()
-        self.vllm_config.parallel_config.data_parallel_size = new_data_parallel_size
-        set_scaling_elastic_ep(False)
+        rank_will_retire = (
+            parallel_config.data_parallel_external_lb
+            and new_data_parallel_size < old_data_parallel_size
+            and parallel_config.data_parallel_rank >= new_data_parallel_size
+        )
+        if rank_will_retire:
+            set_elastic_ep_rank_retired(True)
+
+        commit_succeeded = False
+        try:
+            await self.engine_core.commit_elastic_ep()
+            parallel_config.data_parallel_size = new_data_parallel_size
+            commit_succeeded = True
+            if rank_will_retire:
+                logger.info(
+                    "[Elastic EP] Data-parallel rank %s is retired and awaiting "
+                    "external process shutdown",
+                    parallel_config.data_parallel_rank,
+                )
+        finally:
+            if rank_will_retire and not commit_succeeded:
+                set_elastic_ep_rank_retired(False)
+            # A failed commit may leave engines partially reconfigured or paused.
+            if commit_succeeded:
+                set_scaling_elastic_ep(False)
+
+    async def get_external_elastic_ep_status(
+        self,
+    ) -> dict[str, str | int | None] | None:
+        return await self.engine_core.get_external_elastic_ep_status()
 
     async def handle_fault(
         self, fault_tolerance_request: FaultToleranceRequest
@@ -1358,6 +1533,10 @@ class AsyncLLM(EngineClient):
         return self.engine_core.resources.engine_dead or not self.is_running
 
     @property
+    def should_keep_api_server_alive(self) -> bool:
+        return get_elastic_ep_rank_retired()
+
+    @property
     def dead_error(self) -> BaseException:
         return EngineDeadError()
 
@@ -1373,6 +1552,10 @@ class AsyncLLM(EngineClient):
         await self.collective_rpc(
             "init_weight_transfer_engine", kwargs={"init_info": request.init_info}
         )
+
+    async def shutdown_weight_transfer_engine(self) -> None:
+        """Release the trainer connection without shutting down inference."""
+        await self.collective_rpc("shutdown_weight_transfer_engine")
 
     async def start_weight_update(self) -> None:
         """Start a new weight update."""

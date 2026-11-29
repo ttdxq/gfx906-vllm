@@ -6,12 +6,46 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from threading import Lock
+from typing import TYPE_CHECKING
 
 import torch
 
 from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+        GGUFMoEExpertCache,
+    )
 
 logger = init_logger(__name__)
+
+
+@triton.jit
+def _stage_resident_experts(
+    sources,
+    routes,
+    output,
+    EXPERT_BYTES: tl.constexpr,
+    ALIGNMENT: tl.constexpr,
+    COMPACT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    expert = tl.program_id(1)
+    source_expert = tl.load(routes + expert) if COMPACT else expert
+    address = tl.multiple_of(tl.load(sources + source_expert), ALIGNMENT)
+    COPY_BYTES: tl.constexpr = 4 if ALIGNMENT >= 4 else 1
+    COPY_TYPE: tl.constexpr = tl.uint32 if COPY_BYTES == 4 else tl.uint8
+    EXPERT_ELEMENTS: tl.constexpr = EXPERT_BYTES // COPY_BYTES
+    source = address.to(tl.pointer_type(COPY_TYPE))
+    output = output.to(tl.pointer_type(COPY_TYPE))
+    for start in range(
+        tl.program_id(0) * BLOCK, EXPERT_ELEMENTS, tl.num_programs(0) * BLOCK
+    ):
+        offsets = start + tl.arange(0, BLOCK)
+        valid = offsets < EXPERT_ELEMENTS
+        values = tl.load(source + offsets, valid, other=0)
+        tl.store(output + expert * EXPERT_ELEMENTS + offsets, values, valid)
 
 
 def use_gfx906_qwen4exp_decode_defaults(config) -> bool:
@@ -50,6 +84,8 @@ class GGUFMoEStaging:
         self._route_ids: torch.Tensor | None = None
         self._route_index: torch.Tensor | None = None
         self._route_count = 0
+        self._resident_sources: dict[int, tuple[torch.Tensor, int]] = {}
+        self._scratch_bytes = 0
 
     @contextmanager
     def lease(
@@ -57,14 +93,24 @@ class GGUFMoEStaging:
         topk_ids: torch.Tensor | None = None,
         expert_count: int | None = None,
         compact: bool = False,
+        cache: "GGUFMoEExpertCache | None" = None,
+        scratch_bytes: int = 0,
     ) -> Iterator["GGUFMoEStaging"]:
         # Keep enqueueing atomic across streams. The event protects the buffer
         # until its last consumer, not just its last copy, has finished.
         with self.lock:
-            self.generation += 1
             stream = torch.cuda.current_stream(self.device)
             if self.done is not None:
                 stream.wait_event(self.done)
+            sources = (
+                cache.prepare_staging(scratch_bytes)
+                if cache is not None and cache.pool is self
+                else None
+            )
+            if sources is None:
+                self.generation += 1
+            self._resident_sources = sources or {}
+            self._scratch_bytes = scratch_bytes if sources is not None else 0
             self._route_ids = None
             self._route_index = None
             self._route_count = 0
@@ -76,9 +122,7 @@ class GGUFMoEStaging:
                 # the unique/remap work and the compact kernel indexing.
                 if route_ids.numel() * 4 < expert_count * 3:
                     self._route_ids = route_ids
-                    self._route_index = route_index.to(topk_ids.dtype).view_as(
-                        topk_ids
-                    )
+                    self._route_index = route_index.to(topk_ids.dtype).view_as(topk_ids)
                     self._route_count = route_ids.numel()
             try:
                 yield self
@@ -90,6 +134,8 @@ class GGUFMoEStaging:
                 self._route_ids = None
                 self._route_index = None
                 self._route_count = 0
+                self._resident_sources = {}
+                self._scratch_bytes = 0
 
     def can_compact(
         self,
@@ -130,18 +176,41 @@ class GGUFMoEStaging:
                     "VLLM_GGUF_MOE_PREFILL_STAGING_MB."
                 )
                 return weight
+        if self._scratch_bytes and size > self._scratch_bytes:
+            # A caller exceeding its declared prefix loses residency before
+            # any copy can overwrite a protected source.
+            self.generation += 1
+            self._resident_sources = {}
+            self._scratch_bytes = 0
         if self._route_ids is not None:
             row_shape = weight.shape[1:]
             size = self._route_count * weight[0].numel() * weight.element_size()
             if size > self.max_bytes:
                 return weight
-            staged = self.buffer[:size].view(weight.dtype).view(
-                (self._route_count, *row_shape)
+            staged = (
+                self.buffer[:size]
+                .view(weight.dtype)
+                .view((self._route_count, *row_shape))
             )
+        else:
+            staged = self.buffer[:size].view(weight.dtype).view(weight.shape)
+        source = self._resident_sources.get(weight.data_ptr())
+        if source is not None:
+            pointers, alignment = source
+            expert_bytes = weight[0].numel() * weight.element_size()
+            _stage_resident_experts[(1, staged.shape[0])](
+                pointers,
+                self._route_ids,
+                staged,
+                EXPERT_BYTES=expert_bytes,
+                ALIGNMENT=alignment,
+                COMPACT=self._route_ids is not None,
+                BLOCK=256,
+            )
+        elif self._route_ids is not None:
             torch.index_select(weight, 0, self._route_ids, out=staged)
-            return staged
-        staged = self.buffer[:size].view(weight.dtype).view(weight.shape)
-        staged.copy_(weight, non_blocking=True)
+        else:
+            staged.copy_(weight, non_blocking=True)
         return staged
 
 

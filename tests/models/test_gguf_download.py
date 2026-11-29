@@ -1,15 +1,54 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from huggingface_hub import constants
+from transformers import Qwen3_5Config, Qwen3_5TextConfig, Qwen3Config
 
 from vllm.config import ModelConfig
 from vllm.config.load import LoadConfig
 from vllm.model_executor.model_loader.gguf_loader import GGUFModelLoader
 from vllm.model_executor.model_loader.weight_utils import download_gguf
 from vllm.transformers_utils.gguf_utils import maybe_patch_hf_config_from_gguf
+
+
+@pytest.fixture
+def qwen35_text_config() -> Qwen3_5TextConfig:
+    return Qwen3_5TextConfig(
+        architectures=["Qwen3_5ForCausalLM"],
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        layer_types=["linear_attention", "full_attention"],
+        vocab_size=128,
+    )
+
+
+@pytest.fixture
+def local_qwen3_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    Qwen3Config(
+        architectures=["Qwen3ForCausalLM"],
+        dtype="bfloat16",
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        vocab_size=128,
+    ).save_pretrained(tmp_path)
+    return str(tmp_path)
 
 
 class TestGGUFDownload:
@@ -152,62 +191,40 @@ class TestGGUFModelLoader:
             repo_id="unsloth/Qwen3-0.6B-GGUF", filename="model.gguf"
         )
 
-    def test_qwen3_5_text_gguf_config_uses_registered_wrapper_arch(self):
-        hf_config = MagicMock()
-        hf_config.model_type = "qwen3_5_text"
-        hf_config.architectures = ["Qwen3_5ForCausalLM"]
-        hf_config.rope_parameters = {"rope_type": "default"}
-
+    def test_qwen3_5_text_gguf_config_keeps_causal_lm_arch(
+        self, tmp_path, qwen35_text_config
+    ):
         patched_config = maybe_patch_hf_config_from_gguf(
-            "/tmp/qwen3.5.gguf",
-            hf_config,
+            str(tmp_path / "qwen3.5.gguf"),
+            qwen35_text_config,
         )
 
-        assert patched_config.architectures == ["Qwen3_5ForConditionalGeneration"]
+        assert patched_config.architectures == ["Qwen3_5ForCausalLM"]
 
-    def test_qwen3_5_text_gguf_config_normalizes_rope_theta(self):
-        hf_config = MagicMock()
-        hf_config.model_type = "qwen3_5_text"
-        hf_config.architectures = ["Qwen3_5ForConditionalGeneration"]
-        hf_config.rope_parameters = {
+    def test_qwen3_5_text_gguf_config_normalizes_rope_theta(
+        self, tmp_path, qwen35_text_config
+    ):
+        qwen35_text_config.rope_parameters = {
             "rope_type": "default",
             "theta": 10000000.0,
         }
 
         patched_config = maybe_patch_hf_config_from_gguf(
-            "/tmp/qwen3.5.gguf",
-            hf_config,
+            str(tmp_path / "qwen3.5.gguf"),
+            qwen35_text_config,
         )
 
         assert patched_config.rope_parameters["rope_theta"] == 10000000.0
         assert "theta" not in patched_config.rope_parameters
 
-    @patch("vllm.model_executor.model_loader.gguf_loader.detect_gguf_multimodal")
-    @patch("vllm.model_executor.model_loader.gguf_loader.AutoModelForCausalLM")
-    def test_qwen3_5_gguf_map_keeps_language_model_prefix_for_all_qwen35_arches(
-        self,
-        mock_auto_model,
-        mock_detect_multimodal,
+    def test_qwen3_5_gguf_map_uses_language_model_prefix_for_wrapper(
+        self, tmp_path, qwen35_text_config
     ):
-        mock_detect_multimodal.return_value = None
-        mock_hf_model = MagicMock()
-        mock_hf_model.state_dict.return_value = {
-            "model.layers.0.linear_attn.in_proj_qkv.weight": MagicMock(),
-        }
-        mock_auto_model.from_config.return_value = mock_hf_model
-
-        hf_config = MagicMock()
-        hf_config.model_type = "qwen3_5_text"
-        hf_config.num_hidden_layers = 2
-        hf_config.layer_types = ["linear_attention", "full_attention"]
-        hf_config.vision_config = None
-        hf_config.get_text_config.return_value = hf_config
-
-        model_config = MagicMock()
-        model_config.hf_config = hf_config
-        model_config.architecture = "Qwen3_5ForConditionalGeneration"
-        model_config.trust_remote_code = False
-        model_config.model = "/tmp/qwen3.5.gguf"
+        Qwen3_5Config(
+            text_config=qwen35_text_config.to_dict(),
+            architectures=["Qwen3_5ForConditionalGeneration"],
+        ).save_pretrained(tmp_path)
+        model_config = ModelConfig(model=str(tmp_path), tokenizer_mode="skip")
 
         load_config = LoadConfig(load_format="gguf")
         loader = GGUFModelLoader(load_config)
@@ -215,39 +232,15 @@ class TestGGUFModelLoader:
         weights_map = loader._get_gguf_weights_map(model_config)
 
         assert weights_map["blk.0.attn_qkv.weight"] == (
-            "language_model.model.layers.0.linear_attn.in_proj_qkv.weight"
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
         )
         assert "blk.1.attn_qkv.weight" not in weights_map
 
-    @patch("vllm.model_executor.model_loader.gguf_loader.detect_gguf_multimodal")
-    @patch("vllm.model_executor.model_loader.gguf_loader.AutoModelForCausalLM")
     def test_qwen3_5_gguf_map_handles_split_gdn_projections(
-        self,
-        mock_auto_model,
-        mock_detect_multimodal,
+        self, tmp_path, qwen35_text_config
     ):
-        mock_detect_multimodal.return_value = None
-        mock_hf_model = MagicMock()
-        mock_hf_model.state_dict.return_value = {
-            "model.layers.0.linear_attn.in_proj_qkv.weight": MagicMock(),
-            "model.layers.0.linear_attn.in_proj_z.weight": MagicMock(),
-            "model.layers.0.linear_attn.in_proj_b.weight": MagicMock(),
-            "model.layers.0.linear_attn.in_proj_a.weight": MagicMock(),
-        }
-        mock_auto_model.from_config.return_value = mock_hf_model
-
-        hf_config = MagicMock()
-        hf_config.model_type = "qwen3_5_text"
-        hf_config.num_hidden_layers = 2
-        hf_config.layer_types = ["linear_attention", "full_attention"]
-        hf_config.vision_config = None
-        hf_config.get_text_config.return_value = hf_config
-
-        model_config = MagicMock()
-        model_config.hf_config = hf_config
-        model_config.architecture = "Qwen3_5ForCausalLM"
-        model_config.trust_remote_code = False
-        model_config.model = "/tmp/qwen3.6.gguf"
+        qwen35_text_config.save_pretrained(tmp_path)
+        model_config = ModelConfig(model=str(tmp_path), tokenizer_mode="skip")
 
         load_config = LoadConfig(load_format="gguf")
         loader = GGUFModelLoader(load_config)
@@ -255,103 +248,56 @@ class TestGGUFModelLoader:
         weights_map = loader._get_gguf_weights_map(model_config)
 
         assert weights_map["blk.0.attn_qkv.weight"] == (
-            "language_model.model.layers.0.linear_attn.in_proj_qkv.weight"
+            "model.layers.0.linear_attn.in_proj_qkv.weight"
         )
         assert weights_map["blk.0.attn_gate.weight"] == (
-            "language_model.model.layers.0.linear_attn.in_proj_z.weight"
+            "model.layers.0.linear_attn.in_proj_z.weight"
         )
         assert weights_map["blk.0.ssm_beta.weight"] == (
-            "language_model.model.layers.0.linear_attn.in_proj_b.weight"
+            "model.layers.0.linear_attn.in_proj_b.weight"
         )
         assert weights_map["blk.0.ssm_alpha.weight"] == (
-            "language_model.model.layers.0.linear_attn.in_proj_a.weight"
+            "model.layers.0.linear_attn.in_proj_a.weight"
         )
         assert "blk.1.attn_qkv.weight" not in weights_map
 
-    @patch("vllm.config.model.get_hf_image_processor_config", return_value=None)
-    @patch("vllm.transformers_utils.config.file_or_path_exists", return_value=True)
-    @patch("vllm.config.model.get_config")
-    @patch("vllm.config.model.is_gguf", return_value=True)
     @patch("vllm.model_executor.model_loader.gguf_loader.download_gguf")
-    @patch("os.path.isfile", return_value=False)
     def test_prepare_weights_repo_quant_type(
-        self,
-        mock_isfile,
-        mock_download_gguf,
-        mock_is_gguf,
-        mock_get_config,
-        mock_file_exists,
-        mock_get_image_config,
+        self, mock_download_gguf, local_qwen3_config
     ):
         """Test _prepare_weights with repo_id:quant_type format."""
-        mock_hf_config = MagicMock()
-        mock_hf_config.architectures = ["Qwen3ForCausalLM"]
-
-        class MockTextConfig:
-            max_position_embeddings = 4096
-            sliding_window = None
-            model_type = "qwen3"
-            num_attention_heads = 32
-
-        mock_text_config = MockTextConfig()
-        mock_hf_config.get_text_config.return_value = mock_text_config
-        mock_hf_config.dtype = "bfloat16"
-        mock_get_config.return_value = mock_hf_config
-
         load_config = LoadConfig(load_format="gguf")
         loader = GGUFModelLoader(load_config)
 
         mock_download_gguf.return_value = "/downloaded/model-IQ1_S.gguf"
 
         model_config = ModelConfig(
-            model="unsloth/Qwen3-0.6B-GGUF:IQ1_S", tokenizer="Qwen/Qwen3-0.6B"
+            model="vllm-project/gguf-test:IQ1_S",
+            hf_config_path=local_qwen3_config,
+            tokenizer=local_qwen3_config,
+            tokenizer_mode="skip",
         )
         result = loader._prepare_weights(model_config)
         # The actual result will be the downloaded file path from mock
         assert result == "/downloaded/model-IQ1_S.gguf"
         mock_download_gguf.assert_called_once_with(
-            "unsloth/Qwen3-0.6B-GGUF",
+            "vllm-project/gguf-test",
             "IQ1_S",
             cache_dir=None,
             revision=None,
             ignore_patterns=["original/**/*"],
         )
 
-    @patch("vllm.config.model.get_hf_image_processor_config", return_value=None)
-    @patch("vllm.config.model.get_config")
-    @patch("vllm.config.model.is_gguf", return_value=False)
-    @patch("vllm.transformers_utils.utils.check_gguf_file", return_value=False)
-    @patch("os.path.isfile", return_value=False)
-    def test_prepare_weights_invalid_format(
-        self,
-        mock_isfile,
-        mock_check_gguf,
-        mock_is_gguf,
-        mock_get_config,
-        mock_get_image_config,
-    ):
+    def test_prepare_weights_invalid_format(self, local_qwen3_config):
         """Test _prepare_weights with invalid format."""
-        mock_hf_config = MagicMock()
-        mock_hf_config.architectures = ["Qwen3ForCausalLM"]
-
-        class MockTextConfig:
-            max_position_embeddings = 4096
-            sliding_window = None
-            model_type = "qwen3"
-            num_attention_heads = 32
-
-        mock_text_config = MockTextConfig()
-        mock_hf_config.get_text_config.return_value = mock_text_config
-        mock_hf_config.dtype = "bfloat16"
-        mock_get_config.return_value = mock_hf_config
-
         load_config = LoadConfig(load_format="gguf")
         loader = GGUFModelLoader(load_config)
 
-        # Create ModelConfig with a valid repo_id to avoid validation errors
-        # Then test _prepare_weights with invalid format
-        model_config = ModelConfig(model="unsloth/Qwen3-0.6B")
-        # Manually set model to invalid format after creation
-        model_config.model = "invalid-format"
+        model_config = ModelConfig(
+            model="invalid-format",
+            hf_config_path=local_qwen3_config,
+            tokenizer=local_qwen3_config,
+            tokenizer_mode="skip",
+        )
         with pytest.raises(ValueError, match="Unrecognised GGUF reference"):
             loader._prepare_weights(model_config)

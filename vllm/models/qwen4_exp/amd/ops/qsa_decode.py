@@ -133,10 +133,11 @@ class QSADecodePlans:
         self.builds = 0
         self.replays = 0
 
-    def run(self, anchors, body):
+    def run(self, anchors, selection_config, body):
         key = (
             torch.cuda.current_stream(anchors[0].device).cuda_stream,
             _layout(anchors),
+            selection_config,
         )
         entry = self.entries.get(key)
         if entry is not None:
@@ -159,6 +160,19 @@ class QSADecodePlans:
 def run_qsa_decode(attn, hidden, positions, qkv, output, gate, main, raw, compressed):
     """Prepare/select/attend using the same kernels and FP16 boundaries."""
     indexer = attn.indexer
+    # Record launch bounds and workspace strides for a capacity bucket, not
+    # each compressed token. Scoring and top-k still read exact visible lengths
+    # from GPU metadata; tiles beyond those lengths return without loading KV.
+    # 128 columns bound padding to four gfx906 scoring tiles and amortize a
+    # rebuild over 512 tokens at compression ratio four.
+    columns = (
+        compressed.max_seq_len + indexer.compress_ratio - 1
+    ) // indexer.compress_ratio
+    columns = min(
+        compressed.block_table.shape[1]
+        * indexer.compressed_key_cache.kv_cache.shape[1],
+        (columns + 127) // 128 * 128,
+    )
     projected_q, raw_keys = indexer.project(hidden)
     anchors = [
         projected_q,
@@ -198,7 +212,12 @@ def run_qsa_decode(attn, hidden, positions, qkv, output, gate, main, raw, compre
             main.slot_mapping,
             gate,
         )
-        indexer._select(q, compressed, attn.topk_indices_buffer[:1])
+        indexer._select(
+            q,
+            compressed,
+            attn.topk_indices_buffer[:1],
+            max_seq_len=columns * indexer.compress_ratio,
+        )
         attn.impl.forward(
             attn,
             main_q,
@@ -211,4 +230,9 @@ def run_qsa_decode(attn, hidden, positions, qkv, output, gate, main, raw, compre
     plans = getattr(attn, "_native_decode_plans", None)
     if plans is None:
         attn._native_decode_plans = plans = QSADecodePlans()
-    plans.run(anchors, body)
+    # The key must use the same capacity as the recorded workspace and grid.
+    selection_config = (
+        columns,
+        compressed.num_prefills == 0 and compressed.decode_query_len == 1,
+    )
+    plans.run(anchors, selection_config, body)

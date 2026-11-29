@@ -78,13 +78,13 @@ def test_gfx906_mtp_gdn_uses_custom_update(monkeypatch):
 
 
 def test_gdn_mixed_batch_builds_prefill_only_metadata(default_vllm_config):
-    default_vllm_config.cache_config.mamba_cache_mode = "align"
+    default_vllm_config.cache_config.enable_prefix_caching = True
     builder = GDNAttentionMetadataBuilder(
         kv_cache_spec=MambaSpec(
             block_size=16,
             shapes=((1, 1), (1, 1, 1)),
             dtypes=(torch.float32, torch.float32),
-            mamba_cache_mode="align",
+            enable_prefix_caching=True,
         ),
         layer_names=["model.layers.0.linear_attn"],
         vllm_config=default_vllm_config,

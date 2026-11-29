@@ -3,24 +3,78 @@
 """Packed expert residency using the idle prefill staging allocation.
 
 Enabled by default for single-request eager FP16 qwen4_exp GGUF on gfx906
-without DBO. Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. The existing
-VLLM_GGUF_MOE_PREFILL_STAGING_MB budget bounds residency; the cache does not
-allocate another weight buffer. VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH controls
-the refresh interval (256 decode steps by default). Filling the cache can
-outweigh savings on short outputs; other serving configurations retain opt-in.
+without DBO. Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. An explicit
+VLLM_GGUF_MOE_PREFILL_STAGING_MB fixes residency capacity; otherwise eligible
+workers can grow the shared allocation within profiled memory headroom.
+VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH controls
+the maximum refresh interval (256 decode steps by default). Early decode
+refreshes back off from 16 steps as route estimates accumulate. Filling the
+cache can outweigh savings on short outputs; other configurations retain opt-in.
 """
 
+import heapq
 import os
 from dataclasses import dataclass
+from math import gcd
 
 import torch
 import triton
 import triton.language as tl
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
     _STAGING,
     GGUFMoEStaging,
 )
+
+logger = init_logger(__name__)
+
+
+def _allocate_slots(
+    rates: list[list[float]],
+    pair_bytes: list[int],
+    budget: int,
+    current: list[int],
+    horizon: int,
+) -> list[int]:
+    """Repartition only when predicted saved reads pay for displaced residents."""
+    ordered = [sorted(values, reverse=True) for values in rates]
+    best = current
+    best_gain = 0.0
+    current_hits = sum(sum(values[:n]) for values, n in zip(ordered, current))
+    for by_bytes in (False, True):
+        candidate = [0] * len(rates)
+        remaining = budget
+        queue = [
+            (-values[0] / (size if by_bytes else 1), i, 0)
+            for i, (values, size) in enumerate(zip(ordered, pair_bytes))
+            if values
+        ]
+        heapq.heapify(queue)
+        while queue:
+            score, i, n = heapq.heappop(queue)
+            if score >= 0 or pair_bytes[i] > remaining:
+                continue
+            candidate[i] += 1
+            remaining -= pair_bytes[i]
+            n += 1
+            if n < len(ordered[i]):
+                score = -ordered[i][n] / (pair_bytes[i] if by_bytes else 1)
+                heapq.heappush(queue, (score, i, n))
+        hits = sum(sum(values[:n]) for values, n in zip(ordered, candidate))
+        gain = sum(
+            (sum(values[:new]) - sum(values[:old])) * size * horizon
+            for values, new, old, size in zip(ordered, candidate, current, pair_bytes)
+        )
+        old_offset = new_offset = moved_bytes = 0
+        for old, new, size in zip(current, candidate, pair_bytes):
+            if old != new or old_offset != new_offset:
+                moved_bytes += new * size
+            old_offset += old * size
+            new_offset += new * size
+        if hits >= current_hits and gain > moved_bytes and gain > best_gain:
+            best, best_gain = candidate, gain
+    return best
 
 
 @triton.jit
@@ -54,19 +108,119 @@ class ExpertCacheEntry:
     resident: torch.Tensor
     stats: torch.Tensor
     pointers: tuple[torch.Tensor, torch.Tensor]
+    expert_slots: torch.Tensor
     slots: int = 0
+    layout: tuple[int, int] | None = None
+    slot_experts: torch.Tensor | None = None
+    pending: torch.Tensor | None = None
+    routes_per_token: int = 1
 
     @property
     def pair_bytes(self) -> int:
         return sum(w[0].numel() * w.element_size() for w in self.weights)
 
 
+@triton.jit
+def _invalidate_staging_prefix(
+    resident,
+    slots,
+    pointers1,
+    pointers2,
+    base1,
+    base2,
+    scratch_end,
+    EXPERTS: tl.constexpr,
+    BYTES1: tl.constexpr,
+    BYTES2: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    experts = tl.arange(0, BLOCK)
+    valid = experts < EXPERTS
+    live = tl.load(resident + experts, valid, other=False)
+    p1 = tl.load(pointers1 + experts, valid, other=0)
+    p2 = tl.load(pointers2 + experts, valid, other=0)
+    lost = valid & live & ((p1 < scratch_end) | (p2 < scratch_end))
+    tl.store(resident + experts, False, lost)
+    tl.store(slots + experts, -1, lost)
+    tl.store(pointers1 + experts, base1 + experts.to(tl.int64) * BYTES1, lost)
+    tl.store(pointers2 + experts, base2 + experts.to(tl.int64) * BYTES2, lost)
+
+
+@triton.jit
+def _plan_cache_update(
+    selected,
+    resident,
+    slot_experts,
+    old_slots,
+    new_slots,
+    pending,
+    stats,
+    SLOTS,
+    PAIR_BYTES: tl.constexpr,
+    REUSE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    slots = tl.arange(0, BLOCK)
+    valid = slots < SLOTS
+    experts = tl.load(selected + slots, valid, other=0).to(tl.int32)
+    if REUSE:
+        previous = tl.load(slot_experts + slots, valid, other=0)
+        keep = (
+            valid
+            & tl.load(resident + previous, valid, other=0)
+            & (tl.load(old_slots + previous, valid, other=-1) == slots)
+        )
+        fresh = valid & (tl.load(old_slots + experts, valid, other=-1) < 0)
+    else:
+        previous = tl.full((BLOCK,), 0, tl.int32)
+        keep = tl.full((BLOCK,), False, tl.int1)
+        fresh = valid
+
+    # Match newly selected experts to vacated slots without moving survivors.
+    fresh_indices = tl.sort(tl.where(fresh, slots, BLOCK), descending=False)
+    vacant = valid & ~keep
+    vacant_index = tl.cumsum(vacant.to(tl.int32)) - 1
+    selected_index = tl.gather(fresh_indices, tl.maximum(vacant_index, 0), 0)
+    incoming = tl.gather(experts, tl.minimum(selected_index, BLOCK - 1), 0)
+    current = tl.where(keep, previous, incoming)
+    tl.store(slot_experts + slots, current, valid)
+    tl.store(new_slots + current, slots, valid)
+    tl.store(pending + vacant_index, incoming, vacant)
+    tl.store(pending + SLOTS + vacant_index, slots, vacant)
+    count = tl.sum(fresh.to(tl.int32), 0)
+    tl.store(pending + 2 * SLOTS, count)
+    copied_bytes = count.to(tl.int64) * PAIR_BYTES
+    tl.store(stats + 3, tl.load(stats + 3) + copied_bytes)
+
+
+@triton.jit
+def _copy_pending_experts(
+    weight,
+    cached,
+    pending,
+    SLOTS,
+    EXPERT_ELEMENTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    elements = tl.load(pending + 2 * SLOTS).to(tl.int64) * EXPERT_ELEMENTS
+    for start in range(tl.program_id(0) * BLOCK, elements, tl.num_programs(0) * BLOCK):
+        offsets = start + tl.arange(0, BLOCK)
+        valid = offsets < elements
+        item = offsets // EXPERT_ELEMENTS
+        within = offsets % EXPERT_ELEMENTS
+        expert = tl.load(pending + item, valid, other=0).to(tl.int64)
+        slot = tl.load(pending + SLOTS + item, valid, other=0).to(tl.int64)
+        value = tl.load(weight + expert * EXPERT_ELEMENTS + within, valid, other=0)
+        tl.store(cached + slot * EXPERT_ELEMENTS + within, value, valid)
+
+
 class GGUFMoEExpertCache:
     """One eager stream owns the shared staging/cache storage on this device.
 
-    Prefill invalidates residency before staging writes any weights. The first
+    Prefill invalidates residents covered by its staging prefix. The first
     decode fills the hottest experts seen in prefill, then retains them across
-    tokens. Periodic refresh uses accumulated routes without a host readback.
+    tokens. Periodic refresh retains selected residents and copies only incoming
+    experts. Route counts are read back only when budgeting a refresh.
     """
 
     def __init__(self, device: torch.device, pool: GGUFMoEStaging):
@@ -79,6 +233,9 @@ class GGUFMoEExpertCache:
         self.refreshes = 0
         self.generation = -1
         self.stream: int | None = None
+        self.next_refresh = 1
+        self.staging_prefix = 0
+        self.staging_sources: dict[int, tuple[torch.Tensor, int]] = {}
         self.refresh_interval = max(
             1, int(os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "256"))
         )
@@ -111,8 +268,10 @@ class GGUFMoEExpertCache:
                     + w.data_ptr()
                     for w in (w1, w2)
                 ),
+                torch.full((experts,), -1, device=self.device, dtype=torch.int32),
             )
         entry = self.entries[key]
+        entry.routes_per_token = ids.shape[1]
         decode = 0 < ids.shape[0] <= decode_token_limit
         if not decode:
             if self.phase == "decode":
@@ -120,6 +279,7 @@ class GGUFMoEExpertCache:
                     value.counts.zero_()
                     value.stats.zero_()
                 self.steps = 0
+                self.next_refresh = 1
             self.phase = "prefill"
             self.ready = False
         else:
@@ -128,7 +288,7 @@ class GGUFMoEExpertCache:
                 self.ready = False
             if key == next(iter(self.entries)):
                 self.steps += 1
-                if (self.steps - 1) % self.refresh_interval == 0:
+                if self.steps >= self.next_refresh:
                     self.ready = False
             if not self.ready:
                 self._fill(stream)
@@ -144,7 +304,92 @@ class GGUFMoEExpertCache:
         )
         return entry if decode and self.ready and entry.slots else None
 
+    def prepare_staging(
+        self, scratch_bytes: int
+    ) -> dict[int, tuple[torch.Tensor, int]] | None:
+        """Protect source pointers while holding the staging lease's lock."""
+        if (
+            self.pool.buffer is None
+            or self.generation != self.pool.generation
+            or self.stream != torch.cuda.current_stream(self.device).cuda_stream
+            or not 0 < scratch_bytes <= self.pool.max_bytes
+        ):
+            return None
+        self.ready = False
+        if scratch_bytes <= self.staging_prefix:
+            return self.staging_sources
+        prefix = max(self.staging_prefix, scratch_bytes)
+        end = self.pool.buffer.data_ptr() + prefix
+        sources = {}
+        for entry in self.entries.values():
+            if not entry.slots or entry.layout is None:
+                continue
+            if prefix > self.staging_prefix:
+                _invalidate_staging_prefix[(1,)](
+                    entry.resident,
+                    entry.expert_slots,
+                    *entry.pointers,
+                    *(w.data_ptr() for w in entry.weights),
+                    end,
+                    EXPERTS=entry.counts.numel(),
+                    BYTES1=entry.weights[0][0].numel()
+                    * entry.weights[0].element_size(),
+                    BYTES2=entry.weights[1][0].numel()
+                    * entry.weights[1].element_size(),
+                    BLOCK=triton.next_power_of_2(entry.counts.numel()),
+                )
+            w1_bytes = entry.weights[0][0].numel() * entry.weights[0].element_size()
+            # W1 precedes W2; if even the last W1 slot is covered, no pair
+            # survives and a regular contiguous copy avoids pointer overhead.
+            if entry.layout[0] + (entry.slots - 1) * w1_bytes >= end:
+                cached_start = entry.layout[0]
+                for w, p in zip(entry.weights, entry.pointers):
+                    expert_bytes = w[0].numel() * w.element_size()
+                    alignment = gcd(w.data_ptr(), cached_start, expert_bytes, 16)
+                    sources[w.data_ptr()] = (p, alignment)
+                    cached_start += entry.slots * expert_bytes
+        self.staging_prefix = prefix
+        self.staging_sources = sources
+        return sources
+
+    def reserve_extra_memory(self, available_bytes: int) -> int:
+        """Grow the shared allocation within measured spare memory at startup."""
+        with self.pool.lock:
+            if not self.entries or self.pool.max_bytes <= 0:
+                return 0
+            current = self.pool.buffer.numel() if self.pool.buffer is not None else 0
+            total_weights = sum(
+                entry.counts.numel() * entry.pair_bytes
+                for entry in self.entries.values()
+            )
+            target = min(total_weights, current + max(0, available_bytes))
+            target = target // (64 << 20) * (64 << 20)
+            if target <= current:
+                return 0
+            try:
+                buffer = torch.empty(target, device=self.device, dtype=torch.uint8)
+            except torch.cuda.OutOfMemoryError:
+                logger.warning("Keeping the existing GGUF expert cache after OOM")
+                return 0
+            self.pool.buffer = buffer
+            self.pool.max_bytes = target
+            self.pool.generation += 1
+            self.ready = False
+            for entry in self.entries.values():
+                entry.layout = None
+            logger.info(
+                "GGUF expert cache uses %.0f MiB after reserving runtime headroom",
+                target / 2**20,
+            )
+            return target - current
+
     def _fill(self, stream: torch.cuda.Stream) -> None:
+        # A short decode sample must not freeze the prompt's expert selection
+        # for a full steady-state interval. Double the observation window until
+        # reaching the configured limit, without per-token host readbacks.
+        refresh_after = min(
+            self.refresh_interval, max(16, 1 << self.steps.bit_length())
+        )
         with self.pool.lock:
             if self.pool.max_bytes <= 0:
                 return
@@ -161,12 +406,68 @@ class GGUFMoEExpertCache:
             storage = self.pool.buffer
             storage.record_stream(stream)
             budget = storage.numel() // len(self.entries)
+            entries = list(self.entries.values())
+            capacities = [entry.slots for entry in entries]
+            if (
+                self.steps == 1
+                or sum(n * entry.pair_bytes for n, entry in zip(capacities, entries))
+                > storage.numel()
+                or any(entry.layout is None for entry in entries)
+            ):
+                capacities = [
+                    min(entry.counts.numel(), budget // entry.pair_bytes)
+                    for entry in entries
+                ]
+            if len(entries) > 1:
+                # One small readback per refresh, never per decode token.
+                counts = torch.cat([entry.counts for entry in entries]).cpu().tolist()
+                rates = []
+                start = 0
+                for entry in entries:
+                    values = counts[start : start + entry.counts.numel()]
+                    scale = entry.routes_per_token / max(sum(values), 1)
+                    rates.append([value * scale for value in values])
+                    start += len(values)
+                capacities = _allocate_slots(
+                    rates,
+                    [entry.pair_bytes for entry in entries],
+                    storage.numel(),
+                    capacities,
+                    refresh_after,
+                )
             offset = 0
-            for entry in self.entries.values():
-                entry.slots = min(entry.counts.numel(), budget // entry.pair_bytes)
+            for entry, slots in zip(entries, capacities):
+                entry.slots = slots
                 selected = torch.topk(entry.counts, entry.slots, sorted=False).indices
                 entry.resident.zero_()
                 entry.resident.scatter_(0, selected, True)
+                layout = (storage.data_ptr() + offset, entry.slots)
+                reuse = (
+                    entry.layout == layout and self.generation == self.pool.generation
+                )
+                if entry.layout != layout:
+                    entry.slot_experts = torch.empty(
+                        entry.slots, device=self.device, dtype=torch.int32
+                    )
+                    entry.pending = torch.empty(
+                        2 * entry.slots + 1, device=self.device, dtype=torch.int32
+                    )
+                if entry.slots:
+                    new_slots = torch.full_like(entry.expert_slots, -1)
+                    _plan_cache_update[(1,)](
+                        selected,
+                        entry.resident,
+                        entry.slot_experts,
+                        entry.expert_slots,
+                        new_slots,
+                        entry.pending,
+                        entry.stats,
+                        SLOTS=entry.slots,
+                        PAIR_BYTES=entry.pair_bytes,
+                        REUSE=reuse,
+                        BLOCK=triton.next_power_of_2(entry.slots),
+                    )
+                    entry.expert_slots = new_slots
                 for weight, pointers in zip(entry.weights, entry.pointers):
                     expert_bytes = weight[0].numel() * weight.element_size()
                     pointers.copy_(
@@ -184,20 +485,34 @@ class GGUFMoEExpertCache:
                         .view(weight.dtype)
                         .view(entry.slots, *weight.shape[1:])
                     )
-                    torch.index_select(weight, 0, selected, out=cached)
+                    blocks = min(triton.cdiv(cached.numel(), 4096), 1024)
+                    _copy_pending_experts[(blocks,)](
+                        weight,
+                        cached,
+                        entry.pending,
+                        SLOTS=entry.slots,
+                        EXPERT_ELEMENTS=weight[0].numel(),
+                        BLOCK=4096,
+                    )
                     addresses = (
                         torch.arange(entry.slots, device=self.device, dtype=torch.int64)
                         * expert_bytes
                         + cached.data_ptr()
                     )
-                    pointers.scatter_(0, selected, addresses)
-                    entry.stats[3].add_(size)
+                    pointers.scatter_(0, entry.slot_experts.to(torch.int64), addresses)
                     offset += size
-                # Let subsequent decode routes outweigh an old long prompt.
-                entry.counts.mul_(0.25)
+                entry.layout = layout
+                if self.steps == 1:
+                    # Keep prefill ordering as a weak prior for unseen experts.
+                    entry.counts.div_(entry.counts.max().clamp_min(1))
+                else:
+                    entry.counts.mul_(0.25)
             self.ready = True
+            self.staging_prefix = 0
+            self.staging_sources = {}
             self.generation = self.pool.generation
             self.refreshes += 1
+            self.next_refresh = self.steps + refresh_after
 
 
 _CACHES: dict[torch.device, GGUFMoEExpertCache] = {}

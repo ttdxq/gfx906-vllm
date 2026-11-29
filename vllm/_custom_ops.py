@@ -77,7 +77,7 @@ def create_fp4_output_tensors(
     (quantized_output, output_scale).
 
     Must match the C++ scaled_fp4_quant_func allocation exactly when
-    ``padded_n`` is ``None``. When ``padded_n`` is provided, allocate a larger
+    `padded_n` is `None`. When `padded_n` is provided, allocate a larger
     packed-FP4 output/scale buffer so the quantization kernel can write
     CUTLASS-compatible K padding directly
     """
@@ -122,6 +122,7 @@ def paged_attention_rocm(
     v_scale: torch.Tensor,
     fp8_out_scale: torch.Tensor | None = None,
     mfma_type: str = "fp8" if envs.VLLM_ROCM_FP8_MFMA_PAGE_ATTN else "f16",
+    use_interleaved_v_cache: bool = False,
 ) -> None:
     torch.ops._rocm_C.paged_attention(
         out,
@@ -144,6 +145,7 @@ def paged_attention_rocm(
         v_scale,
         fp8_out_scale,
         mfma_type,
+        use_interleaved_v_cache,
     )
 
 
@@ -234,6 +236,21 @@ def rotary_embedding(
         )
 
 
+def rotary_embedding_out(
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor | None,
+    query_out: torch.Tensor,
+    key_out: torch.Tensor | None,
+    head_size: int,
+    cos_sin_cache: torch.Tensor,
+    is_neox: bool,
+) -> None:
+    torch.ops._C.rotary_embedding_out(
+        positions, query, key, query_out, key_out, head_size, cos_sin_cache, is_neox
+    )
+
+
 # layer norm ops
 def rms_norm(
     out: torch.Tensor,
@@ -262,8 +279,8 @@ def vocab_parallel_embedding(
     so an all-reduce over the ranks yields the full embedding.
 
     Args:
-        input_ids: ``[num_tokens]`` int32 or int64 token ids.
-        weight: ``[num_embeddings_per_partition, embedding_dim]`` shard.
+        input_ids: `[num_tokens]` int32 or int64 token ids.
+        weight: `[num_embeddings_per_partition, embedding_dim]` shard.
         org_vocab_start_index: First original vocab id owned by this rank.
         org_vocab_end_index: One past the last original vocab id owned by
             this rank.
@@ -274,7 +291,7 @@ def vocab_parallel_embedding(
             this rank.
 
     Returns:
-        ``[num_tokens, embedding_dim]`` partial embeddings.
+        `[num_tokens, embedding_dim]` partial embeddings.
 
     """
     out = torch.empty(
@@ -311,7 +328,7 @@ def ngram_compute_n_gram_ids(
 ) -> None:
     """Compute concatenated (offset) n-gram ids for a ragged prefill batch.
 
-    Writes ``n_gram_ids`` of shape ``[token_num, (ne_n-1)*ne_k]``.
+    Writes `n_gram_ids` of shape `[token_num, (ne_n-1)*ne_k]`.
     """
     torch.ops._C.ngram_compute_n_gram_ids(
         ne_n,
@@ -444,7 +461,10 @@ if hasattr(torch.ops._C, "gemma_fused_add_rms_norm_gfx906"):
         weight: torch.Tensor,
         epsilon: float,
     ) -> list[torch.Tensor]:
-        return [torch.empty_like(input), torch.empty_like(residual, dtype=torch.float32)]
+        return [
+            torch.empty_like(input),
+            torch.empty_like(residual, dtype=torch.float32),
+        ]
 
 
 def fused_qk_norm_rope(
@@ -736,6 +756,7 @@ if hasattr(torch.ops._C, "gptq_marlin_24_gemm"):
         if dtype not in [torch.half, torch.bfloat16]:
             dtype = b_scales.dtype
         return torch.empty((size_m, size_n), device=a.device, dtype=dtype)
+
 
 if hasattr(torch.ops._C, "awq_dequantize"):
 
@@ -1094,6 +1115,8 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna3
         row: torch.SymInt,
         top_k: torch.SymInt,
         tokens: torch.SymInt,
+        block_size: int = 0,
+        fused_silu: bool = False,
     ) -> torch.Tensor:
         tokens = X.size(0)
         return torch.empty((tokens * top_k, row), dtype=torch.float16, device=W.device)
@@ -1130,110 +1153,146 @@ def moe_gptq_gemm_rdna3(
         output_topk,
     )
 
-    if hasattr(torch.ops._C, "ggml_moe_a8_vec_out"):
 
-        @register_fake("_C::ggml_moe_a8_vec_out")
-        def _ggml_moe_a8_vec_out_fake(
-            X: torch.Tensor,
-            W: torch.Tensor,
-            topk_ids: torch.Tensor,
-            output: torch.Tensor,
-            quant_X: torch.Tensor,
-            top_k: int,
-            quant_type: int,
-            row: torch.SymInt,
-            tokens: torch.SymInt,
-        ) -> None:
-            return None
+if hasattr(torch.ops._C, "ggml_moe_a8_vec_out"):
 
-    if hasattr(torch.ops._C, "ggml_moe_q8_vec"):
+    @register_fake("_C::ggml_moe_a8_vec_out")
+    def _ggml_moe_a8_vec_out_fake(
+        X: torch.Tensor,
+        W: torch.Tensor,
+        topk_ids: torch.Tensor,
+        output: torch.Tensor,
+        quant_X: torch.Tensor,
+        top_k: int,
+        quant_type: int,
+        row: torch.SymInt,
+        tokens: torch.SymInt,
+    ) -> None:
+        return None
 
-        @register_fake("_C::ggml_moe_q8_vec")
-        def _ggml_moe_q8_vec_fake(
-            quant_X: torch.Tensor,
-            W: torch.Tensor,
-            topk_ids: torch.Tensor,
-            top_k: int,
-            quant_type: int,
-            row: torch.SymInt,
-            tokens: torch.SymInt,
-            col: torch.SymInt,
-            dtype: torch.dtype,
-        ) -> torch.Tensor:
-            return torch.empty((tokens * top_k, row), dtype=dtype, device=W.device)
 
-    if hasattr(torch.ops._C, "ggml_moe_q8_vec_indirect"):
+if hasattr(torch.ops._C, "ggml_moe_q8_vec"):
 
-        @register_fake("_C::ggml_moe_q8_vec_indirect")
-        def _ggml_moe_q8_vec_indirect_fake(
-            quant_X: torch.Tensor,
-            expert_ptrs: torch.Tensor,
-            topk_ids: torch.Tensor,
-            quant_type: int,
-            row: torch.SymInt,
-            tokens: torch.SymInt,
-            col: torch.SymInt,
-            dtype: torch.dtype,
-        ) -> torch.Tensor:
-            return torch.empty(
-                (tokens * topk_ids.shape[1], row), dtype=dtype, device=quant_X.device
-            )
+    @register_fake("_C::ggml_moe_q8_vec")
+    def _ggml_moe_q8_vec_fake(
+        quant_X: torch.Tensor,
+        W: torch.Tensor,
+        topk_ids: torch.Tensor,
+        top_k: int,
+        quant_type: int,
+        row: torch.SymInt,
+        tokens: torch.SymInt,
+        col: torch.SymInt,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return torch.empty((tokens * top_k, row), dtype=dtype, device=W.device)
 
-    if hasattr(torch.ops._C, "ggml_moe_q8_vec_weighted_sum"):
 
-        @register_fake("_C::ggml_moe_q8_vec_weighted_sum")
-        def _ggml_moe_q8_vec_weighted_sum_fake(
-            quant_X: torch.Tensor,
-            W: torch.Tensor,
-            topk_ids: torch.Tensor,
-            topk_weights: torch.Tensor,
-            top_k: int,
-            quant_type: int,
-            row: torch.SymInt,
-            tokens: torch.SymInt,
-            col: torch.SymInt,
-            dtype: torch.dtype,
-        ) -> torch.Tensor:
-            return torch.empty((tokens, row), dtype=dtype, device=W.device)
+if hasattr(torch.ops._C, "ggml_moe_q8_vec_indirect"):
 
-    if hasattr(torch.ops._C, "ggml_moe_q8_vec_weighted_sum_out"):
+    @register_fake("_C::ggml_moe_q8_vec_indirect")
+    def _ggml_moe_q8_vec_indirect_fake(
+        quant_X: torch.Tensor,
+        expert_ptrs: torch.Tensor,
+        topk_ids: torch.Tensor,
+        quant_type: int,
+        row: torch.SymInt,
+        tokens: torch.SymInt,
+        col: torch.SymInt,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return torch.empty(
+            (tokens * topk_ids.shape[1], row), dtype=dtype, device=quant_X.device
+        )
 
-        @register_fake("_C::ggml_moe_q8_vec_weighted_sum_out")
-        def _ggml_moe_q8_vec_weighted_sum_out_fake(
-            quant_X: torch.Tensor,
-            W: torch.Tensor,
-            topk_ids: torch.Tensor,
-            topk_weights: torch.Tensor,
-            output: torch.Tensor,
-            top_k: int,
-            quant_type: int,
-            row: torch.SymInt,
-            tokens: torch.SymInt,
-            col: torch.SymInt,
-        ) -> None:
-            return None
 
-    if hasattr(torch.ops._C, "ggml_moe_a8_vec_silu_q8_weighted_sum_out"):
+if hasattr(torch.ops._C, "ggml_moe_q8_vec_weighted_sum"):
 
-        @register_fake("_C::ggml_moe_a8_vec_silu_q8_weighted_sum_out")
-        def _ggml_moe_a8_vec_silu_q8_weighted_sum_out_fake(
-            X: torch.Tensor,
-            W1: torch.Tensor,
-            W2: torch.Tensor,
-            topk_ids: torch.Tensor,
-            topk_weights: torch.Tensor,
-            w1_output: torch.Tensor,
-            quant_X: torch.Tensor,
-            quant_w1_output: torch.Tensor,
-            output: torch.Tensor,
-            top_k: int,
-            w1_type: int,
-            w2_type: int,
-            w1_row: torch.SymInt,
-            w2_row: torch.SymInt,
-            tokens: torch.SymInt,
-        ) -> None:
-            return None
+    @register_fake("_C::ggml_moe_q8_vec_weighted_sum")
+    def _ggml_moe_q8_vec_weighted_sum_fake(
+        quant_X: torch.Tensor,
+        W: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        top_k: int,
+        quant_type: int,
+        row: torch.SymInt,
+        tokens: torch.SymInt,
+        col: torch.SymInt,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return torch.empty((tokens, row), dtype=dtype, device=W.device)
+
+
+if hasattr(torch.ops._C, "ggml_moe_q8_vec_weighted_sum_out"):
+
+    @register_fake("_C::ggml_moe_q8_vec_weighted_sum_out")
+    def _ggml_moe_q8_vec_weighted_sum_out_fake(
+        quant_X: torch.Tensor,
+        W: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        output: torch.Tensor,
+        top_k: int,
+        quant_type: int,
+        row: torch.SymInt,
+        tokens: torch.SymInt,
+        col: torch.SymInt,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "ggml_moe_a8_vec_silu_q8_weighted_sum_out"):
+
+    @register_fake("_C::ggml_moe_a8_vec_silu_q8_weighted_sum_out")
+    def _ggml_moe_a8_vec_silu_q8_weighted_sum_out_fake(
+        X: torch.Tensor,
+        W1: torch.Tensor,
+        W2: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        w1_output: torch.Tensor,
+        quant_X: torch.Tensor,
+        quant_w1_output: torch.Tensor,
+        output: torch.Tensor,
+        top_k: int,
+        w1_type: int,
+        w2_type: int,
+        w1_row: torch.SymInt,
+        w2_row: torch.SymInt,
+        tokens: torch.SymInt,
+    ) -> None:
+        return None
+
+
+def moe_w4a8_decode_rdna3(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    workspace: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w13_zp: torch.Tensor | None,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w2_zp: torch.Tensor | None,
+) -> None:
+    torch.ops._rocm_C.moe_w4a8_decode_rdna3(
+        out,
+        x,
+        topk_ids,
+        topk_weights,
+        expert_map,
+        workspace,
+        w13,
+        w13_scale,
+        w13_zp,
+        w2,
+        w2_scale,
+        w2_zp,
+    )
 
 
 # cutlass
@@ -1256,11 +1315,14 @@ def cutlass_scaled_fp4_mm(
     block_scale_b: torch.Tensor,
     alpha: torch.Tensor,
     out_dtype: torch.dtype,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert a.ndim == 2 and b.ndim == 2
     m, n = a.shape[0], b.shape[0]
     out = torch.empty((m, n), dtype=out_dtype, device=a.device)
-    torch.ops._C.cutlass_scaled_fp4_mm(out, a, b, block_scale_a, block_scale_b, alpha)
+    torch.ops._C.cutlass_scaled_fp4_mm(
+        out, a, b, block_scale_a, block_scale_b, alpha, bias
+    )
     return out
 
 
@@ -1374,6 +1436,7 @@ def get_cutlass_moe_mm_data(
     k: int,
     blockscale_offsets: torch.Tensor | None = None,
     is_gated: bool = True,
+    sorted_expert_ids: torch.Tensor | None = None,
 ):
     """Prepare data necessary to perform CUTLASS grouped matrix multiplications
     used in CUTLASS-based fused MoE.
@@ -1398,6 +1461,8 @@ def get_cutlass_moe_mm_data(
                           blockscale_offsets[E]
     - is_gated: Whether the activation is gated (gate + up). When True, the
                 first GEMM N dimension is 2*n; when False, it is n.
+    - sorted_expert_ids: Optional expert ID for each row after sorting, used to
+                         skip expert-offset searches in MXFP4 conversion.
     """
     return torch.ops._C.get_cutlass_moe_mm_data(
         topk_ids,
@@ -1411,6 +1476,7 @@ def get_cutlass_moe_mm_data(
         k,
         blockscale_offsets,
         is_gated,
+        sorted_expert_ids,
     )
 
 
@@ -1597,11 +1663,8 @@ def gptq_marlin_repack(
     size_k: int,
     size_n: int,
     num_bits: int,
-    is_a_8bit: bool = False,
 ) -> torch.Tensor:
-    return torch.ops._C.gptq_marlin_repack(
-        b_q_weight, size_k, size_n, num_bits, is_a_8bit
-    )
+    return torch.ops._C.gptq_marlin_repack(b_q_weight, size_k, size_n, num_bits)
 
 
 if hasattr(torch.ops._C, "gptq_marlin_repack"):
@@ -1629,11 +1692,8 @@ def awq_marlin_repack(
     size_k: int,
     size_n: int,
     num_bits: int,
-    is_a_8bit: bool = False,
 ) -> torch.Tensor:
-    return torch.ops._C.awq_marlin_repack(
-        b_q_weight, size_k, size_n, num_bits, is_a_8bit
-    )
+    return torch.ops._C.awq_marlin_repack(b_q_weight, size_k, size_n, num_bits)
 
 
 if hasattr(torch.ops._C, "awq_marlin_repack"):
@@ -1660,7 +1720,6 @@ def gptq_marlin_moe_repack(
     size_k: int,
     size_n: int,
     num_bits: int,
-    is_a_8bit: bool = False,
 ) -> torch.Tensor:
     num_experts = b_q_weight.shape[0]
     assert size_k % 16 == 0
@@ -1671,7 +1730,7 @@ def gptq_marlin_moe_repack(
     )
     for e in range(num_experts):
         output[e] = torch.ops._C.gptq_marlin_repack(
-            b_q_weight[e], size_k, size_n, num_bits, is_a_8bit
+            b_q_weight[e], size_k, size_n, num_bits
         )
     return output
 
@@ -1681,7 +1740,6 @@ def awq_marlin_moe_repack(
     size_k: int,
     size_n: int,
     num_bits: int,
-    is_a_8bit: bool = False,
 ) -> torch.Tensor:
     num_experts = b_q_weight.shape[0]
     assert size_k % 16 == 0
@@ -1692,7 +1750,7 @@ def awq_marlin_moe_repack(
     )
     for e in range(num_experts):
         output[e] = torch.ops._C.awq_marlin_repack(
-            b_q_weight[e], size_k, size_n, num_bits, is_a_8bit
+            b_q_weight[e], size_k, size_n, num_bits
         )
     return output
 
@@ -1711,7 +1769,6 @@ def marlin_gemm(
     b_q_weight: torch.Tensor,
     b_bias: torch.Tensor | None,
     b_scales: torch.Tensor,
-    a_scales: torch.Tensor | None,
     global_scale: torch.Tensor | None,
     b_zeros: torch.Tensor | None,
     workspace: torch.Tensor,
@@ -1729,7 +1786,6 @@ def marlin_gemm(
         b_q_weight,
         b_bias,
         b_scales,
-        a_scales,
         global_scale,
         b_zeros,
         workspace,
@@ -2038,7 +2094,7 @@ def scaled_fp4_quant(
             backends the 8x4 scale-factor layout is selected for small
             batches (m <= 32) instead of the 128x4 layout.
         padded_n: Optional padded K dimension. When provided, the quantized
-            output and scale tensors are allocated for ``padded_n``
+            output and scale tensors are allocated for `padded_n`
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: The output tensor in FP4 but every
@@ -2227,6 +2283,7 @@ def mxfp4_experts_quant(
     blockscale_offsets: torch.Tensor,
     n_experts: int,
     topk: int,
+    sorted_expert_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize input tensor to MXFP4 for packed MoE inputs.
     Uses 32-element blocks with E8M0 (power-of-two) scale factors.
@@ -2238,6 +2295,9 @@ def mxfp4_experts_quant(
         blockscale_offsets: [n_experts+1] SF row boundaries per expert
         n_experts: number of experts
         topk: number of top-k experts
+        sorted_expert_ids: Optional expert ID per sorted row; skips offset
+            lookup in the CUDA kernel when provided.
+
     Returns:
         output: [m_topk, k//2] packed E2M1 values (uint8)
         output_scales: E8M0 blockscales in swizzled layout (uint8 view)
@@ -2274,6 +2334,7 @@ def mxfp4_experts_quant(
         expert_offsets,
         blockscale_offsets,
         n_experts,
+        sorted_expert_ids,
     )
     # E8M0 SFs are stored as uint8
     output_scales = output_scales.view(torch.uint8)
@@ -2286,9 +2347,24 @@ def silu_and_mul_mxfp4_experts_quant(
     blockscale_offsets: torch.Tensor,
     n_experts: int,
     topk: int,
+    sorted_expert_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused SiLU+Mul+MXFP4 quantization for MoE intermediate activations.
     MXFP4 has no global scale - only block-level E8M0 scale factors.
+
+    Args:
+        input_tensor: [m_topk, 2*k] BF16/FP16 gate||up activations
+        expert_offsets: [n_experts+1] token boundaries per expert
+        blockscale_offsets: [n_experts+1] SF row boundaries per expert
+        n_experts: number of experts
+        topk: number of top-k experts
+        sorted_expert_ids: Optional expert ID per sorted row; skips offset
+            lookup in the CUDA kernel when provided.
+
+    Returns:
+        output: [m_topk, k//2] packed E2M1 values (uint8)
+        output_scales: E8M0 blockscales in swizzled layout (uint8 view)
+
     """
     assert not current_platform.is_rocm()
     assert input_tensor.ndim == 2
@@ -2318,6 +2394,7 @@ def silu_and_mul_mxfp4_experts_quant(
         expert_offsets,
         blockscale_offsets,
         n_experts,
+        sorted_expert_ids,
     )
     output_scales = output_scales.view(torch.uint8)
     return output, output_scales
@@ -2586,9 +2663,7 @@ def ggml_mul_mat_vec_q8_sharded(
     col: int,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    return torch.ops._C.ggml_mul_mat_vec_q8_sharded(
-        W, quant_X, quant_types, col, dtype
-    )
+    return torch.ops._C.ggml_mul_mat_vec_q8_sharded(W, quant_X, quant_types, col, dtype)
 
 
 def ggml_mul_mat_vec_q8_sharded_out(
@@ -2658,6 +2733,8 @@ def ggml_moe_a8(
     row: int,
     top_k: int,
     tokens: int,
+    block_size: int = 0,
+    fused_silu: bool = False,
 ) -> torch.Tensor:
     return torch.ops._C.ggml_moe_a8(
         X,
@@ -2669,6 +2746,8 @@ def ggml_moe_a8(
         row,
         top_k,
         tokens,
+        block_size,
+        fused_silu,
     )
 
 
@@ -2857,9 +2936,9 @@ if hasattr(torch.ops._C, "fused_sigmoid_gating_delta_rule_gfx906_decode"):
         scale: float,
         use_qk_l2norm_in_kernel: bool,
     ) -> torch.Tensor:
-        return torch.empty((1, q.size(1), v.size(2), v.size(3)),
-                           dtype=q.dtype,
-                           device=q.device)
+        return torch.empty(
+            (1, q.size(1), v.size(2), v.size(3)), dtype=q.dtype, device=q.device
+        )
 
 
 if hasattr(torch.ops._C, "fused_sigmoid_gating_delta_rule_gfx906_prefill"):
@@ -2880,9 +2959,9 @@ if hasattr(torch.ops._C, "fused_sigmoid_gating_delta_rule_gfx906_prefill"):
         scale: float,
         use_qk_l2norm_in_kernel: bool,
     ) -> torch.Tensor:
-        return torch.empty((1, q.size(1), v.size(2), v.size(3)),
-                           dtype=q.dtype,
-                           device=q.device)
+        return torch.empty(
+            (1, q.size(1), v.size(2), v.size(3)), dtype=q.dtype, device=q.device
+        )
 
 
 if hasattr(torch.ops._C, "fused_sigmoid_gating_delta_rule_gfx906_indexed_decode"):
@@ -2903,16 +2982,16 @@ if hasattr(torch.ops._C, "fused_sigmoid_gating_delta_rule_gfx906_indexed_decode"
         scale: float,
         use_qk_l2norm_in_kernel: bool,
     ) -> torch.Tensor:
-        return torch.empty((1, q.size(1), v.size(2), v.size(3)),
-                           dtype=q.dtype,
-                           device=q.device)
+        return torch.empty(
+            (1, q.size(1), v.size(2), v.size(3)), dtype=q.dtype, device=q.device
+        )
 
 
-if hasattr(torch.ops._C,
-           "fused_sigmoid_gating_delta_rule_gfx906_indexed_decode_kv_state"):
+if hasattr(
+    torch.ops._C, "fused_sigmoid_gating_delta_rule_gfx906_indexed_decode_kv_state"
+):
 
-    @register_fake(
-        "_C::fused_sigmoid_gating_delta_rule_gfx906_indexed_decode_kv_state")
+    @register_fake("_C::fused_sigmoid_gating_delta_rule_gfx906_indexed_decode_kv_state")
     def _fused_sigmoid_gating_delta_rule_gfx906_indexed_decode_kv_state_fake(
         A_log: torch.Tensor,
         a: torch.Tensor,
@@ -2928,13 +3007,12 @@ if hasattr(torch.ops._C,
         scale: float,
         use_qk_l2norm_in_kernel: bool,
     ) -> torch.Tensor:
-        return torch.empty((1, q.size(1), v.size(2), v.size(3)),
-                           dtype=q.dtype,
-                           device=q.device)
+        return torch.empty(
+            (1, q.size(1), v.size(2), v.size(3)), dtype=q.dtype, device=q.device
+        )
 
 
-if hasattr(torch.ops._C,
-           "fused_sigmoid_gating_delta_rule_gfx906_mtp_update"):
+if hasattr(torch.ops._C, "fused_sigmoid_gating_delta_rule_gfx906_mtp_update"):
 
     @register_fake("_C::fused_sigmoid_gating_delta_rule_gfx906_mtp_update")
     def _fused_sigmoid_gating_delta_rule_gfx906_mtp_update_fake(
@@ -2954,9 +3032,9 @@ if hasattr(torch.ops._C,
         scale: float,
         use_qk_l2norm_in_kernel: bool,
     ) -> torch.Tensor:
-        return torch.empty((q.size(1), v.size(2), v.size(3)),
-                           dtype=q.dtype,
-                           device=q.device)
+        return torch.empty(
+            (q.size(1), v.size(2), v.size(3)), dtype=q.dtype, device=q.device
+        )
 
 
 if hasattr(torch.ops._C, "fused_recurrent_gated_delta_rule_gfx906_packed_decode"):
@@ -2979,11 +3057,11 @@ if hasattr(torch.ops._C, "fused_recurrent_gated_delta_rule_gfx906_packed_decode"
         return torch.empty_like(out)
 
 
-if hasattr(torch.ops._C,
-           "causal_conv1d_recurrent_gated_delta_rule_gfx906_packed_decode"):
+if hasattr(
+    torch.ops._C, "causal_conv1d_recurrent_gated_delta_rule_gfx906_packed_decode"
+):
 
-    @register_fake(
-        "_C::causal_conv1d_recurrent_gated_delta_rule_gfx906_packed_decode")
+    @register_fake("_C::causal_conv1d_recurrent_gated_delta_rule_gfx906_packed_decode")
     def _causal_conv1d_recurrent_gated_delta_rule_gfx906_packed_decode_fake(
         mixed_qkv: torch.Tensor,
         conv_state: torch.Tensor,
@@ -3007,11 +3085,12 @@ if hasattr(torch.ops._C,
 
 
 if hasattr(
-        torch.ops._C,
-        "causal_conv1d_recurrent_gated_delta_rule_gfx906_ratio2_packed_decode"):
+    torch.ops._C, "causal_conv1d_recurrent_gated_delta_rule_gfx906_ratio2_packed_decode"
+):
 
     @register_fake(
-        "_C::causal_conv1d_recurrent_gated_delta_rule_gfx906_ratio2_packed_decode")
+        "_C::causal_conv1d_recurrent_gated_delta_rule_gfx906_ratio2_packed_decode"
+    )
     def _causal_conv1d_recurrent_gated_delta_rule_gfx906_ratio2_packed_decode_fake(
         mixed_qkv: torch.Tensor,
         conv_state: torch.Tensor,
@@ -3044,8 +3123,8 @@ def causal_conv1d_gfx906_decode_update(
     silu_activation: bool,
 ) -> torch.Tensor:
     return torch.ops._C.causal_conv1d_gfx906_decode_update(
-        x, conv_state, weight, bias, conv_state_indices, pad_slot_id,
-        silu_activation)
+        x, conv_state, weight, bias, conv_state_indices, pad_slot_id, silu_activation
+    )
 
 
 def causal_conv1d_gfx906_mtp_update(
@@ -3060,8 +3139,16 @@ def causal_conv1d_gfx906_mtp_update(
     silu_activation: bool,
 ) -> torch.Tensor:
     return torch.ops._C.causal_conv1d_gfx906_mtp_update(
-        x, conv_state, weight, bias, state_indices, cu_seqlens,
-        num_accepted_tokens, pad_slot_id, silu_activation)
+        x,
+        conv_state,
+        weight,
+        bias,
+        state_indices,
+        cu_seqlens,
+        num_accepted_tokens,
+        pad_slot_id,
+        silu_activation,
+    )
 
 
 def fused_sigmoid_gating_delta_rule_gfx906_decode(
@@ -3079,8 +3166,19 @@ def fused_sigmoid_gating_delta_rule_gfx906_decode(
     use_qk_l2norm_in_kernel: bool,
 ) -> torch.Tensor:
     return torch.ops._C.fused_sigmoid_gating_delta_rule_gfx906_decode(
-        A_log, a, b, dt_bias, q, k, v, state, beta, threshold, scale,
-        use_qk_l2norm_in_kernel)
+        A_log,
+        a,
+        b,
+        dt_bias,
+        q,
+        k,
+        v,
+        state,
+        beta,
+        threshold,
+        scale,
+        use_qk_l2norm_in_kernel,
+    )
 
 
 def fused_sigmoid_gating_delta_rule_gfx906_prefill(
@@ -3099,8 +3197,20 @@ def fused_sigmoid_gating_delta_rule_gfx906_prefill(
     use_qk_l2norm_in_kernel: bool,
 ) -> torch.Tensor:
     return torch.ops._C.fused_sigmoid_gating_delta_rule_gfx906_prefill(
-        A_log, a, b, dt_bias, q, k, v, state, cu_seqlens, beta, threshold,
-        scale, use_qk_l2norm_in_kernel)
+        A_log,
+        a,
+        b,
+        dt_bias,
+        q,
+        k,
+        v,
+        state,
+        cu_seqlens,
+        beta,
+        threshold,
+        scale,
+        use_qk_l2norm_in_kernel,
+    )
 
 
 def fused_sigmoid_gating_delta_rule_gfx906_indexed_decode(
@@ -3119,8 +3229,20 @@ def fused_sigmoid_gating_delta_rule_gfx906_indexed_decode(
     use_qk_l2norm_in_kernel: bool,
 ) -> torch.Tensor:
     return torch.ops._C.fused_sigmoid_gating_delta_rule_gfx906_indexed_decode(
-        A_log, a, b, dt_bias, q, k, v, state, state_indices, beta, threshold,
-        scale, use_qk_l2norm_in_kernel)
+        A_log,
+        a,
+        b,
+        dt_bias,
+        q,
+        k,
+        v,
+        state,
+        state_indices,
+        beta,
+        threshold,
+        scale,
+        use_qk_l2norm_in_kernel,
+    )
 
 
 def fused_sigmoid_gating_delta_rule_gfx906_indexed_decode_kv_state(
@@ -3139,8 +3261,20 @@ def fused_sigmoid_gating_delta_rule_gfx906_indexed_decode_kv_state(
     use_qk_l2norm_in_kernel: bool,
 ) -> torch.Tensor:
     return torch.ops._C.fused_sigmoid_gating_delta_rule_gfx906_indexed_decode_kv_state(
-        A_log, a, b, dt_bias, q, k, v, state, state_indices, beta, threshold,
-        scale, use_qk_l2norm_in_kernel)
+        A_log,
+        a,
+        b,
+        dt_bias,
+        q,
+        k,
+        v,
+        state,
+        state_indices,
+        beta,
+        threshold,
+        scale,
+        use_qk_l2norm_in_kernel,
+    )
 
 
 def fused_sigmoid_gating_delta_rule_gfx906_mtp_update(
@@ -3161,11 +3295,24 @@ def fused_sigmoid_gating_delta_rule_gfx906_mtp_update(
     use_qk_l2norm_in_kernel: bool = False,
 ) -> torch.Tensor:
     if scale is None:
-        scale = k.size(-1)**-0.5
+        scale = k.size(-1) ** -0.5
     return torch.ops._C.fused_sigmoid_gating_delta_rule_gfx906_mtp_update(
-        A_log, a, b, dt_bias, q, k, v, state, state_indices, cu_seqlens,
-        num_accepted_tokens, beta, threshold, scale,
-        use_qk_l2norm_in_kernel)
+        A_log,
+        a,
+        b,
+        dt_bias,
+        q,
+        k,
+        v,
+        state,
+        state_indices,
+        cu_seqlens,
+        num_accepted_tokens,
+        beta,
+        threshold,
+        scale,
+        use_qk_l2norm_in_kernel,
+    )
 
 
 def fused_recurrent_gated_delta_rule_gfx906_packed_decode(
@@ -3183,9 +3330,19 @@ def fused_recurrent_gated_delta_rule_gfx906_packed_decode(
     use_transposed_state: bool,
 ) -> torch.Tensor:
     return torch.ops._C.fused_recurrent_gated_delta_rule_gfx906_packed_decode(
-        mixed_qkv, a, b, A_log, dt_bias, state, out, state_indices, scale,
-        use_qk_l2norm_in_kernel, use_tiled_qk_head_mapping,
-        use_transposed_state)
+        mixed_qkv,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        state,
+        out,
+        state_indices,
+        scale,
+        use_qk_l2norm_in_kernel,
+        use_tiled_qk_head_mapping,
+        use_transposed_state,
+    )
 
 
 def causal_conv1d_recurrent_gated_delta_rule_gfx906_packed_decode(
@@ -3208,10 +3365,24 @@ def causal_conv1d_recurrent_gated_delta_rule_gfx906_packed_decode(
     use_transposed_state: bool,
 ) -> torch.Tensor:
     return torch.ops._C.causal_conv1d_recurrent_gated_delta_rule_gfx906_packed_decode(
-        mixed_qkv, conv_state, conv_weight, conv_bias, a, b, A_log, dt_bias,
-        state, out, state_indices, pad_slot_id, scale, silu_activation,
-        use_qk_l2norm_in_kernel, use_tiled_qk_head_mapping,
-        use_transposed_state)
+        mixed_qkv,
+        conv_state,
+        conv_weight,
+        conv_bias,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        state,
+        out,
+        state_indices,
+        pad_slot_id,
+        scale,
+        silu_activation,
+        use_qk_l2norm_in_kernel,
+        use_tiled_qk_head_mapping,
+        use_transposed_state,
+    )
 
 
 def causal_conv1d_recurrent_gated_delta_rule_gfx906_ratio2_packed_decode(
@@ -3234,56 +3405,23 @@ def causal_conv1d_recurrent_gated_delta_rule_gfx906_ratio2_packed_decode(
     use_transposed_state: bool,
 ) -> torch.Tensor:
     return torch.ops._C.causal_conv1d_recurrent_gated_delta_rule_gfx906_ratio2_packed_decode(
-        mixed_qkv, conv_state, conv_weight, conv_bias, a, b, A_log, dt_bias,
-        state, out, state_indices, pad_slot_id, scale, silu_activation,
-        use_qk_l2norm_in_kernel, use_tiled_qk_head_mapping,
-        use_transposed_state)
-
-
-# mamba
-def selective_scan_fwd(
-    u: torch.Tensor,
-    delta: torch.Tensor,
-    A: torch.Tensor,
-    B: torch.Tensor,
-    C: torch.Tensor,
-    D_: torch.Tensor | None,
-    z_: torch.Tensor | None,
-    delta_bias_: torch.Tensor | None,
-    delta_softplus: bool,
-    query_start_loc: torch.Tensor | None,
-    cache_indices: torch.Tensor | None,
-    has_initial_state: torch.Tensor | None,
-    ssm_states: torch.Tensor,
-    null_block_id: int,
-    block_size: int = 1024,
-    block_idx_first_scheduled_token: torch.Tensor | None = None,
-    block_idx_last_scheduled_token: torch.Tensor | None = None,
-    initial_state_idx: torch.Tensor | None = None,
-    cu_chunk_seqlen: torch.Tensor | None = None,
-    last_chunk_indices: torch.Tensor | None = None,
-):
-    torch.ops._C.selective_scan_fwd(
-        u,
-        delta,
-        A,
-        B,
-        C,
-        D_,
-        z_,
-        delta_bias_,
-        delta_softplus,
-        query_start_loc,
-        cache_indices,
-        has_initial_state,
-        ssm_states,
-        null_block_id,
-        block_size,
-        block_idx_first_scheduled_token,
-        block_idx_last_scheduled_token,
-        initial_state_idx,
-        cu_chunk_seqlen,
-        last_chunk_indices,
+        mixed_qkv,
+        conv_state,
+        conv_weight,
+        conv_bias,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        state,
+        out,
+        state_indices,
+        pad_slot_id,
+        scale,
+        silu_activation,
+        use_qk_l2norm_in_kernel,
+        use_tiled_qk_head_mapping,
+        use_transposed_state,
     )
 
 
@@ -3439,6 +3577,16 @@ def wvSplitKQ(
     out = torch.empty((b.shape[0], a.shape[0]), dtype=out_dtype, device=b.device)
     torch.ops._rocm_C.wvSplitKQ(a, b, bias, out, scale_a, scale_b, cu_count)
     return out
+
+
+def swmmac_gemm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    logical_m: int,
+    cu_count: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.swmmacGEMM(a, b, bias, logical_m, cu_count)
 
 
 # moe
@@ -3677,6 +3825,7 @@ def grouped_topk(
     routed_scaling_factor: float,
     bias: torch.Tensor,
     scoring_func: int = 0,
+    is_padding: torch.Tensor | None = None,
 ):
     """Perform grouped top-k routing for mixture of experts.
 
@@ -3689,11 +3838,31 @@ def grouped_topk(
         routed_scaling_factor: Scaling factor for routing weights
         bias: Bias tensor (e_score_correction_bias). Always fused in kernel.
         scoring_func: 0=none (no activation), 1=sigmoid
+        is_padding: Optional CUDA token mask; padded rows get zero weights and -1 IDs.
 
     """
     if not (current_platform.is_cuda() or current_platform.is_xpu()):
         raise NotImplementedError(
             "The fused grouped_topk kernel is only available on CUDA and XPU platforms"
+        )
+    if scores.shape[0] == 0:
+        return (
+            scores.new_empty((0, topk), dtype=torch.float32),
+            scores.new_empty((0, topk), dtype=torch.int32),
+        )
+    # XPU provides its own operator with the original eight-argument schema.
+    if current_platform.is_xpu():
+        if is_padding is not None:
+            raise NotImplementedError("Fused grouped padding is only supported on CUDA")
+        return torch.ops._moe_C.grouped_topk(
+            scores,
+            num_expert_group,
+            topk_group,
+            topk,
+            renormalize,
+            routed_scaling_factor,
+            bias,
+            scoring_func,
         )
     return torch.ops._moe_C.grouped_topk(
         scores,
@@ -3704,6 +3873,7 @@ def grouped_topk(
         routed_scaling_factor,
         bias,
         scoring_func,
+        is_padding,
     )
 
 
@@ -3733,7 +3903,6 @@ def moe_wna16_marlin_gemm(
     b_qweight: torch.Tensor,
     b_bias: torch.Tensor | None,
     b_scales: torch.Tensor,
-    a_scales: torch.Tensor | None,
     global_scale: torch.Tensor | None,
     b_qzeros: torch.Tensor | None,
     workspace: torch.Tensor,
@@ -3761,7 +3930,6 @@ def moe_wna16_marlin_gemm(
         b_qweight,
         b_bias,
         b_scales,
-        a_scales,
         global_scale,
         b_qzeros,
         workspace,
@@ -3894,32 +4062,46 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
 ) -> None:
     """Fused MiniMax-M3 attention pre-processing (in-place).
 
-    Applies Gemma RMSNorm + partial NeoX RoPE to ``qkv`` in place. ``qkv`` is a
+    Applies Gemma RMSNorm + partial NeoX RoPE to `qkv` in place. `qkv` is a
     single fused tensor:
 
-    - dense layer (``num_index_heads == 0``): ``[q | k | v]``;
-    - sparse layer (``num_index_heads > 0``): ``[q | k | v | index_q |
-      index_k]`` — the index branch is read straight out of ``qkv``.
+    - dense layer (`num_index_heads == 0`): `[q | k | v]`;
+    - sparse layer (`num_index_heads > 0`): `[q | k | v | index_q |
+      index_k]` — the index branch is read straight out of `qkv`.
 
-    When ``kv_cache`` is given (sparse serving), also scatter-inserts the
-    normed/roped k & v into the paged KV cache by ``slot_mapping`` and the
-    index key into ``index_cache`` by ``index_slot_mapping``. ``kv_cache_dtype``
-    selects the cache storage/conversion path. If
-    ``index_slot_mapping`` is omitted, ``slot_mapping`` is used for both caches.
+    When `kv_cache` is given, also scatter-inserts the normed/roped k & v
+    into the paged KV cache by `slot_mapping` and, on sparse layers, the
+    index key into `index_cache` by `index_slot_mapping`.
+    `kv_cache_dtype` selects the cache storage/conversion path; a dense
+    layer's insert stores exactly what `reshape_and_cache_flash` would with
+    unit k/v scales. If `index_slot_mapping` is omitted, `slot_mapping` is
+    used for both caches.
 
-    If ``q_out`` / ``index_q_out`` (contiguous ``[N, nq*128]`` / ``[N,
-    niq*128]``) are given, the normed/roped q / index_q are written there
+    If `q_out` / `index_q_out` (contiguous `[N, nq*128]` / `[N,
+    niq*128]`) are given, the normed/roped q / index_q are written there
     instead of in place — folding the de-interleave into this kernel's store so
-    callers skip a separate ``.contiguous()`` copy before the SM100 sparse
+    callers skip a separate `.contiguous()` copy before the SM100 sparse
     attention's flat TMA descriptor.
 
-    If ``q_fp8_out`` is given, the same normalized q is also written in FP8
-    E4M3 using ``q_fp8_scale`` as its dequantization scale.
+    If `q_fp8_out` is given, the same normalized q is also written in FP8
+    E4M3 using `q_fp8_scale` as its dequantization scale. Without `q_out`,
+    q is then written only in FP8 and the q slice of `qkv` is left as is.
 
-    When ``skip_index_branch`` is true, sparse rows still keep their packed
-    ``[index_q | index_k]`` tail, but the kernel only processes the main q/k/v
+    `kv_cache_dtype="nvfp4"` quantizes k/v into the packed HND
+    `[num_blocks, 2 * num_kv_heads, block_size, 72]` uint8 cache using the
+    device dequantization scales `kv_k_scale`/`kv_v_scale`. Slot
+    `2 * head + side` (K = 0, V = 1) holds that head's E2M1 data followed by
+    its E4M3 block scales, so every head is one contiguous run of the page.
+
+    When `skip_index_branch` is true, sparse rows still keep their packed
+    `[index_q | index_k]` tail, but the kernel only processes the main q/k/v
     branches and main KV cache. This is used by MiniMax-M3 index-topk reuse
     layers that consume top-k block ids selected by an earlier sparse layer.
+
+    `write_qkv=False` needs `q_fp8_out` without `q_out`, for callers that
+    read only the FP8 q, `index_q_out` and the caches: k and index_k need not
+    be rewritten in `qkv`. The persistent kernel (SM80+, `rotary_dim` 64)
+    skips those stores; the fallback kernel may still make them.
     """
     torch.ops._C.fused_minimax_m3_qknorm_rope_kv_insert(
         qkv,
@@ -4045,16 +4227,9 @@ def concat_and_cache_mla(
     scale: torch.Tensor,
     skip_scale: bool = False,
 ) -> None:
-    if current_platform.is_xpu():
-        if skip_scale:
-            raise NotImplementedError("skip_scale is not supported on XPU")
-        torch.ops._C_cache_ops.concat_and_cache_mla(
-            kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale
-        )
-    else:
-        torch.ops._C_cache_ops.concat_and_cache_mla(
-            kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale, skip_scale
-        )
+    torch.ops._C_cache_ops.concat_and_cache_mla(
+        kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale, skip_scale
+    )
 
 
 def concat_and_cache_mla_grouped(
@@ -4147,14 +4322,14 @@ def swap_blocks(
     This method assumes each of the two input tensors is composed of
     consecutive contiguous blocks, of size block_size_in_bytes.
     i.e. the memory layout for each tensor is:
-    [block0] [block1] ... [block N]
+    `[block0] [block1] ... [block N]`
 
     block_mapping determines the subset of blocks to copy of the source tensor,
     and their matching destination block number on the destination tensor.
     block_mapping is expected to be a tensor of shape (num_blocks_to_copy, 2)
     where each block_mapping[i] represents a single copy operation, copying
-    block #block_mapping[i][0] from the source tensor
-    to block #block_mapping[i][1] on the destination tensor.
+    block `block_mapping[i][0]` from the source tensor
+    to block `block_mapping[i][1]` on the destination tensor.
     block_mapping should have dtype int64.
 
     The source and the destination tensors can be either on cpu or gpu,
@@ -4280,6 +4455,7 @@ def cp_gather_and_upconvert_nvfp4_kv_cache(
     block_table: torch.Tensor,
     workspace_starts: torch.Tensor,
     batch_size: int,
+    seq_starts: torch.Tensor | None = None,
 ) -> None:
     """Gather and upconvert an nvfp4_ds_mla KV cache to a BF16 workspace.
 
@@ -4289,6 +4465,8 @@ def cp_gather_and_upconvert_nvfp4_kv_cache(
         block_table: Block indices [num_reqs, max_blocks]
         workspace_starts: Workspace start offsets [num_reqs]
         batch_size: Number of requests
+        seq_starts: Per-request token offset into the context to start
+            reading from [num_reqs]; None reads from the first token.
 
     """
     torch.ops._C_cache_ops.cp_gather_and_upconvert_nvfp4_kv_cache(
@@ -4297,6 +4475,7 @@ def cp_gather_and_upconvert_nvfp4_kv_cache(
         block_table,
         workspace_starts,
         batch_size,
+        seq_starts,
     )
 
 
@@ -4360,6 +4539,10 @@ def top_k_per_row_decode(
     stride1: int,
     topk_tokens: int,
 ) -> None:
+    """Select per-row indices with a runtime width in [1, 8192].
+
+    Device shared-memory limits can further restrict the width for a given launch.
+    """
     torch.ops._C.top_k_per_row_decode(
         logits,
         next_n,
@@ -4602,9 +4785,9 @@ def dsv3_fused_a_gemm(
 ) -> None:
     """Low-latency fused-A-style GEMM (SM 9.0+, BF16, 1-16 tokens).
 
-    Computes ``output = mat_a @ mat_b`` for the compiled Kimi K3 and
-    DeepSeek V3 projection shapes. ``mat_a`` and ``output`` are row-major;
-    ``mat_b`` is the column-major transposed weight. ``enable_pdl`` permits
+    Computes `output = mat_a @ mat_b` for the compiled Kimi K3 and
+    DeepSeek V3 projection shapes. `mat_a` and `output` are row-major;
+    `mat_b` is the column-major transposed weight. `enable_pdl` permits
     programmatic dependent launch for callers that have validated it.
 
     Requires SM 9.0+.
@@ -6038,7 +6221,7 @@ def muse_spark_mul_tanh_soft_cap(
     multiplier: float,
     soft_cap_temp: float,
 ) -> torch.Tensor:
-    """Cast to FP32 and apply ``temp * tanh(x * multiplier / temp)`` in one pass."""
+    """Cast to FP32 and apply `temp * tanh(x * multiplier / temp)` in one pass."""
     out = torch.empty_like(x, dtype=torch.float32)
     torch.ops._C.muse_spark_mul_tanh_soft_cap(out, x, multiplier, soft_cap_temp)
     return out
@@ -6064,8 +6247,8 @@ def fused_muse_spark_qknorm_rope_kv_insert(
 ) -> None:
     """In-place weightless QK RMSNorm + GPT-J RoPE, optionally writing k/v to cache.
 
-    When ``kv_cache`` is given, the caller must skip the attention layer's own KV write.
-    With ``q_fp8_out``, write scaled E4M3 Q there instead of rewriting Q in ``qkv``.
+    When `kv_cache` is given, the caller must skip the attention layer's own KV write.
+    With `q_fp8_out`, write scaled E4M3 Q there instead of rewriting Q in `qkv`.
     """
     torch.ops._C.fused_muse_spark_qknorm_rope_kv_insert(
         qkv,
@@ -6103,13 +6286,13 @@ def fused_minimax_m3_dspark_context_kv(
 ) -> None:
     """Store the MiniMax-M3 DSpark draft's context K/V for every layer.
 
-    ``all_kv`` ``[N, L, 2, nkv, 128]`` holds each layer's K and V. K gets the
-    layer's Gemma RMSNorm (``k_norm_weight[L, 128]``) and partial NeoX RoPE;
-    both are stored like ``reshape_and_cache_flash`` into the layers' caches.
-    Layer ``l``'s cache is ``kv_cache`` (layer 0, ``[nb, nkv, bs, 2 * 128]``)
-    shifted by ``cache_offsets[l]`` elements; its fp8 k/v scales are
-    ``k_scale`` (layer 0's) shifted by ``scale_offsets[0, l]`` /
-    ``scale_offsets[1, l]`` floats. Slots < 0 are skipped.
+    `all_kv` `[N, L, 2, nkv, 128]` holds each layer's K and V. K gets the
+    layer's Gemma RMSNorm (`k_norm_weight[L, 128]`) and partial NeoX RoPE;
+    both are stored like `reshape_and_cache_flash` into the layers' caches.
+    Layer `l`'s cache is `kv_cache` (layer 0, `[nb, nkv, bs, 2 * 128]`)
+    shifted by `cache_offsets[l]` elements; its fp8 k/v scales are
+    `k_scale` (layer 0's) shifted by `scale_offsets[0, l]` /
+    `scale_offsets[1, l]` floats. Slots < 0 are skipped.
     """
     torch.ops._C.fused_minimax_m3_dspark_context_kv(
         all_kv,
@@ -6174,7 +6357,10 @@ def fused_qknorm_rope_cache(
     rotary_dim: int,
     eps: float,
     norm_weight_bias: float = 0.0,
+    *,
+    q_dtype: torch.dtype | None = None,
     kv_cache_dtype: str = "auto",
+    q_scale: float = 1.0,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -6185,7 +6371,11 @@ def fused_qknorm_rope_cache(
     """
     if rotary_dim < 0 or rotary_dim > head_dim or rotary_dim % 8:
         raise ValueError("rotary_dim must be a multiple of 8 in [0, head_dim]")
-    q = qkv.new_empty((qkv.shape[0], num_q_heads * head_dim))
+    q = torch.empty(
+        (qkv.shape[0], num_q_heads * head_dim),
+        device=qkv.device,
+        dtype=qkv.dtype if q_dtype is None else q_dtype,
+    )
     k = qkv.new_empty((qkv.shape[0], num_kv_heads * head_dim))
     v = torch.empty_like(k)
     cos, sin = cos_sin_cache.chunk(2, dim=-1)
@@ -6209,8 +6399,179 @@ def fused_qknorm_rope_cache(
         eps,
         norm_weight_bias,
         kv_cache_dtype,
+        q_scale,
         k_scale,
         v_scale,
     )
     return q, k, v
 
+
+def hy_v4_ihc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
+    return (
+        hc_mult == 4
+        and hidden_size % 64 == 0
+        and hidden_size <= 8192
+        and hasattr(torch.ops._C, "hy_v4_ihc_boundary")
+    )
+
+
+def lut_b_moe_gemm(
+    a: torch.Tensor,
+    a_scales: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    top_k: int,
+) -> None:
+    """Grouped GEMM of MXFP8 activations with LUT-B expert weights.
+
+    `c[i] = a[sorted_token_ids[i] // top_k] @ W[expert].T` for each routed
+    row `i` (scaled by `topk_weights[i]` when given), using routing
+    aligned to blocks of 128 by `moe_align_block_size`. `b` holds the
+    weights in the kernel tile layout from `lut_b_to_sm107_tiles`.
+    """
+    torch.ops._moe_C.lut_b_moe_gemm(
+        a,
+        a_scales,
+        b,
+        c,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        top_k,
+    )
+
+
+def gdn_prefill_conv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    num_k_heads: int,
+    head_dim: int,
+    output_g_exp: bool,
+    beta_scale: float,
+    null_block_id: int,
+):
+    torch.ops._C.gdn_prefill_conv(
+        x,
+        weight,
+        conv_states,
+        query_start_loc,
+        cache_indices,
+        has_initial_state,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        num_k_heads,
+        head_dim,
+        output_g_exp,
+        beta_scale,
+        null_block_id,
+    )
+
+
+def fused_globalize_align_block_size(
+    topk_idx: torch.Tensor,
+    psum: torch.Tensor,
+    rank_expert_offset: int,
+    global_num_experts: int,
+    local_num_experts: int,
+    block_size: int,
+    sorted_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_pad: torch.Tensor,
+    scatter_idx: torch.Tensor | None = None,
+) -> None:
+    torch.ops._moe_C.fused_globalize_align_block_size(
+        topk_idx,
+        psum,
+        rank_expert_offset,
+        global_num_experts,
+        local_num_experts,
+        block_size,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_pad,
+        scatter_idx,
+    )
+
+
+def hy_v4_ihc_boundary(
+    residual: torch.Tensor,
+    x: torch.Tensor | None,
+    post: torch.Tensor | None,
+    weight: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    magnitude: float,
+    hc_eps: float,
+    rms_eps: float,
+    variance_eps: float,
+    round_before_norm: bool = False,
+    fp8_out: bool = False,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    tuple[torch.Tensor, torch.Tensor] | None,
+]:
+    """HY V4 iHC boundary: optional post step, then pre and RMSNorm.
+
+    Returns `(residual, hidden_states, post_gates, hidden_fp8)`. With `x`
+    and `post` the residual is a new tensor holding `post * x + residual`;
+    otherwise it is the input residual. All inputs must be contiguous. The
+    gated reduction enters the norm in FP32, as in the HPC library's fused
+    kernel, unless `round_before_norm` rounds it to BF16 first, as the
+    unfused path does. With `fp8_out`, `hidden_fp8` equals
+    `per_token_group_quant_fp8_packed_for_deepgemm(hidden_states, 128)`;
+    otherwise it is None.
+    """
+    hidden, post_out, residual_out, q, s = torch.ops._C.hy_v4_ihc_boundary(
+        residual,
+        x,
+        post,
+        weight,
+        hc_scale,
+        hc_base,
+        norm_weight,
+        magnitude,
+        hc_eps,
+        rms_eps,
+        variance_eps,
+        round_before_norm,
+        fp8_out,
+    )
+    return (
+        residual_out if x is not None else residual,
+        hidden,
+        post_out,
+        (q, s) if fp8_out else None,
+    )
+
+
+def lut_b_moe_gemm_supported() -> bool:
+    """Whether the Rubin (SM107) LUT-B MoE GEMM was compiled."""
+    return current_platform.is_cuda() and hasattr(torch.ops._moe_C, "lut_b_moe_gemm")

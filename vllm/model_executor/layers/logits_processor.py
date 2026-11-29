@@ -111,9 +111,13 @@ class LogitsProcessor(PluggableLayer):
             )
         if logits is not None:
             if self.soft_cap is not None:
-                logits = logits / self.soft_cap
-                logits = torch.tanh(logits)
-                logits = logits * self.soft_cap
+                # In place unless the caller owns the logits, so that no second
+                # logits-sized tensor is live.
+                if self.logits_as_input:
+                    logits = logits / self.soft_cap
+                else:
+                    logits.div_(self.soft_cap)
+                logits.tanh_().mul_(self.soft_cap)
 
             if self.scale != 1.0:
                 logits *= self.scale
@@ -152,9 +156,7 @@ class LogitsProcessor(PluggableLayer):
             GGUFLinearMethod,
         )
 
-        if isinstance(
-            lm_head.quant_method, (GGUFEmbeddingMethod, GGUFLinearMethod)
-        ):
+        if isinstance(lm_head.quant_method, (GGUFEmbeddingMethod, GGUFLinearMethod)):
             return lm_head.quant_method.apply(
                 lm_head, hidden_states, bias=embedding_bias
             )
@@ -171,15 +173,15 @@ class LogitsProcessor(PluggableLayer):
             )
         if (
             self.head_dtype == torch.float32
-            and (current_platform.is_cuda() or current_platform.is_rocm())
-            and hidden_states.is_cuda
+            and (current_platform.is_cuda_alike() or current_platform.is_xpu())
+            and hidden_states.device.type == current_platform.device_type
         ):
             # Accumulate the projection directly into fp32. This avoids
             # materializing an fp32 copy of the lm_head weight on every step,
             # unlike casting both operands. `torch.mm(out_dtype=...)` only
             # supports fp32 output for fp16/bf16 inputs, and is only
-            # implemented for CUDA and ROCm (the latter via the non-Lt GEMM
-            # path); other platforms fall back to the cast path below.
+            # implemented for CUDA, ROCm (via the non-Lt GEMM path) and XPU;
+            # other platforms fall back to the cast path below.
             flat = hidden_states.reshape(-1, hidden_states.shape[-1])
             logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)
             if embedding_bias is not None:
@@ -215,10 +217,10 @@ class LogitsProcessor(PluggableLayer):
     def _mask_outside_vocab(
         self, logits: torch.Tensor, lm_head: VocabParallelEmbedding
     ) -> None:
-        """Mask this shard's padding and any head rows past ``org_vocab_size``.
+        """Mask this shard's padding and any head rows past `org_vocab_size`.
 
         A head shared with another model can have rows past this processor's
-        vocabulary, as ``_get_logits`` drops them.
+        vocabulary, as `_get_logits` drops them.
         """
         shard_indices = lm_head.shard_indices
         if shard_indices.num_org_vocab_padding > 0:
@@ -247,10 +249,11 @@ class LogitsProcessor(PluggableLayer):
         tp_size = lm_head.tp_size
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+        # In place, so that no second logits-sized tensor is live.
         if self.soft_cap is not None:
-            logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+            logits.div_(self.soft_cap).tanh_().mul_(self.soft_cap)
         if self.scale != 1.0:
-            logits = logits * self.scale
+            logits *= self.scale
 
         self._mask_outside_vocab(logits, lm_head)
 
@@ -282,6 +285,8 @@ class LogitsProcessor(PluggableLayer):
         hidden_states: torch.Tensor,
         k: int,
         embedding_bias: torch.Tensor | None = None,
+        *,
+        return_log_probs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Vocab-parallel top-k without all-gathering full logits.
 
@@ -289,7 +294,9 @@ class LogitsProcessor(PluggableLayer):
         the values as well as the global ids. Communication is
         O(batch * 2k * tp_size) rather than O(batch * vocab_size).
 
-        Scale and soft cap are applied to the k selected values rather than
+        With return_log_probs, values use the full-vocabulary log-partition.
+
+        Otherwise scale and soft cap are applied to the k selected values rather than
         the whole vocabulary; both are monotonic, so the selection is the same
         and only k entries are touched.
         """
@@ -300,8 +307,22 @@ class LogitsProcessor(PluggableLayer):
             )
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+        if return_log_probs:
+            if self.soft_cap is not None:
+                logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+            if self.scale != 1.0:
+                logits = logits * self.scale
 
         self._mask_outside_vocab(logits, lm_head)
+
+        if return_log_probs:
+            log_partition = torch.logsumexp(logits.float(), dim=-1, keepdim=True)
+            if lm_head.tp_size > 1:
+                log_partition = torch.logsumexp(
+                    tensor_model_parallel_all_gather(log_partition, dim=-1),
+                    dim=-1,
+                    keepdim=True,
+                )
 
         values, ids = _topk(logits, k)
         # Convert shard-local indices to global vocab indices.
@@ -314,6 +335,8 @@ class LogitsProcessor(PluggableLayer):
             ids = ids.gather(-1, selected)
 
         values = values.float()
+        if return_log_probs:
+            return ids, values - log_partition
         if self.scale != 1.0:
             values = values * self.scale
         if self.soft_cap is not None:

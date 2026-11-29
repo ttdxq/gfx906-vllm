@@ -76,6 +76,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     maybe_remap_moe_expert_param_name,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -121,6 +122,7 @@ from .utils import (
     AutoWeightsLoader,
     PPMissingLayer,
     WeightsMapper,
+    maybe_fuse_shared_experts,
     _merge_multimodal_embeddings,
     extract_layer_index,
     is_pp_missing_parameter,
@@ -128,6 +130,7 @@ from .utils import (
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
+    spec_decode_needs_target_embed,
 )
 
 logger = init_logger(__name__)
@@ -282,9 +285,7 @@ class Qwen3_5GatedDeltaNet(GatedDeltaNetAttention):
             and capability.major == 9
             and capability.minor == 0
         )
-        self.expand_qk_heads_for_gdn = _env_bool(
-            "VLLM_QWEN35_EXPAND_QK", True
-        )
+        self.expand_qk_heads_for_gdn = _env_bool("VLLM_QWEN35_EXPAND_QK", True)
         # The chunk path preserves the packed-decode state layout across
         # scheduler chunks. Keep the recurrent path as a debugging fallback.
         default_recurrent_prefill = False
@@ -294,9 +295,7 @@ class Qwen3_5GatedDeltaNet(GatedDeltaNetAttention):
         self.use_local_recurrent_decode_for_gdn = _env_bool(
             "VLLM_QWEN35_LOCAL_REC_DECODE", False
         )
-        self.use_qk_l2norm_in_kernel_for_gdn = _env_bool(
-            "VLLM_QWEN35_QK_L2NORM", True
-        )
+        self.use_qk_l2norm_in_kernel_for_gdn = _env_bool("VLLM_QWEN35_QK_L2NORM", True)
         self.use_grouped_gguf_mmvq = _env_bool("VLLM_QWEN35_GROUPED_GGUF_MMVQ", True)
         self.use_grouped_gguf_ba_mmvq = _env_bool(
             "VLLM_QWEN35_GROUPED_GGUF_BA_MMVQ", True
@@ -344,9 +343,7 @@ class Qwen3_5GatedDeltaNet(GatedDeltaNetAttention):
         self._qwen35_linear_attn_profile_limit = _qwen35_env_int(
             "VLLM_QWEN35_LINEAR_ATTN_PROFILE_LIMIT", 4
         )
-        self._qwen35_gguf_debug_enabled = _env_bool(
-            "VLLM_QWEN35_GGUF_DEBUG", False
-        )
+        self._qwen35_gguf_debug_enabled = _env_bool("VLLM_QWEN35_GGUF_DEBUG", False)
         self._qwen35_gguf_debug_target_prefix = os.getenv(
             "VLLM_QWEN35_GGUF_DEBUG_LAYER", "model.layers.0.linear_attn"
         )
@@ -648,8 +645,7 @@ class Qwen3_5GatedDeltaNet(GatedDeltaNetAttention):
         )
         core_attn_out_factory = torch.zeros
         if (
-            self.use_empty_core_attn_out_for_single_token
-            and num_tokens == 1
+            self.use_empty_core_attn_out_for_single_token and num_tokens == 1
         ) or self._packed_decode_writes_full_core_output(num_tokens):
             core_attn_out_factory = torch.empty
         core_attn_out = core_attn_out_factory(
@@ -687,9 +683,7 @@ class Qwen3_5GatedDeltaNet(GatedDeltaNetAttention):
             local_core_attn_out = self.norm(local_core_attn_out, local_z)
             self._maybe_log_debug_stats(post_norm=local_core_attn_out)
             local_core_attn_out = local_core_attn_out.reshape(z_shape_og)
-            local_core_attn_out = rearrange(
-                local_core_attn_out, "... h d -> ... (h d)"
-            )
+            local_core_attn_out = rearrange(local_core_attn_out, "... h d -> ... (h d)")
             projected_out, _ = self.out_proj(local_core_attn_out)
             return projected_out
 
@@ -720,9 +714,7 @@ class Qwen3_5GatedDeltaNet(GatedDeltaNetAttention):
                 return False
         except AttributeError:
             pass
-        if not (
-            self.enable_packed_recurrent_decode and self._qwen35_is_gfx906_rocm
-        ):
+        if not (self.enable_packed_recurrent_decode and self._qwen35_is_gfx906_rocm):
             return False
         try:
             attn_metadata = get_forward_context().attn_metadata
@@ -769,9 +761,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                     config,
                     vllm_config=vllm_config,
                     split_projections=True,
-                    v_heads_tiled=(
-                        vllm_config.model_config.quantization == "gguf"
-                    ),
+                    v_heads_tiled=(vllm_config.model_config.quantization == "gguf"),
                     prefix=f"{prefix}.linear_attn",
                 )
             else:
@@ -921,9 +911,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 residual = hidden_states
                 hidden_states = self.input_layernorm(hidden_states)
             else:
-                hidden_states, residual = self.input_layernorm(
-                    hidden_states, residual
-                )
+                hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
         timed("norm1", run_norm1)
 
@@ -1018,12 +1006,20 @@ class Qwen3_5Model(Qwen3NextModel):
 
         self.vocab_size = config.vocab_size
 
-        self.embed_tokens = VocabParallelEmbedding(
-            self.vocab_size,
-            config.hidden_size,
-            quant_config=vllm_config.quant_config,
-            prefix=f"{prefix}.embed_tokens",
-        )
+        pp_group = get_pp_group()
+        if (
+            pp_group.is_first_rank
+            or (config.tie_word_embeddings and pp_group.is_last_rank)
+            or spec_decode_needs_target_embed(vllm_config)
+        ):
+            self.embed_tokens = VocabParallelEmbedding(
+                self.vocab_size,
+                config.hidden_size,
+                quant_config=vllm_config.quant_config,
+                prefix=f"{prefix}.embed_tokens",
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
 
         def get_layer(prefix: str):
             return Qwen3_5DecoderLayer(
@@ -1123,8 +1119,7 @@ class Qwen3_5Model(Qwen3NextModel):
         )
 
         has_split_qkv = bool(
-            first_linear_attn is not None
-            and hasattr(first_linear_attn, "in_proj_qkv")
+            first_linear_attn is not None and hasattr(first_linear_attn, "in_proj_qkv")
         )
         has_split_ba = bool(
             first_linear_attn is not None
@@ -1350,7 +1345,13 @@ class Qwen3_5Model(Qwen3NextModel):
                 weight_loader = param.weight_loader
                 if "linear_attn.in_proj" in name and any(
                     token in name
-                    for token in ("in_proj_qkv", "in_proj_z", "in_proj_ba", "in_proj_b", "in_proj_a")
+                    for token in (
+                        "in_proj_qkv",
+                        "in_proj_z",
+                        "in_proj_ba",
+                        "in_proj_b",
+                        "in_proj_a",
+                    )
                 ):
                     _append_qwen35_load_debug(
                         "STACKED "
@@ -1555,7 +1556,13 @@ class Qwen3_5Model(Qwen3NextModel):
                     )
                     if "linear_attn.in_proj" in name and any(
                         token in name
-                        for token in ("in_proj_qkv", "in_proj_z", "in_proj_ba", "in_proj_b", "in_proj_a")
+                        for token in (
+                            "in_proj_qkv",
+                            "in_proj_z",
+                            "in_proj_ba",
+                            "in_proj_b",
+                            "in_proj_a",
+                        )
                     ):
                         _append_qwen35_load_debug(
                             "DIRECT "
@@ -1587,9 +1594,7 @@ class Qwen3_5Model(Qwen3NextModel):
                                 # half-width unreduced output and crashes the
                                 # first TP>1 forward.
                                 shard_dim = getattr(param, "input_dim", 1)
-                                local_shard = (
-                                    loaded_weight.size(shard_dim) // tp_size
-                                )
+                                local_shard = loaded_weight.size(shard_dim) // tp_size
                                 loaded_weight = loaded_weight.narrow(
                                     shard_dim,
                                     tp_rank * local_shard,
@@ -1617,9 +1622,7 @@ class Qwen3_5Model(Qwen3NextModel):
                                 loaded_weight = torch.cat(shards, dim=0)
                             else:
                                 output_dim = getattr(param, "output_dim", 0)
-                                local_shard = (
-                                    loaded_weight.size(output_dim) // tp_size
-                                )
+                                local_shard = loaded_weight.size(output_dim) // tp_size
                                 loaded_weight = loaded_weight.narrow(
                                     output_dim,
                                     tp_rank * local_shard,
@@ -1684,14 +1687,7 @@ class Qwen3_5ForCausalLMBase(
         config = vllm_config.model_config.hf_text_config
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
-        cache_config = vllm_config.cache_config
-
         scheduler_config = vllm_config.scheduler_config
-        if cache_config.mamba_cache_mode == "all":
-            raise NotImplementedError(
-                "Qwen3.5 currently does not support 'all' prefix caching, "
-                "please use '--mamba-cache-mode=align' instead"
-            )
         self.quant_config = vllm_config.quant_config
 
         super().__init__()
@@ -1730,6 +1726,13 @@ class Qwen3_5ForCausalLMBase(
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.aux_hidden_state_layers = layers
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        num_layers = len(self.model.layers)
+        return (2, num_layers // 2, num_layers - 3)
 
     def get_mrope_input_positions(
         self,
@@ -1815,12 +1818,18 @@ class Qwen3_5ForCausalLMBase(
             hidden_states = hidden_states.float()
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.cast_logits_input_to_fp32:
+            hidden_states = hidden_states.float()
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(
             self,
             ignore_unexpected_prefixes=["mtp."],
         )
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
 
 class Qwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
     pass
@@ -1871,12 +1880,10 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config if enable_multimodal else None
         self.use_data_parallel = (
-            enable_multimodal
-            and multimodal_config.mm_encoder_tp_mode == "data"
+            enable_multimodal and multimodal_config.mm_encoder_tp_mode == "data"
         )
         self.is_multimodal_pruning_enabled = (
-            enable_multimodal
-            and multimodal_config.is_multimodal_pruning_enabled()
+            enable_multimodal and multimodal_config.is_multimodal_pruning_enabled()
         )
         self.video_pruning_rate = (
             multimodal_config.video_pruning_rate if enable_multimodal else None
@@ -1970,7 +1977,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
                 batch.
                 **NOTE**: If mrope is enabled (default setting for Qwen3VL
                 opensource models), the shape will be `(3, seq_len)`,
-                otherwise it will be `(seq_len,).
+                otherwise it will be `(seq_len,)`.
             intermediate_tensors: Intermediate tensors from previous pipeline
                 stages.
             inputs_embeds: Pre-computed input embeddings.
@@ -2009,10 +2016,12 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
         cls,
         vllm_config: "VllmConfig",
     ) -> tuple[torch.dtype, torch.dtype]:
-        conv_dtype, temporal_dtype = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
-            vllm_config.model_config.dtype,
-            vllm_config.cache_config.mamba_cache_dtype,
-            vllm_config.cache_config.mamba_ssm_cache_dtype,
+        conv_dtype, temporal_dtype = (
+            MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+                vllm_config.model_config.dtype,
+                vllm_config.cache_config.mamba_cache_dtype,
+                vllm_config.cache_config.mamba_ssm_cache_dtype,
+            )
         )
         capability = current_platform.get_device_capability()
         if (
@@ -2143,12 +2152,10 @@ class Qwen3_5MoeForConditionalGeneration(
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config if enable_multimodal else None
         self.use_data_parallel = (
-            enable_multimodal
-            and multimodal_config.mm_encoder_tp_mode == "data"
+            enable_multimodal and multimodal_config.mm_encoder_tp_mode == "data"
         )
         self.is_multimodal_pruning_enabled = (
-            enable_multimodal
-            and multimodal_config.is_multimodal_pruning_enabled()
+            enable_multimodal and multimodal_config.is_multimodal_pruning_enabled()
         )
         self.video_pruning_rate = (
             multimodal_config.video_pruning_rate if enable_multimodal else None

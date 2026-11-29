@@ -2,6 +2,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <torch/all.h>
+#include <cstdint>
 
 #include "custom_all_reduce.cuh"
 
@@ -64,8 +65,8 @@ bool _is_weak_contiguous(torch::Tensor& t) {
  * Performs an out-of-place allreduce and stores result in out.
  *
  * If _reg_buffer is null, assumes inp.data_ptr() is already IPC-registered.
- * Otherwise, _reg_buffer is assumed to be IPC-registered and inp is first
- * copied into _reg_buffer.
+ * Otherwise, _reg_buffer is an IPC-registered staging buffer for kernels
+ * that read rank input through IPC.
  */
 void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
                 fptr_t _reg_buffer, int64_t reg_buffer_sz_bytes) {
@@ -79,10 +80,27 @@ void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
   TORCH_CHECK(_is_weak_contiguous(inp));
   auto input_size = inp.numel() * inp.element_size();
   auto reg_buffer = reinterpret_cast<void*>(_reg_buffer);
+  bool direct_push = false;
   if (reg_buffer) {
     TORCH_CHECK_LE(input_size, reg_buffer_sz_bytes);
-    AT_CUDA_CHECK(cudaMemcpyAsync(reg_buffer, inp.data_ptr(), input_size,
-                                  cudaMemcpyDeviceToDevice, stream));
+#if defined(USE_ROCM)
+    // Push reads its source locally. Require packed-load alignment and
+    // disjoint buffers before bypassing staging for decode-size messages.
+    constexpr size_t max_direct_push_bytes = 8 * 1024;
+    auto src = reinterpret_cast<std::uintptr_t>(inp.data_ptr());
+    auto dst = reinterpret_cast<std::uintptr_t>(out.data_ptr());
+    auto distance = src < dst ? dst - src : src - dst;
+    direct_push = fa->world_size_ == 2 && fa->pushmode_ == 1 &&
+                  std::getenv("VLLM_CUSTOM_ALLREDUCE_ALGO") == nullptr &&
+                  input_size > 0 && input_size <= max_direct_push_bytes &&
+                  src % 16 == 0 && distance >= input_size;
+#endif
+    if (direct_push) {
+      reg_buffer = inp.data_ptr();
+    } else {
+      AT_CUDA_CHECK(cudaMemcpyAsync(reg_buffer, inp.data_ptr(), input_size,
+                                    cudaMemcpyDeviceToDevice, stream));
+    }
   } else {
     reg_buffer = inp.data_ptr();
   }
@@ -90,19 +108,21 @@ void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
     case at::ScalarType::Float: {
       fa->allreduce<float>(stream, reinterpret_cast<float*>(reg_buffer),
                            reinterpret_cast<float*>(out.data_ptr()),
-                           out.numel());
+                           out.numel(), direct_push);
       break;
     }
     case at::ScalarType::Half: {
       fa->allreduce<half>(stream, reinterpret_cast<half*>(reg_buffer),
-                          reinterpret_cast<half*>(out.data_ptr()), out.numel());
+                          reinterpret_cast<half*>(out.data_ptr()), out.numel(),
+                          direct_push);
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case at::ScalarType::BFloat16: {
       fa->allreduce<nv_bfloat16>(
           stream, reinterpret_cast<nv_bfloat16*>(reg_buffer),
-          reinterpret_cast<nv_bfloat16*>(out.data_ptr()), out.numel());
+          reinterpret_cast<nv_bfloat16*>(out.data_ptr()), out.numel(),
+          direct_push);
       break;
     }
 #endif
