@@ -65,14 +65,18 @@ def _packed_moe_test_weights(qtype, experts, rows, cols):
 
 
 @pytest.mark.parametrize(
-    "q1,q2", [(int(t), int(t)) for t in _NATIVE_WEIGHT_TYPES] + [(23, 8), (17, 20)]
+    "q1,q2",
+    [(int(t), int(t)) for t in _NATIVE_WEIGHT_TYPES]
+    + [(42, 42), (23, 8), (17, 20), (18, 6), (22, 42)],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("hidden,intermediate", [(256, 256), (768, 768), (2560, 512)])
 @torch.inference_mode()
-def test_native_gguf_moe_decode_preserves_expert_order_and_graph(q1, q2, dtype):
+def test_native_gguf_moe_decode_preserves_expert_order_and_graph(
+    monkeypatch, q1, q2, dtype, hidden, intermediate
+):
     """Submitting the existing chain together must preserve every arithmetic step."""
     torch.manual_seed(7319)
-    hidden = intermediate = 256
     experts, top_k = 13, 10
     w1 = _packed_moe_test_weights(q1, experts, 2 * intermediate, hidden)
     w2 = _packed_moe_test_weights(q2, experts, hidden, intermediate)
@@ -83,6 +87,7 @@ def test_native_gguf_moe_decode_preserves_expert_order_and_graph(q1, q2, dtype):
         x = torch.randn(tokens, hidden, device="cuda", dtype=dtype) * 0.001
         ids = torch.randint(experts, (tokens, top_k), device="cuda", dtype=torch.int32)
         weights = torch.softmax(torch.randn(tokens, top_k, device="cuda"), dim=-1)
+        monkeypatch.setenv("VLLM_GGUF_MOE_SMALL_K_SUBWARP", "0")
         up = ops.ggml_moe_a8_vec(x, w1, ids, top_k, q1, 2 * intermediate, tokens)
         quant_up = ops.ggml_silu_and_mul_quantize_row_q8_1(up)
         down = ops.ggml_moe_q8_vec(
@@ -91,6 +96,7 @@ def test_native_gguf_moe_decode_preserves_expert_order_and_graph(q1, q2, dtype):
         expected = torch.empty_like(x)
         ops.moe_weighted_sum(down, weights, expected)
         assert torch.isfinite(expected).all()
+        monkeypatch.setenv("VLLM_GGUF_MOE_SMALL_K_SUBWARP", "1")
         pointer_sets = [(None, None)]
         if q1 in (6, 8, 18, 20, 21, 23) and q2 in (6, 8, 18, 20, 21, 23):
             pointer_sets.append(
@@ -113,7 +119,6 @@ def test_native_gguf_moe_decode_preserves_expert_order_and_graph(q1, q2, dtype):
                 output.fill_(float("nan"))
             graph.replay()
             torch.testing.assert_close(observed, expected, atol=0, rtol=0)
-
 
 
 @pytest.mark.parametrize("qtype", [6, 8, 12, 13, 14, 17, 23])
@@ -195,7 +200,6 @@ def test_shared_expert_gguf_activation_fusion_preserves_forward(
             )
 
 
-
 @pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES, ids=lambda t: t.name)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @torch.inference_mode()
@@ -238,7 +242,6 @@ def test_eager_gguf_linear_preserves_runtime_dispatch(
                     )
                     actual, _ = layer(x)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-
 
 
 @pytest.mark.parametrize(

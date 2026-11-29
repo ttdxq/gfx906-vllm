@@ -3489,7 +3489,7 @@ static void moe_vec_indirect_cuda(
 #ifdef USE_ROCM
   const char* enabled = std::getenv("VLLM_GGUF_MOE_SMALL_K_SUBWARP");
   const int active = cols / qk * (qi / vdr);
-  if (qk == 32 && (!enabled || enabled[0] == '1') && active <= 32 &&
+  if ((!enabled || enabled[0] == '1') && active <= 32 &&
       std::string(at::cuda::getCurrentDeviceProperties()->gcnArchName)
               .find("gfx906") == 0) {
     if (active <= 16) {
