@@ -1753,7 +1753,7 @@ def try_gguf_silu_and_mul_down_mmvq(
     down_layer: torch.nn.Module,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    if not ENABLE_GGUF_SHARED_EXPERT_FUSED_ACT_DOWN:
+    if not ENABLE_GGUF_SHARED_EXPERT_FUSED_ACT_DOWN or ENABLE_GGUF_FORCE_DEQUANT_MATMUL:
         return None
     if gate_up.dim() != 2 or gate_up.shape[1] % 2 != 0:
         return None
@@ -1824,21 +1824,28 @@ def try_gguf_silu_and_mul_down_mmvq(
         return None
     if gate_up.shape[0] > _mmvq_safe_batch(qweight, qweight_type):
         return None
+    if not gate_up.is_contiguous():
+        return None
 
     if ENABLE_GGUF_LINEAR_PROFILE:
         _gguf_linear_profile_hit("silu_down_mmvq", gate_up, [qweight], [qweight_type])
-    quant_out = _silu_and_mul_quantize_row_q8_1_cached(
-        gate_up, down_layer, "_gguf_silu_down_quant_x"
-    )
-    out = _gguf_mmvq_from_q8_activation_cached_out(
-        qweight,
-        quant_out,
-        qweight_type,
-        qweight.shape[0],
-        col,
-        gate_up.dtype,
-        "_gguf_silu_down_output",
-    )
+    if ENABLE_GGUF_Q8_0_FAST_MMVQ and qweight_type == WeightType.Q8_0:
+        quant_out = _silu_and_mul_quantize_row_q8_1_cached(
+            gate_up, down_layer, "_gguf_silu_down_quant_x"
+        )
+        out = _gguf_mmvq_from_q8_activation_cached_out(
+            qweight,
+            quant_out,
+            qweight_type,
+            qweight.shape[0],
+            col,
+            gate_up.dtype,
+            "_gguf_silu_down_output",
+        )
+    else:
+        out = ops.ggml_silu_and_mul_mat_vec_a8(
+            qweight, gate_up, qweight_type, qweight.shape[0]
+        )
     if bias is not None:
         out.add_(bias)
     return out

@@ -344,6 +344,17 @@ static void sigmoid_and_mul_quantize_row_q8_1_cuda(
 torch::Tensor ggml_quantize_row_q8_1(torch::Tensor X);
 void ggml_quantize_row_q8_1_out(torch::Tensor X, torch::Tensor quant_X);
 torch::Tensor ggml_silu_and_mul_quantize_row_q8_1(torch::Tensor X);
+torch::Tensor ggml_silu_and_mul_mat_vec_a8(
+    torch::Tensor W, torch::Tensor X, int64_t type, int64_t row) {
+  TORCH_CHECK(X.is_cuda() && W.device() == X.device(),
+              "GGUF activation and weight must use the same GPU");
+  TORCH_CHECK(X.dim() == 2 && X.size(1) % 2 == 0 && X.is_contiguous(),
+              "GGUF SiLU projection requires contiguous [tokens, 2 * cols]");
+  auto quant_X = ggml_silu_and_mul_quantize_row_q8_1(X);
+  return ggml_mul_mat_vec_q8(W, quant_X, type, row, X.size(1) / 2,
+                            X.scalar_type());
+}
+
 void ggml_silu_and_mul_quantize_row_q8_1_out(torch::Tensor X,
                                              torch::Tensor quant_X);
 torch::Tensor ggml_sigmoid_and_mul_quantize_row_q8_1(torch::Tensor X,

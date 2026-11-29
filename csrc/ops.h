@@ -316,6 +316,8 @@ torch::Tensor ggml_moe_a8(torch::Tensor X, torch::Tensor W,
 torch::Tensor ggml_moe_a8_vec(torch::Tensor X, torch::Tensor W,
                               torch::Tensor topk_ids, int64_t top_k,
                               int64_t type, int64_t row, int64_t tokens);
+torch::Tensor ggml_silu_and_mul_mat_vec_a8(
+    torch::Tensor W, torch::Tensor X, int64_t type, int64_t row);
 torch::Tensor ggml_moe_decode_silu(
     torch::Tensor X, torch::Tensor W1, torch::Tensor W2,
     torch::Tensor topk_ids, torch::Tensor topk_weights, int64_t w1_type,

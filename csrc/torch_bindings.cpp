@@ -177,6 +177,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "-> Tensor");
   ops.impl("ggml_mul_mat_vec_a8", torch::kCUDA, &ggml_mul_mat_vec_a8);
 
+  ops.def("ggml_silu_and_mul_mat_vec_a8(Tensor W, Tensor X, int type, "
+          "SymInt row) -> Tensor");
+  ops.impl("ggml_silu_and_mul_mat_vec_a8", torch::kCUDA,
+           &ggml_silu_and_mul_mat_vec_a8);
   ops.def("ggml_moe_decode_silu(Tensor X, Tensor W1, Tensor W2, Tensor ids, "
           "Tensor weights, int w1_type, int w2_type, Tensor? pointers1, "
           "Tensor? pointers2) -> Tensor");

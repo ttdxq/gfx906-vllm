@@ -899,6 +899,9 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna3
     ) -> torch.Tensor:
         return torch.empty((X.shape[0], row), dtype=X.dtype, device=W.device)
 
+    if hasattr(torch.ops._C, "ggml_silu_and_mul_mat_vec_a8"):
+        register_fake("_C::ggml_silu_and_mul_mat_vec_a8")(_ggml_mul_mat_vec_a8_fake)
+
     if hasattr(torch.ops._C, "ggml_moe_decode_silu"):
 
         @register_fake("_C::ggml_moe_decode_silu")
@@ -2560,6 +2563,16 @@ def ggml_mul_mat_vec_a8(
     row: int,
 ) -> torch.Tensor:
     return torch.ops._C.ggml_mul_mat_vec_a8(W, X, quant_type, row)
+
+
+def ggml_silu_and_mul_mat_vec_a8(
+    W: torch.Tensor,
+    X: torch.Tensor,
+    quant_type: int,
+    row: int,
+) -> torch.Tensor:
+    return torch.ops._C.ggml_silu_and_mul_mat_vec_a8(W, X, quant_type, row)
+
 
 
 def ggml_quantize_row_q8_1(X: torch.Tensor) -> torch.Tensor:
