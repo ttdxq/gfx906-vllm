@@ -31,8 +31,16 @@ __global__ void qwen4exp_hc_down_vec_kernel(
   if ((threadIdx.x & 63) == 0) partial[threadIdx.x >> 6] = sum;
   __syncthreads();
   if (threadIdx.x == 0) {
-    out[token * rows + row] = __float2half_rn(
+    const half projected = __float2half_rn(
         (partial[0] + partial[1]) + (partial[2] + partial[3]));
+    if (row < 320) {
+      // Retain the projection's FP16 rounding before applying SiLU.
+      const float value = __half2float(projected) * 0.25f;
+      out[token * rows + row] =
+          __float2half_rn(value / (1.f + __expf(-value)));
+    } else {
+      out[token * rows + row] = projected;
+    }
   }
 }
 
@@ -90,27 +98,50 @@ __global__ void qwen4exp_hc_norm_kernel(
   }
 }
 
-__global__ void qwen4exp_hc_silu_kernel(const half* down, half* lowrank) {
-  const int col = blockIdx.x * blockDim.x + threadIdx.x;
-  if (col < 320) {
-    const float x = __half2float(down[col]) * 0.25f;
-    lowrank[col] = __float2half_rn(x / (1.f + __expf(-x)));
-  }
-}
-
-__global__ void qwen4exp_hc_gate_kernel(
-    const half* normalized, const half* gate, half* output) {
-  const int col = blockIdx.x * blockDim.x + threadIdx.x;
-  if (col >= 2560) return;
-  float sum = 0.f;
+__global__ void qwen4exp_hc_up_gate_kernel(
+    const half* normalized, const half* lowrank, const half* weight,
+    half* output) {
+  const int col = blockIdx.x;
+  const int lane = threadIdx.x;
+  const auto* input = reinterpret_cast<const half2*>(lowrank);
+  const auto* weights = reinterpret_cast<const float4*>(weight);
+  float acc[4] = {};
+  if (lane < 40) {
+    const half2 x0 = input[lane * 4];
+    const half2 x1 = input[lane * 4 + 1];
+    const half2 x2 = input[lane * 4 + 2];
+    const half2 x3 = input[lane * 4 + 3];
 #pragma unroll
-  for (int branch = 0; branch < 4; ++branch) {
-    const int offset = branch * 2560 + col;
-    const float g = __half2float(gate[offset]);
-    const float x = __half2float(normalized[offset]);
-    sum += x / (1.f + __expf(-g));
+    for (int branch = 0; branch < 4; ++branch) {
+      const float4 packed =
+          load_ntmprl(weights + (branch * 2560 + col) * 40 + lane);
+      const auto* w = reinterpret_cast<const half2*>(&packed);
+      // Match LLMM1's half2 multiply/FMA chain and FP32 wave reduction.
+      half2 product = __hmul2(w[0], x0);
+      product = __hfma2(w[1], x1, product);
+      product = __hfma2(w[2], x2, product);
+      product = __hfma2(w[3], x3, product);
+      const float2 value = __half22float2(product);
+      acc[branch] = value.x + value.y;
+    }
   }
-  output[col] = __float2half_rn(sum * 0.25f);
+#pragma unroll
+  for (int mask = 32; mask; mask >>= 1) {
+#pragma unroll
+    for (int branch = 0; branch < 4; ++branch) {
+      acc[branch] += __shfl_xor(acc[branch], mask, 64);
+    }
+  }
+  if (lane == 0) {
+    float sum = 0.f;
+#pragma unroll
+    for (int branch = 0; branch < 4; ++branch) {
+      const float gate = __half2float(__float2half_rn(acc[branch]));
+      const float x = __half2float(normalized[branch * 2560 + col]);
+      sum += x / (1.f + __expf(-gate));
+    }
+    output[col] = __float2half_rn(sum * 0.25f);
+  }
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
@@ -163,12 +194,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
         ptr(normalized), eps, norm.numel() == 2560);
   }
   auto projected = qwen4exp_hc_down(normalized, down);
-  auto lowrank = torch::empty({1, 320}, residual.options());
-  qwen4exp_hc_silu_kernel<<<2, 256, 0, stream>>>(ptr(projected), ptr(lowrank));
-  auto gate = LLMM1(up, lowrank, 4);
   auto output = torch::empty({1, 2560}, residual.options());
-  qwen4exp_hc_gate_kernel<<<10, 256, 0, stream>>>(
-      ptr(normalized), ptr(gate), ptr(output));
+  qwen4exp_hc_up_gate_kernel<<<2560, 64, 0, stream>>>(
+      ptr(normalized), ptr(projected), ptr(up), ptr(output));
   return {materialized, output, projected.narrow(1, 320, 4)};
 }
 

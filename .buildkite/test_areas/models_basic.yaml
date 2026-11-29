@@ -586,6 +586,7 @@ steps:
   - vllm/model_executor/model_loader/gguf_adapters/qwen4_exp.py
   - vllm/model_executor/model_loader/weight_utils.py
   - vllm/transformers_utils/gguf_utils.py
+  - csrc/rocm/skinny_gemms_llmm1.cu
   commands:
   - uv pip install gguf==0.18.0
   - pytest -v -s models/qwen4_exp/test_qsa_amd.py models/qwen4_exp/test_qsa_prepare_amd.py
