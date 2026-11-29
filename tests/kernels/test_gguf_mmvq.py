@@ -1696,6 +1696,67 @@ def test_planar_k45_overwrites_poisoned_output_on_graph_replay(
                     )
 
 
+@pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_mmvq_all_formats_overwrite_output(monkeypatch, qtype, dtype):
+    """Packed decode must overwrite poisoned outputs, including graph pool reuse."""
+    torch.manual_seed(7319 + int(qtype))
+    block, size = gguf.GGML_QUANT_SIZES[qtype]
+    rng = np.random.default_rng(7319 + int(qtype))
+    shapes = [(1, 256), (3, 768), (129, 2560), (2049, 2560)]
+    if block == 32:
+        shapes.extend(((3, 32), (5, 320)))
+    for rows, cols in shapes:
+        data = rng.integers(0, 256, (rows, cols // block, size), dtype=np.uint8)
+        scales = rng.uniform(0.001, 0.01, (*data.shape[:-1], 2)).astype(np.float16)
+        data[..., :4] = scales.view(np.uint8)
+        data[..., -4:] = scales.view(np.uint8)
+        if qtype == gguf.GGMLQuantizationType.IQ1_M:
+            # IQ1_M distributes its FP16 scale over the four high nibbles.
+            words = data[..., -8:].copy().view(np.uint16)
+            bits = np.float16(0.003).view(np.uint16)
+            for index in range(4):
+                words[..., index] = (words[..., index] & 0x0FFF) | (
+                    ((bits >> (4 * index)) & 0xF) << 12
+                )
+            data[..., -8:] = words.view(np.uint8)
+        weight = torch.tensor(data.reshape(rows, -1), device="cuda")
+        # Pointer-based planar registrations in other tests retain their owners.
+        _TEST_WEIGHT_STORAGE.append(weight)
+        for batch in (1, 3, 5):
+            x = torch.randn(batch, cols, device="cuda", dtype=dtype) * 0.1
+            quant_x = ops.ggml_quantize_row_q8_1(x)
+            monkeypatch.setenv("VLLM_GGUF_MMVQ_ZERO_OUTPUT", "1")
+            expected = ops.ggml_mul_mat_vec_q8(
+                weight, quant_x, int(qtype), rows, cols, dtype
+            )
+            assert torch.isfinite(expected).all()
+            monkeypatch.setenv("VLLM_GGUF_MMVQ_ZERO_OUTPUT", "0")
+            poisoned = torch.full_like(expected, float("nan"))
+            ops.ggml_mul_mat_vec_q8_out(
+                weight, quant_x, poisoned, int(qtype), rows, cols
+            )
+            torch.testing.assert_close(poisoned, expected, atol=0, rtol=0)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = ops.ggml_mul_mat_vec_q8(
+                    weight, quant_x, int(qtype), rows, cols, dtype
+                )
+                observed = output.clone()
+                output.fill_(float("nan"))
+            for zero_input in (False, True):
+                if zero_input:
+                    quant_x.copy_(ops.ggml_quantize_row_q8_1(torch.zeros_like(x)))
+                for _ in range(2):
+                    graph.replay()
+                    torch.testing.assert_close(
+                        observed,
+                        torch.zeros_like(expected) if zero_input else expected,
+                        atol=0,
+                        rtol=0,
+                    )
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @torch.inference_mode()

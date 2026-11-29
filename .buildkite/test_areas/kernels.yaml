@@ -630,6 +630,7 @@ steps:
   - vllm/model_executor/kernels/linear/
   - tests/kernels/quantization
   - tests/models/quantization/test_mxfp8.py
+  - tests/kernels/test_gguf_mmvq.py
   commands:
     # test_cutlass_scaled_mm.py and test_fp8_quant.py each run in their own
     # pytest: test_fp8_quant.py ran 2.4x slower after test_cutlass_scaled_mm.py
@@ -638,6 +639,7 @@ steps:
     - pytest -v -s kernels/quantization/test_cutlass_scaled_mm.py
     - pytest -v -s kernels/quantization/test_fp8_quant.py
     - pytest -v -s models/quantization/test_mxfp8.py::test_quark_mxfp8_weight_only_checkpoint
+    - pytest -v -s kernels/test_gguf_mmvq.py -k mmvq_all_formats_overwrite_output
   mirror:
     amd:
       automatic_shard: true
@@ -670,6 +672,7 @@ steps:
       commands:
       - pytest -v -s kernels/quantization -k "not test_nvfp4_dense_emulation"
       - pytest -v -s kernels/test_gguf_mmvq.py -k grouped_moe_prefill
+      - pytest -v -s kernels/test_gguf_mmvq.py -k mmvq_all_formats_overwrite_output
       - >-
         pytest -v -s
         kernels/test_gguf_expert_cache.py

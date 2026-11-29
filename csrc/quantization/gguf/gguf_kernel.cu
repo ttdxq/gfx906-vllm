@@ -356,6 +356,35 @@ torch::Tensor ggml_rms_norm_gated_quantize_row_q8_1(
 void ggml_rms_norm_gated_quantize_row_q8_1_out(
     torch::Tensor X, torch::Tensor weight, torch::Tensor gate,
     torch::Tensor quant_X, double epsilon, bool norm_before_gate);
+static bool gguf_mmvq_overwrites_output(int64_t type, int64_t col) {
+  if (col <= 0) return false;
+  switch (type) {
+    case 2:   // Q4_0
+    case 3:   // Q4_1
+    case 6:   // Q5_0
+    case 7:   // Q5_1
+    case 8:   // Q8_0
+    case 20:  // IQ4_NL
+      return col % 32 == 0;
+    case 10:  // Q2_K
+    case 11:  // Q3_K
+    case 12:  // Q4_K
+    case 13:  // Q5_K
+    case 14:  // Q6_K
+    case 16:  // IQ2_XXS
+    case 17:  // IQ2_XS
+    case 18:  // IQ3_XXS
+    case 19:  // IQ1_S
+    case 21:  // IQ3_S
+    case 22:  // IQ2_S
+    case 23:  // IQ4_XS
+    case 29:  // IQ1_M
+      return col % 256 == 0;
+    default:
+      return false;
+  }
+}
+
 torch::Tensor ggml_mul_mat_vec_q8(torch::Tensor W, torch::Tensor quant_X,
                                   int64_t type, int64_t row, int64_t col,
                                   at::ScalarType dtype);
@@ -2564,14 +2593,12 @@ torch::Tensor ggml_mul_mat_vec_q8(torch::Tensor W, torch::Tensor quant_X,
   VLLM_DISPATCH_FLOATING_TYPES(dtype, "ggml_mul_mat_vec_q8", [&] {
     const char* zero_env = std::getenv("VLLM_GGUF_MMVQ_ZERO_OUTPUT");
     const bool force_zero = zero_env != nullptr && zero_env[0] == '1';
-    // Wide planar k45 writes every [vec, row] without reading dst. Other
-    // paths retain clearing for potentially unwritten graph-pool slots.
-    if (!force_zero && col > 0 && try_mul_mat_vec_k45_planar_wide(
-            W.data_ptr(), quant_X.data_ptr(), (scalar_t*)Y.data_ptr(),
-            col, row, vecs, type, stream, row)) {
-      return;
+    // These vector kernels store every valid [vec, row] without reading dst,
+    // including row tails and graph replays. Keep initialization for unknown
+    // formats or incomplete blocks, and retain the explicit diagnostic opt-out.
+    if (force_zero || !gguf_mmvq_overwrites_output(type, col)) {
+      Y.zero_();
     }
-    Y.zero_();
     ggml_mul_mat_vec_q8_dispatch<scalar_t>(
         (void*)W.data_ptr(), (void*)quant_X.data_ptr(), (scalar_t*)Y.data_ptr(),
         col, row, vecs, type, stream, row);
