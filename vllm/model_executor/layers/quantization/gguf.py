@@ -1201,6 +1201,19 @@ def _fused_mul_mat_gguf_cached_mmvq(
     owner: Any,
     cache_name: Any,
 ) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        descriptor = getattr(owner, "_gguf_eager_mmvq", None)
+        if (
+            descriptor is not None
+            and qweight is descriptor[0]
+            and qweight_type == descriptor[1]
+            and not ENABLE_GGUF_SINGLE_MMVQ_Q8_CACHE
+            and not ENABLE_GGUF_FORCE_DEQUANT_MATMUL
+            and not ENABLE_GGUF_Q8_0_FAST_MMVQ
+            and not ENABLE_GGUF_LINEAR_PROFILE
+            and 0 < x.shape[0] <= descriptor[2]
+        ):
+            return ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, descriptor[3])
     if (
         not ENABLE_GGUF_SINGLE_MMVQ_Q8_CACHE
         or qweight_type not in MMVQ_QUANT_TYPES
@@ -1209,6 +1222,10 @@ def _fused_mul_mat_gguf_cached_mmvq(
         or x.shape[0] == 0
         or x.shape[0] > _mmvq_safe_batch(qweight, qweight_type)
     ):
+        # Keep runtime dispatch opaque while compiling, but avoid a Python
+        # dispatcher round trip when the caller is already running eagerly.
+        if not torch.compiler.is_compiling():
+            return _fused_mul_mat_gguf(x, qweight, qweight_type)
         return fused_mul_mat_gguf(x, qweight, qweight_type)
 
     if ENABLE_GGUF_LINEAR_PROFILE:
@@ -3076,7 +3093,16 @@ class GGUFLinearMethod(LinearMethodBase):
             layer.register_parameter("qweight", placeholder)
 
     def _cache_gguf_shard_metadata(self, layer: torch.nn.Module):
+        layer._gguf_eager_mmvq = None
         if not getattr(layer.qweight, "shard_id", []):
+            qweight_type = layer.qweight_type.weight_type
+            if qweight_type in MMVQ_QUANT_TYPES:
+                layer._gguf_eager_mmvq = (
+                    layer.qweight,
+                    qweight_type,
+                    _mmvq_safe_batch(layer.qweight, qweight_type),
+                    layer.qweight.shape[0],
+                )
             return
         collected = _collect_gguf_linear_shards(layer)
         if collected is None:
@@ -3094,6 +3120,7 @@ class GGUFLinearMethod(LinearMethodBase):
                 qweight_type,
                 _mmvq_safe_batch(qweight, qweight_type),
             )
+            layer._gguf_eager_mmvq = (*layer._gguf_full_shard_mmvq, qweight.shape[0])
             return
 
         coalesced = _coalesce_adjacent_same_type_mmvq_shards(qweights, qweight_types)

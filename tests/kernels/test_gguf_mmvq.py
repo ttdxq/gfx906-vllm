@@ -196,6 +196,51 @@ def test_shared_expert_gguf_activation_fusion_preserves_forward(
 
 
 
+@pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES, ids=lambda t: t.name)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_eager_gguf_linear_preserves_runtime_dispatch(
+    default_vllm_config, monkeypatch, qtype, dtype
+):
+    """The eager linear must match the opaque op across decode and prefill."""
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    torch.manual_seed(7319)
+    with set_default_torch_dtype(dtype), torch.device("cuda"):
+        layer = ReplicatedLinear(
+            256, 17, bias=False, disable_tp=True, quant_config=gguf_layer.GGUFConfig()
+        )
+    layer.qweight_type.weight_loader(layer.qweight_type, torch.tensor(int(qtype)))
+    layer.qweight.weight_loader(
+        layer.qweight, _packed_moe_test_weights(qtype, 1, 17, 256)[0]
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+    _TEST_WEIGHT_STORAGE.append(layer)
+    for tokens in (0, 1, 4, 5, 17, 33):
+        x = torch.randn(tokens, 256, device="cuda", dtype=dtype) * 0.001
+        if tokens > 4:
+            # One nonzero per row makes the GEMM fallback exact regardless
+            # of its reduction schedule; decode keeps dense random inputs.
+            x = torch.eye(tokens, 256, device="cuda", dtype=dtype) * 0.125
+        expected = gguf_layer.fused_mul_mat_gguf(x, layer.qweight, int(qtype))
+        actual, _ = layer(x)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        if tokens == 1 and qtype == gguf.GGMLQuantizationType.Q8_0:
+            for flag in (
+                "ENABLE_GGUF_FORCE_DEQUANT_MATMUL",
+                "ENABLE_GGUF_Q8_0_FAST_MMVQ",
+            ):
+                with monkeypatch.context() as options:
+                    options.setattr(gguf_layer, flag, True)
+                    expected = gguf_layer.fused_mul_mat_gguf(
+                        x, layer.qweight, int(qtype)
+                    )
+                    actual, _ = layer(x)
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+
 @pytest.mark.parametrize(
     "qtype", [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 17, 18, 20, 21, 22, 23, 42]
 )
