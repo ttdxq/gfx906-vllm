@@ -144,6 +144,8 @@ void rotary_embedding(torch::Tensor& positions, torch::Tensor& query,
                       torch::Tensor& cos_sin_cache, bool is_neox);
 
 void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
+void scalar_sigmoid_mul(torch::Tensor& out, torch::Tensor& input,
+                        torch::Tensor& gate);
 
 void shared_expert_gate_mul(torch::Tensor& out, torch::Tensor& input,
                             torch::Tensor& weight);

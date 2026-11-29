@@ -30,7 +30,6 @@ from itertools import islice
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen2MoeConfig
 
@@ -38,7 +37,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
-from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.activation import SigmoidAndMul, SiluAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -116,6 +115,7 @@ class Qwen2MoeMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
         self.expert_gate = expert_gate
+        self.gate_act_fn = SigmoidAndMul() if expert_gate is not None else None
         self._gguf_fused_act_down = (
             type(self.act_fn) is SiluAndMul and self.act_fn.enabled()
         )
@@ -135,7 +135,7 @@ class Qwen2MoeMLP(nn.Module):
             out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:
-            out = F.sigmoid(self.expert_gate(x)[0]) * out
+            out = self.gate_act_fn(out, self.expert_gate(x)[0])
 
         return out
 

@@ -17,6 +17,7 @@ from vllm.model_executor.layers.activation import (
     NewGELU,
     QuickGELU,
     ReLUSquaredActivation,
+    SigmoidAndMul,
     SiluAndMul,
     SiluAndMulWithClamp,
     SwigluOAIAndMul,
@@ -39,6 +40,52 @@ SEEDS = [0]
 CUDA_DEVICES = [
     f"cuda:{i}" for i in range(1 if torch.accelerator.device_count() == 1 else 2)
 ]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("strided", [False, True])
+@torch.inference_mode()
+def test_scalar_sigmoid_gate_preserves_rounding_and_graph(
+    default_vllm_config, dtype, strided
+):
+    """Fusion keeps the separately rounded sigmoid, including gate saturation."""
+    default_vllm_config.compilation_config.custom_ops = ["all"]
+    op = SigmoidAndMul()
+    torch.manual_seed(7319)
+    for tokens, width in ((0, 2560), (1, 2560), (4, 257), (17, 129), (1024, 3)):
+        step = 2 if strided else 1
+        x = torch.randn(tokens, width * step, device="cuda", dtype=dtype)[:, :width]
+        gate = torch.linspace(
+            -20, 20, max(tokens * step, 1), device="cuda", dtype=dtype
+        )[: tokens * step : step, None]
+        expected = op.forward_native(x, gate)
+        actual = op(x, gate)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        if tokens == 4:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = op(x, gate)
+            graph.replay()
+            torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+            gate.neg_()
+            x.mul_(2)
+            graph.replay()
+            torch.testing.assert_close(
+                captured, op.forward_native(x, gate), atol=0, rtol=0
+            )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_scalar_sigmoid_gate_all_finite_values(default_vllm_config, dtype):
+    default_vllm_config.compilation_config.custom_ops = ["all"]
+    op = SigmoidAndMul()
+    bits = torch.arange(65536, device="cuda", dtype=torch.int32).to(torch.int16)
+    gate = bits.view(dtype)
+    gate = gate[torch.isfinite(gate)].unsqueeze(1)
+    x = torch.tensor([0.1, -2.75, 103.5], device="cuda", dtype=dtype)
+    x = x.expand(gate.shape[0], -1).contiguous()
+    torch.testing.assert_close(op(x, gate), op.forward_native(x, gate), atol=0, rtol=0)
 
 
 def test_masked_moe_activation_rejects_unsupported_activation() -> None:

@@ -87,6 +87,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 #endif
 
   // Activation ops
+  ops.def("scalar_sigmoid_mul(Tensor! out, Tensor input, Tensor gate) -> ()");
+  ops.impl("scalar_sigmoid_mul", torch::kCUDA, &scalar_sigmoid_mul);
   // Activation function used in SwiGLU.
 #ifndef USE_ROCM
 #endif
