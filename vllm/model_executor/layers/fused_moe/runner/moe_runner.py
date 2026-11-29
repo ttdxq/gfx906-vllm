@@ -308,6 +308,14 @@ class MoERunner(MoERunnerInterface):
         self.layer_name = layer_name
 
         self._forward_entry = self._select_forward()
+        self._direct_eager_forward = (
+            type(self) is MoERunner
+            and current_platform.is_rocm()
+            and routed_experts.quant_config is not None
+            and routed_experts.quant_config.get_name() == "gguf"
+            and get_current_vllm_config().lora_config is None
+            and not enable_dbo
+        )
 
         # For smuggling this layer into the fused moe custom op
         register_layer_for_moe_forward_op(get_current_vllm_config(), self)
@@ -346,6 +354,7 @@ class MoERunner(MoERunnerInterface):
 
     # TODO(bnell): Temporary hack. Get rid of this.
     def _replace_quant_method(self, quant_method: FusedMoEMethodBase):
+        self._direct_eager_forward = False
         self.routed_experts._replace_quant_method(quant_method)
 
     # TODO(bnell): Hack for elastic_ep. Get rid of this
@@ -789,16 +798,21 @@ class MoERunner(MoERunnerInterface):
             )
         )
 
-        result = self._forward_entry(
-            hidden_states,
-            router_logits,
-            shared_experts_input,
-            input_ids,
-            self._encode_layer_name(),
-            self.moe_config.hidden_dim_unpadded
-            if self._quant_method.has_unpadded_output
-            else 0,
-        )
+        if self._direct_eager_forward and not torch.compiler.is_compiling():
+            result = self._forward_impl(
+                hidden_states, router_logits, shared_experts_input, input_ids
+            )
+        else:
+            result = self._forward_entry(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                self._encode_layer_name(),
+                self.moe_config.hidden_dim_unpadded
+                if self._quant_method.has_unpadded_output
+                else 0,
+            )
 
         #
         # Note: there are two all-reduce points below. They are mutually

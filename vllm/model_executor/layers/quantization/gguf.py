@@ -3325,7 +3325,8 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         assert activation is not None, (
             f"Unsupported MoE activation: {self.moe.activation}"
         )
-        return fused_moe_gguf(
+        execute = fused_moe_gguf if torch.compiler.is_compiling() else _fused_moe_gguf
+        return execute(
             x,
             layer.w13_qweight,
             layer.w2_qweight,

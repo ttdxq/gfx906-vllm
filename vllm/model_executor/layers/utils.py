@@ -918,6 +918,8 @@ def rocm_unquantized_gemm(
                     path,
                     count,
                 )
+    if not torch.compiler.is_compiling():
+        return rocm_unquantized_gemm_impl(x, weight, bias)
     return torch.ops.vllm.rocm_unquantized_gemm(x, weight, bias)
 
 

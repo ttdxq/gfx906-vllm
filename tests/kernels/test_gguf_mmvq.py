@@ -102,6 +102,108 @@ def _packed_moe_test_weights(qtype, experts, rows, cols):
     return torch.tensor(data.reshape(experts, rows, -1), device="cuda")
 
 
+@pytest.mark.parametrize("q1,q2", [(8, 8), (17, 20), (18, 6), (22, 42)])
+@pytest.mark.parametrize("with_shared", [False, True])
+@torch.inference_mode()
+def test_eager_gguf_moe_preserves_runner_and_compiled_dispatch(
+    default_vllm_config, dist_init, q1, q2, with_shared
+):
+    from vllm.config import get_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
+
+    torch.manual_seed(7319)
+    config = get_current_vllm_config()
+    shared = (
+        torch.nn.Linear(256, 256, bias=False, device="cuda", dtype=torch.float16)
+        if with_shared
+        else None
+    )
+    with torch.device("cuda"):
+        runner = FusedMoEFactory(
+            num_experts=8,
+            top_k=2,
+            hidden_size=256,
+            intermediate_size=256,
+            params_dtype=torch.float16,
+            quant_config=gguf_layer.GGUFConfig(),
+            prefix=f"eager_moe_{q1}_{q2}_{with_shared}",
+            shared_experts=shared,
+            reduce_results=False,
+            tp_size=1,
+            dp_size=1,
+            pcp_size=1,
+        )
+    layer = runner.routed_experts
+    for name, qtype, shard in (("w13", q1, "w1"), ("w13", q1, "w3"), ("w2", q2, "w2")):
+        weight = getattr(layer, name + "_qweight")
+        weight_type = getattr(layer, name + "_qweight_type")
+        weight_type.weight_loader(
+            weight_type, torch.tensor(qtype), name + "_qweight_type", shard, 0
+        )
+        weight.weight_loader(
+            weight,
+            _packed_moe_test_weights(qtype, 8, 256, 256),
+            name + "_qweight",
+            shard,
+            0,
+        )
+    _TEST_WEIGHT_STORAGE.append(runner)
+
+    def execute(x, weights, ids):
+        return layer.quant_method.apply(layer, x, weights, ids, None, None)
+
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    compiled = torch.compile(execute, backend=backend, dynamic=True, fullgraph=True)
+    runner_graphs = []
+
+    def runner_backend(graph, inputs):
+        runner_graphs.append(graph)
+        return graph.forward
+
+    compiled_runner = torch.compile(
+        runner, backend=runner_backend, dynamic=True, fullgraph=True
+    )
+    for tokens in (1, 4, 17):
+        x = torch.randn(tokens, 256, device="cuda", dtype=torch.float16) * 0.001
+        logits = torch.randn(tokens, 8, device="cuda", dtype=torch.float16)
+        with set_forward_context(None, config, num_tokens=tokens):
+            expected = runner._forward_entry(x, logits, x, None, runner.layer_name, 0)
+            if with_shared:
+                expected = expected[0] + expected[1]
+            torch.testing.assert_close(runner(x, logits), expected, atol=0, rtol=0)
+            torch.testing.assert_close(
+                compiled_runner(x, logits), expected, atol=0, rtol=0
+            )
+            weights, ids = runner.router.select_experts(
+                hidden_states=x, router_logits=logits, topk_indices_dtype=torch.int32
+            )
+            expected = gguf_layer.fused_moe_gguf(
+                x, layer.w13_qweight, layer.w2_qweight, weights, ids, q1, q2, "silu"
+            )
+            torch.testing.assert_close(
+                execute(x, weights, ids), expected, atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                compiled(x, weights, ids), expected, atol=0, rtol=0
+            )
+    assert graphs
+    assert all(
+        any("vllm._fused_moe_gguf" in str(n.target) for n in g.graph.nodes)
+        for g in graphs
+    )
+    assert runner_graphs
+    assert all(
+        any("vllm.moe_forward" in str(n.target) for n in g.graph.nodes)
+        for g in runner_graphs
+    )
+
+
 @pytest.mark.parametrize(
     "q1,q2",
     [(int(t), int(t)) for t in _NATIVE_WEIGHT_TYPES]

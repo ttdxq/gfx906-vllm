@@ -91,6 +91,8 @@ class Qwen4ExpHCGemvMethod(UnquantizedLinearMethod):
             )
             and x.stride(1) == weight.stride(1) == 1
         ):
+            if not torch.compiler.is_compiling():
+                return _hc_gemv(x, weight)
             return torch.ops.vllm.qwen4_exp_gemv_gfx906(x, weight)
         return super().apply(layer, x, bias)
 
