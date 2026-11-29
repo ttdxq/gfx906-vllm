@@ -899,6 +899,14 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna3
     ) -> torch.Tensor:
         return torch.empty((X.shape[0], row), dtype=X.dtype, device=W.device)
 
+    if hasattr(torch.ops._C, "ggml_moe_decode_silu"):
+
+        @register_fake("_C::ggml_moe_decode_silu")
+        def _ggml_moe_decode_silu_fake(
+            X, W1, W2, ids, weights, w1_type, w2_type, pointers1, pointers2
+        ):
+            return torch.empty_like(X)
+
     if hasattr(torch.ops._C, "ggml_planar_pack_q6_k"):
 
         @register_fake("_C::ggml_planar_pack_q6_k")

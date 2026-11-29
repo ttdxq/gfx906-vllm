@@ -53,7 +53,67 @@ def _packed_moe_test_weights(qtype, experts, rows, cols):
     scales = rng.uniform(0.001, 0.01, (*data.shape[:-1], 2)).astype(np.float16)
     data[..., :4] = scales.view(np.uint8)
     data[..., -4:] = scales.view(np.uint8)
+    if qtype == gguf.GGMLQuantizationType.IQ1_M:
+        words = data[..., -8:].copy().view(np.uint16)
+        bits = np.float16(0.003).view(np.uint16)
+        for index in range(4):
+            words[..., index] = (words[..., index] & 0x0FFF) | (
+                ((bits >> (4 * index)) & 0xF) << 12
+            )
+        data[..., -8:] = words.view(np.uint8)
     return torch.tensor(data.reshape(experts, rows, -1), device="cuda")
+
+
+@pytest.mark.parametrize(
+    "q1,q2", [(int(t), int(t)) for t in _NATIVE_WEIGHT_TYPES] + [(23, 8), (17, 20)]
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_native_gguf_moe_decode_preserves_expert_order_and_graph(q1, q2, dtype):
+    """Submitting the existing chain together must preserve every arithmetic step."""
+    torch.manual_seed(7319)
+    hidden = intermediate = 256
+    experts, top_k = 13, 10
+    w1 = _packed_moe_test_weights(q1, experts, 2 * intermediate, hidden)
+    w2 = _packed_moe_test_weights(q2, experts, hidden, intermediate)
+    _TEST_WEIGHT_STORAGE.extend((w1, w2))
+    for tokens in (1, 3):
+        # Random scale bytes can represent much larger weights than a model;
+        # keep both reference projections in the finite FP16 range.
+        x = torch.randn(tokens, hidden, device="cuda", dtype=dtype) * 0.001
+        ids = torch.randint(experts, (tokens, top_k), device="cuda", dtype=torch.int32)
+        weights = torch.softmax(torch.randn(tokens, top_k, device="cuda"), dim=-1)
+        up = ops.ggml_moe_a8_vec(x, w1, ids, top_k, q1, 2 * intermediate, tokens)
+        quant_up = ops.ggml_silu_and_mul_quantize_row_q8_1(up)
+        down = ops.ggml_moe_q8_vec(
+            quant_up, w2, ids, 1, q2, hidden, tokens * top_k, intermediate, dtype
+        ).view(tokens, top_k, hidden)
+        expected = torch.empty_like(x)
+        ops.moe_weighted_sum(down, weights, expected)
+        assert torch.isfinite(expected).all()
+        pointer_sets = [(None, None)]
+        if q1 in (6, 8, 18, 20, 21, 23) and q2 in (6, 8, 18, 20, 21, 23):
+            pointer_sets.append(
+                tuple(
+                    torch.arange(experts, device="cuda") * w.stride(0) + w.data_ptr()
+                    for w in (w1, w2)
+                )
+            )
+        for pointers in pointer_sets:
+            actual = torch.ops._C.ggml_moe_decode_silu(
+                x, w1, w2, ids, weights, q1, q2, *pointers
+            )
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = torch.ops._C.ggml_moe_decode_silu(
+                    x, w1, w2, ids, weights, q1, q2, *pointers
+                )
+                observed = output.clone()
+                output.fill_(float("nan"))
+            graph.replay()
+            torch.testing.assert_close(observed, expected, atol=0, rtol=0)
+
 
 
 @pytest.mark.parametrize(

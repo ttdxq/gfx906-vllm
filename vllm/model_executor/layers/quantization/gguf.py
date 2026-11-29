@@ -2050,6 +2050,22 @@ def _fused_moe_gguf(
             if entry is not None:
                 num_tokens = x.shape[0]
                 top_k = topk_ids.shape[1]
+                if (
+                    x.is_contiguous()
+                    and 0 < num_tokens <= 4
+                    and topk_ids.is_contiguous()
+                    and topk_weights.is_contiguous()
+                ):
+                    return torch.ops._C.ggml_moe_decode_silu(
+                        x,
+                        w1,
+                        w2,
+                        topk_ids,
+                        topk_weights,
+                        qweight_type,
+                        qweight_type2,
+                        *entry.pointers,
+                    )
                 quant_x = _quantize_row_q8_1_cached(
                     x, None, ("_gguf_expert_cache_x", w1.data_ptr())
                 )
@@ -2297,6 +2313,33 @@ def _fused_moe_gguf_impl(
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
+        if (
+            staging is None
+            and 0 < num_tokens <= min(4, fused_act_quant_max_tokens)
+            and use_weighted_sum
+            and use_fused_act_quant
+            and activation == "silu"
+            and x.is_contiguous()
+            and w1.is_contiguous()
+            and w2.is_contiguous()
+            and topk_ids.dtype == torch.int32
+            and topk_ids.is_contiguous()
+            and topk_weights.is_contiguous()
+            and not (
+                use_fused_w2_weighted_sum and top_k <= fused_w2_weighted_sum_max_topk
+            )
+        ):
+            return torch.ops._C.ggml_moe_decode_silu(
+                x,
+                w1,
+                w2,
+                topk_ids,
+                topk_weights,
+                qweight_type,
+                qweight_type2,
+                None,
+                None,
+            )
         (
             fused_act_quant_available,
             fused_w2_weighted_sum_available,

@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <torch/all.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/core/dispatch/Dispatcher.h>
 #include <c10/cuda/CUDAGuard.h>
 
 #include "../../cuda_compat.h"
@@ -4047,6 +4048,55 @@ void ggml_moe_a8_vec_silu_q8_weighted_sum_out(
   ggml_moe_q8_vec_weighted_sum_out(quant_w1_output, W2, topk_ids,
                                    topk_weights, output, top_k, w2_type,
                                    w2_row, tokens, w1_row / 2);
+}
+
+torch::Tensor ggml_moe_decode_silu(
+    torch::Tensor X, torch::Tensor W1, torch::Tensor W2,
+    torch::Tensor topk_ids, torch::Tensor topk_weights, int64_t w1_type,
+    int64_t w2_type, std::optional<torch::Tensor> pointers1,
+    std::optional<torch::Tensor> pointers2) {
+  TORCH_CHECK(X.is_cuda() && X.dim() == 2 && X.is_contiguous() &&
+                  X.size(0) > 0 && X.size(0) <= 4,
+              "GGUF native decode requires contiguous [1..4, hidden] input");
+  TORCH_CHECK(W1.dim() == 3 && W2.dim() == 3 &&
+                  W1.is_contiguous() && W2.is_contiguous() &&
+                  W1.size(0) == W2.size(0) && W1.size(1) % 2 == 0 &&
+                  W2.size(1) == X.size(1) && W1.device() == X.device() &&
+                  W2.device() == X.device(),
+              "GGUF native decode requires compatible expert weights");
+  TORCH_CHECK(topk_ids.dim() == 2 && topk_ids.size(0) == X.size(0) &&
+                  topk_ids.size(1) > 0 && topk_ids.scalar_type() == at::kInt &&
+                  topk_ids.is_contiguous() && topk_ids.device() == X.device() &&
+                  topk_weights.sizes() == topk_ids.sizes() &&
+                  topk_weights.device() == X.device() &&
+                  topk_weights.is_contiguous(),
+              "GGUF native decode requires compatible routing tensors");
+  TORCH_CHECK(pointers1.has_value() == pointers2.has_value(),
+              "GGUF indirect decode requires both expert pointer tables");
+  const at::cuda::OptionalCUDAGuard guard(device_of(X));
+  const auto tokens = X.size(0), topk = topk_ids.size(1);
+  auto quant_x = ggml_quantize_row_q8_1(X);
+  auto up = pointers1.has_value()
+                ? ggml_moe_q8_vec_indirect(quant_x, *pointers1, topk_ids,
+                                           w1_type, W1.size(1), tokens,
+                                           X.size(1), X.scalar_type())
+                : ggml_moe_q8_vec(quant_x, W1, topk_ids, topk, w1_type,
+                                   W1.size(1), tokens, X.size(1), X.scalar_type());
+  auto quant_up = ggml_silu_and_mul_quantize_row_q8_1(up);
+  auto down = pointers2.has_value()
+                  ? ggml_moe_q8_vec_indirect(
+                        quant_up, *pointers2, topk_ids.reshape({-1, 1}),
+                        w2_type, W2.size(1), tokens * topk, W1.size(1) / 2,
+                        X.scalar_type())
+                  : ggml_moe_q8_vec(quant_up, W2, topk_ids, 1, w2_type,
+                                     W2.size(1), tokens * topk, W1.size(1) / 2,
+                                     X.scalar_type());
+  auto output = torch::empty_like(X);
+  static auto reduce = c10::Dispatcher::singleton().findSchemaOrThrow(
+      "_moe_C::moe_weighted_sum", "");
+  c10::Stack stack{down.view({tokens, topk, W2.size(1)}), topk_weights, output};
+  reduce.callBoxed(&stack);
+  return output;
 }
 
 int64_t ggml_moe_get_block_size(int64_t type) {
