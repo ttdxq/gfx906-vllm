@@ -7,374 +7,313 @@
 #  - Chih-Chieh Yang <chih.chieh.yang@ibm.com>
 #  - Thomas Parnell <tpa@zurich.ibm.com>
 
-import os
-from functools import lru_cache
+import math
+from typing import Any
 
 import torch
 
-from vllm.logger import init_logger
 import vllm.envs as envs
-from vllm.v1.kv_cache_interface import KVQuantMode
-
-
-def vllm_is_batch_invariant() -> bool:
-    return bool(envs.VLLM_BATCH_INVARIANT)
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.ops.triton_attention_helpers import (
+    apply_alibi_to_score,
+    apply_softcap,
+    compute_kv_seq_mask,
+    compute_tile_loop_bounds,
+    find_seq_idx,
+    init_softmax_M,
+    load_qq_bias_tile,
+    resolve_seq_and_query_len,
+    softmax_step,
+    split_k_segment_layout,
+    store_segm_reduce_scalars,
+)
+from vllm.v1.kv_cache_interface import KVQuantMode
 
 logger = init_logger(__name__)
-is_batch_invariant = vllm_is_batch_invariant()
+is_batch_invariant = envs.VLLM_BATCH_INVARIANT
 float8_info = torch.finfo(current_platform.fp8_dtype())
+# Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
+MAX_3D_QUERY_LEN = 8
 
-# gfx906 decode scheduling knobs, migrated from the legacy attention op path.
-# On gfx906 the tuning applies unconditionally; the env var is only an
-# emergency kill switch for debugging.
-ENABLE_GFX906_ATTN_SCHED_TUNING = os.getenv(
-    "VLLM_GFX906_TRITON_ATTN_TUNING", "1"
-).lower() in {"1", "true", "yes", "on"}
+# RDNA launch tuning: TRITON_ATTN's launch configs for gfx1201 (RDNA4) and gfx1100
+# (RDNA3).
+is_gfx1201 = is_gfx1100 = False
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx1100, on_gfx1201
 
-# Route tuned prefill shapes through the split-KV (3D) kernel on gfx906.
-# Independent switch so prefill can be routed independently of the decode
-# policy. Enabled by default: interleaved process-level A/B on a 27B
-# head-256/GQA6 GGUF model shows +8% end-to-end prefill throughput at 64k
-# prompts (growing from ~1-3% at 4k-16k shapes) with greedy outputs
-# bit-identical to the 2D path. The path costs up to ~0.4 GiB of lazily
-# allocated fp32 segment workspace at the default chunk size; verified to
-# fit at gpu-memory-utilization=0.95 with 132k context. Set the env var to
-# 0 to restore the 2D-only prefill. Only applies to plain causal attention
-# (no sliding window, sinks, alibi, softcap, qq-bias, mm-prefix or fused
-# fp8 output) on the tuned head-256/GQA6 shape, and never during CUDA-graph
-# capture (the workspace is allocated lazily on first use).
-ENABLE_GFX906_ATTN_PREFILL_3D = os.getenv(
-    "VLLM_GFX906_TRITON_ATTN_PREFILL_3D", "1"
-).lower() in {"1", "true", "yes", "on"}
+    is_gfx1201 = on_gfx1201()
+    is_gfx1100 = on_gfx1100()
 
-# Route the plain-causal prefill 3D path through a specialized slim kernel
-# on gfx906. Same math and launch grid as kernel_unified_attention_3d
-# (bitwise-identical outputs verified at 32k/64k/128k contexts on the
-# head-256/GQA6 shape), with three structural changes that measure
-# 1.46-1.86x kernel-level on long-context prefill shapes:
-#   - two-phase causal loop: tiles fully below the block's causal diagonal
-#     skip mask construction and masked loads entirely;
-#   - int32 cache-offset arithmetic when the caches fit below 2^31 elements
-#     (halves the offset-vector register footprint);
-#   - scalar per-tile page-index load when BLOCK_SIZE % TILE_SIZE == 0 (a
-#     32-token tile never straddles an 800-token page, so the per-tile
-#     physical-block gather reduces to one scalar load).
-# Additional gates beyond the 3D path: exact GQA packing
-# (num_query_heads == num_kv_heads * num_queries_per_kv), power-of-two
-# head_size, and innermost cache strides of 1. Set to 0 to restore the
-# generic 3D kernel.
-ENABLE_GFX906_ATTN_PREFILL_SLIM = os.getenv(
-    "VLLM_GFX906_TRITON_ATTN_PREFILL_SLIM", "1"
-).lower() in {"1", "true", "yes", "on"}
-
-# Route the gated slim prefill path through a handwritten HIP kernel on
-# gfx906 (csrc/attention/gfx906_prefill_attn.cu). Same segment-workspace
-# contract and online-softmax semantics as the Triton slim scanner with
-# fp32 accumulation over fp16 KV throughout; kernel-level it measures
-# 1.75-2.4x faster than the Triton scanner at 16k-131k contexts on the
-# head-256/GQA6 shape, with rel_rms vs an fp32 reference at the same 2.7e-4
-# level as Triton. Single sequence only — multi-sequence batches, other
-# shapes, or any non-default attention option fall back to the Triton
-# path. Set 0 to restore the Triton slim scanner.
-ENABLE_GFX906_ATTN_PREFILL_HIP = os.getenv(
-    "VLLM_GFX906_ATTN_PREFILL_HIP", "1"
-).lower() in {"1", "true", "yes", "on"}
-
-# Route the spec-decode split-KV launch through a handwritten HIP kernel on
-# gfx906 (csrc/attention/gfx906_prefill_attn.cu, gfx906_spec_attn_scan).
-# Same segment-workspace contract and online-softmax semantics as the
-# Triton scanner (fp32 accumulation, inactive segments masked by reduce,
-# per-token causal bounds), for the single-sequence fp16
-# head-256/GQA6 spec shape only; the cache block size is a runtime
-# parameter. Set 0 to restore the Triton scanner.
-ENABLE_GFX906_ATTN_SPEC_HIP = os.getenv(
-    "VLLM_GFX906_ATTN_SPEC_HIP", "1"
-).lower() in {"1", "true", "yes", "on"}
-_hip_spec_dbg_buf: torch.Tensor | None = None
-
-# Debug readout for the handwritten scanner's address guards: the kernel
-# clamps stale block-table/seq-lens inputs instead of faulting and counts
-# the events; with this env set the dispatch syncs and logs the counters.
-ENABLE_GFX906_HIP_ATTN_GUARD = os.getenv("VLLM_GFX906_HIP_ATTN_GUARD", "0") in {
-    "1", "true", "yes", "on"}
-_hip_dbg_buf: torch.Tensor | None = None
-
-# Upper bound for split-KV segments the decode policy may request. The
-# backend sizes its softmax segment buffers with this value on gfx906.
-GFX906_MAX_DECODE_SEGMENTS = 128
-
-# Split-KV segments for the gfx906 prefill 3D path. Prefill already fills the
-# GPU with q-block x kv-head CTAs; a small fixed split balances the causal
-# load skew between early and late query blocks. Interleaved sweeps over
-# segments {2,4,8,16} at 4k-16k serving shapes put 2 and 4 within ~1% of
-# each other (8+ regress); 2 halves the fp32 segment workspace, which keeps
-# gpu_memory_utilization=0.95 runs within budget at the default chunk size.
-GFX906_PREFILL_SEGMENTS = 2
-
-# Route speculative-decode forwards (target verify + draft steps) through
-# the split-KV path on gfx906. Those forwards carry only a handful of query
-# tokens per sequence but scan the full decode context; they arrive with
-# max_seqlen_q > 1, which used to push them into the tuned-prefill 3D route
-# (fixed 2 segments) or, under CUDA-graph capture, the no-split 2D fallback.
-# Either way the grid is ~q_blocks x kv_heads x <=2 CTAs and a 60-CU gfx906
-# streams the context KV at a few percent of achievable bandwidth, which is
-# what makes MTP decode collapse at long contexts (27B Q6 MTP=2: 20.8 tok/s
-# at 4k falling to 2.9 at 64k while draft acceptance stays ~93%; profiled
-# as kernel_unified_attention_3d_slim at ~14-43 GB/s per call). The spec
-# path reuses the backend-provided decode segment buffers with a fixed
-# segment count so warmup, capture and replay share one launch
-# configuration (graph capture runs with seq_lens=1, freezing any
-# context-derived count at the capture-time context). Set to 0 to restore
-# the prefill-3D / 2D routing.
-ENABLE_GFX906_ATTN_SPEC_SPLIT_KV = os.getenv(
-    "VLLM_GFX906_TRITON_ATTN_SPEC_SPLIT_KV", "1"
-).lower() in {"1", "true", "yes", "on"}
-# Query-tokens-per-sequence ceiling for treating a max_seqlen_q > 1 batch
-# as decode-like; spec-decode steps schedule num_spec_tokens + 1 or fewer.
-GFX906_SPEC_MAX_QUERY_LEN = 8
-# Fixed split-KV segments for the spec path, bounded by the decode segment
-# buffer capacity the backend allocates (GFX906_MAX_DECODE_SEGMENTS).
-GFX906_SPEC_ATTN_SEGMENTS = 128
-
-# Lazily grown workspace for the prefill split-KV path. Unlike the decode
-# segment buffers (sized for the decode batch threshold and provided by the
-# backend), prefill needs one row per scheduled token, so the workspace is
-# allocated on first use and grown to the largest batch seen. Allocation
-# happens outside CUDA-graph capture only, and never runs before KV-cache
-# profiling (the profiling forward passes attention metadata as None).
-_prefill_segm_state: dict | None = None
+# The tables are keyed by the padded head size (next power of 2), which the kernel's
+# tiles use: head_size 96 runs as 128, 192 as 256.
+#
+# 2D launch for batches with prefill tokens: padded head size -> one config per
+# max_seqlen_q band (<= 64, 65-4095, >= 4096), each (BLOCK_M, TILE_SIZE, num_warps,
+# num_stages), or None for the default launch.
+_GFX1201_2D_CONFIGS = {
+    64: (None, (64, 64, 4, 1), (128, 64, 8, 1)),
+    128: (None, (64, 32, 4, 1), (128, 32, 8, 2)),
+    256: (None, (32, 32, 4, 1), (128, 32, 8, 1)),
+    512: (None, (64, 16, 8, 1), (64, 16, 8, 1)),
+}
+_GFX1100_2D_CONFIGS = {
+    64: ((16, 32, 2, 1), (32, 32, 2, 1), (128, 64, 8, 1)),
+    128: (None, (64, 32, 4, 1), (128, 32, 8, 1)),
+    256: ((32, 32, 8, 1), (64, 32, 8, 1), (128, 64, 8, 1)),
+    512: ((64, 32, 8, 1), (64, 32, 8, 1), (64, 32, 8, 1)),
+}
+# 2D decode (decode batches above the split-KV threshold): padded head size ->
+# (TILE_SIZE, num_warps, num_stages); BLOCK_M keeps its default.
+_GFX1201_2D_DECODE_CONFIGS = {
+    64: (16, 1, 1),
+    128: (16, 2, 1),
+    256: (16, 2, 1),
+    512: (16, 8, 1),
+}
+_GFX1100_2D_DECODE_CONFIGS = {
+    64: (16, 2, 1),
+    128: (16, 2, 1),
+    256: (16, 4, 1),
+    512: (32, 8, 1),
+}
+# Split-KV (3D) decode: the segment count per request follows requests x KV heads
+# instead of vLLM's fixed 16.
+# gfx1201: padded head sizes whose segment count follows the batch.
+_GFX1201_3D_HEADS = (64, 128, 256)
+# gfx1100: padded head size -> (T, (TILE_SIZE, num_warps, num_stages)), with
+# next_pow2(T / (requests x KV heads)) segments.
+_GFX1100_3D_CONFIGS = {
+    64: (512, (16, 2, 1)),
+    128: (128, (16, 4, 1)),
+    256: (128, (16, 4, 1)),
+    512: (64, (32, 8, 1)),
+}
+# gfx1100 sliding-window decode: padded head size -> requests x KV heads from which
+# a split-KV batch runs as 2D.
+_GFX1100_SW_2D_MIN_FILL = {64: 32, 512: 8}
 
 
-def _prefill_segment_buffers(
-    num_tokens: int,
-    num_query_heads: int,
-    num_segments: int,
-    headdim_padded: int,
-    device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    global _prefill_segm_state
-    rows = triton.next_power_of_2(num_tokens)
-    st = _prefill_segm_state
-    if (
-        st is None
-        or st["rows"] < rows
-        or st["heads"] != num_query_heads
-        or st["segs"] != num_segments
-        or st["dim"] != headdim_padded
-        or st["device"] != device
-    ):
-        _prefill_segm_state = {
-            "rows": rows,
-            "heads": num_query_heads,
-            "segs": num_segments,
-            "dim": headdim_padded,
-            "device": device,
-            "output": torch.empty(
-                (rows, num_query_heads, num_segments, headdim_padded),
-                dtype=torch.float32,
-                device=device,
-            ),
-            "max": torch.empty(
-                (rows, num_query_heads, num_segments),
-                dtype=torch.float32,
-                device=device,
-            ),
-            "expsum": torch.empty(
-                (rows, num_query_heads, num_segments),
-                dtype=torch.float32,
-                device=device,
-            ),
-        }
-        st = _prefill_segm_state
-    return st["output"], st["max"], st["expsum"]
+def _prefill_band_config(configs, head_size_padded, max_seqlen_q):
+    """2D launch for a batch with prefill tokens: (BLOCK_M, TILE_SIZE, num_warps,
+    num_stages) from `configs` for the max_seqlen_q band, or None."""
+    bands = configs.get(head_size_padded)
+    if bands is None:
+        return None
+    return bands[0 if max_seqlen_q <= 64 else 1 if max_seqlen_q < 4096 else 2]
 
 
-@lru_cache(maxsize=1)
-def _is_gfx906_rocm() -> bool:
-    capability = current_platform.get_device_capability()
-    return (
-        current_platform.is_rocm()
-        and capability is not None
-        and capability.major == 9
-        and capability.minor == 0
-    )
+def _decode_2d_config(configs, head_size_padded, min_tile):
+    """2D decode launch: (TILE_SIZE, num_warps, num_stages) from `configs`, with
+    TILE_SIZE at least `min_tile`, or None."""
+    config = configs.get(head_size_padded)
+    if config is None:
+        return None
+    tile, warps, stages = config
+    return max(tile, min_tile), warps, stages
 
 
-def _gfx906_sched_tuning_enabled() -> bool:
-    return ENABLE_GFX906_ATTN_SCHED_TUNING and _is_gfx906_rocm()
-
-
-@lru_cache(maxsize=1)
-def _log_hip_prefill_scan_once() -> bool:
-    logger.info(
-        "gfx906 handwritten HIP prefill attention scan enabled "
-        "(single-sequence fp16 head-256/GQA6 shape, runtime page size)"
-    )
-    return True
-
-
-@lru_cache(maxsize=4)
-def _log_hip_prefill_miss_once(num_seqs: int, q_dtype: str, k_dtype: str,
-                               head_size: int, num_query_heads: int,
-                               num_kv_heads: int, block_size: int,
-                               q_contig: bool, k_strides: tuple,
-                               v_strides: tuple, bt_dtype: str, bt_stride1: int,
-                               op_present: bool, slim: bool) -> bool:
-    logger.info(
-        "gfx906 HIP prefill scan skipped: slim=%s op=%s num_seqs=%d "
-        "q=%s k=%s hs=%d qh=%d kvh=%d bs=%d qcont=%s kstrides=%s vstrides=%s "
-        "bt=%s btstride1=%d", slim, op_present, num_seqs, q_dtype, k_dtype,
-        head_size, num_query_heads, num_kv_heads, block_size, q_contig,
-        k_strides, v_strides, bt_dtype, bt_stride1)
-    return True
-
-
-def gfx906_decode_segments_capacity() -> int:
-    """Segment-buffer capacity the backend should allocate on this platform."""
-    return GFX906_MAX_DECODE_SEGMENTS if _gfx906_sched_tuning_enabled() else 0
-
-
-@lru_cache(maxsize=4)
-def _log_hip_spec_miss_once(spec: bool, slim: bool, op_present: bool,
-                            num_seqs: int, q_dtype: str, k_dtype: str,
-                            head_size: int, num_query_heads: int,
-                            num_kv_heads: int, block_size: int,
-                            q_contig: bool, k_strides: tuple, v_strides: tuple,
-                            bt_dtype: str, bt_stride1: int) -> bool:
-    logger.info(
-        "gfx906 HIP spec scan skipped: spec=%s slim=%s op=%s num_seqs=%d "
-        "q=%s k=%s hs=%d qh=%d kvh=%d bs=%d qcont=%s kstrides=%s "
-        "vstrides=%s bt=%s btstride1=%d", spec, slim, op_present, num_seqs,
-        q_dtype, k_dtype, head_size, num_query_heads, num_kv_heads,
-        block_size, q_contig, k_strides, v_strides, bt_dtype, bt_stride1)
-    return True
-
-
-def _decode_num_warps(
-    head_size: int, max_seqlen_k: int, num_queries_per_kv: int = 0
-) -> int:
-    # Wide-head decodes used to run 4 warps once the KV scan was long
-    # enough, but on the one-token-per-block shape (the 8-row GQA6-256
-    # blocks from _decode_block_m) the 8x16 tiles cannot feed 4 warps and
-    # the extra warps only add scheduling overhead: 2 warps measure ~1.7x
-    # faster at every context length (116 vs 206us at 4k, 313 vs 530us at
-    # 16k, 1140 vs 2009us at 64k per call through the decode dispatch).
-    # Other wide-head shapes keep the previous 4-warp choice.
-    if (
-        head_size > 128
-        and max_seqlen_k >= 1536
-        and _decode_block_m(head_size, num_queries_per_kv) is None
-    ):
-        return 4
-    return 2
-
-
-def _decode_block_m(head_size: int, num_queries_per_kv: int) -> int | None:
-    # GQA6 with 256-dim heads: one query token spans exactly 6 rows, so an
-    # 8-row block covers a single token without padding a second one.
-    if head_size == 256 and num_queries_per_kv == 6:
-        return 8
-    return None
-
-
-def _prefill_block_m(head_size: int, num_queries_per_kv: int) -> int | None:
-    # GQA6 with 256-dim heads: a 32-row block spans 5 query tokens (30 of 32
-    # rows carry work) and reuses each K/V tile across them, versus only 2
-    # tokens per 16-row block. Sweeps over BLOCK_M/TILE/num_warps/num_stages
-    # at 4k-16k prefill shapes favor 32/32/4/1 uniformly on gfx906.
-    if head_size == 256 and num_queries_per_kv == 6:
-        return 32
-    return None
-
-
-def _num_query_blocks(num_query_tokens: int, num_seqs: int, block_q: int) -> int:
-    # Exact block count for single-sequence batches. For multiple sequences,
-    # retain the mapping gaps expected by find_seq_idx and use the safe
-    # upper bound without realizing query_lens on the CPU.
-    if num_seqs == 1:
-        return (num_query_tokens + block_q - 1) // block_q
-    return num_query_tokens // block_q + num_seqs
-
-
-def _decode_num_segments(
-    max_seqlen_k: int,
-    num_query_blocks: int,
-    num_kv_heads: int,
-    num_queries_per_kv: int,
-) -> int:
-    # Keep short-context decode at 16 segments, but increase split-KV
-    # parallelism on gfx906 once the KV scan is large enough to amortize
-    # the extra reduction work.
-    if max_seqlen_k < 2048:
-        return 16
-
-    base_grid_size = max(num_query_blocks * num_kv_heads, 1)
-    target_grid_size = 1024 if num_queries_per_kv <= 2 else 512
-    if max_seqlen_k >= 8192:
-        target_grid_size = max(target_grid_size, 1024)
-    if max_seqlen_k >= 16384 and num_queries_per_kv == 1:
-        target_grid_size = 2048
-    if max_seqlen_k >= 24576:
-        target_grid_size = 4096 if num_queries_per_kv == 1 else 2048
-
-    segments = (target_grid_size + base_grid_size - 1) // base_grid_size
-    return min(128, max(16, triton.next_power_of_2(segments)))
-
-
-@triton.jit
-def cdiv_fn(x, y):
-    return (x + y - 1) // y
-
-
-@triton.jit
-def apply_softcap(S, x):
-    Sdiv = S / x
-    p1 = tl.exp(Sdiv)
-    p2 = tl.exp(-Sdiv)
-    return x * (p1 - p2) / (p1 + p2)
-
-
-@triton.jit
-def find_seq_idx(
-    query_start_len_ptr,
-    target_idx,
-    num_seqs,
-    BLOCK_Q: tl.constexpr,
-    use_q_block_mode: tl.constexpr,
+def _gfx1201_split_kv_segments(
+    head_size_padded, grid_fill, sliding_window, fp8_query, segments
 ):
-    left: tl.int32 = 0
-    right = num_seqs
-    while left < right:
-        mid = (left + right) // 2
-        val = tl.load(query_start_len_ptr + mid)
-        mid_val = val // BLOCK_Q + mid if use_q_block_mode else val
+    """gfx1201: segments so that requests x KV heads x segments is about 128 (more
+    for small batches; fewer, down to 4, for larger ones with a 16-bit query).
+    Sliding windows < 2048 keep `segments`."""
+    if 0 < sliding_window < 2048:
+        return segments
+    programs = 64 if fp8_query and head_size_padded == 256 else 128
+    while segments < 128 and segments * 2 * grid_fill <= programs:
+        segments *= 2
+    while not fp8_query and segments > 4 and segments * grid_fill > 128:
+        segments //= 2
+    return segments
 
-        if mid_val <= target_idx:
-            left = mid + 1
-        else:
-            right = mid
 
-    return left - 1
+def _gfx1201_split_kv_launch(head_size_padded, sliding_window, fp8_query, segments):
+    """gfx1201 split-KV launch: (TILE_SIZE, num_warps, num_stages) or None. An fp8
+    query needs TILE_SIZE >= 32 (fp8 P @ V dot)."""
+    if fp8_query:
+        if head_size_padded == 64:
+            return 32, 1, 1
+        return (32, 4, 2) if segments > 16 else None
+    if sliding_window == 0 or sliding_window >= 2048:
+        return 16, 2, 1
+    return {64: (32, 1, 1), 128: (16, 1, 1)}.get(head_size_padded)
+
+
+def _gfx1100_split_kv_segments(head_size_padded, grid_fill, sliding_window):
+    """gfx1100: next_pow2(T / (requests x KV heads)) segments, x8 for sliding
+    windows >= 512, at most 128."""
+    target, _ = _GFX1100_3D_CONFIGS[head_size_padded]
+    segments = triton.next_power_of_2(triton.cdiv(target, grid_fill))
+    if sliding_window >= 512:
+        segments *= 8
+    return min(segments, 128)
 
 
 @triton.jit
-def kernel_unified_attention_2d(
-    output_ptr,  # [num_tokens, num_query_heads, head_size]
-    query_ptr,  # [num_tokens, num_query_heads, head_size]
-    key_cache_ptr,  # [num_blks, blk_size, num_kv_heads, head_size]
-    value_cache_ptr,  # [num_blks, blk_size, num_kv_heads, head_size]
-    sink_ptr,  # [num_query_heads]
-    block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
-    seq_lens_ptr,  # [num_seqs]
-    alibi_slopes_ptr,  # [num_query_heads]
-    qq_bias_ptr,  # [num_query_tokens, num_query_tokens]
-    scale,  # float32
-    k_scale,  # float32
-    v_scale,  # float32
-    out_scale,  # float32
-    softcap,  # float32
+def _cast_kv_tile(data, Q, tensor_scale, KV_QUANT_MODE: tl.constexpr):
+    """Cast a loaded KV tile to Q's dtype, dequantizing if needed.
+
+    Modes handled inside the core kernel:
+
+    - `KV_QUANT_MODE == 0` (NONE) and `2` (INT8 per-token-head) and
+      `3` (FP8 per-token-head): plain cast.  Per-token-head modes apply
+      their scales separately on S/P inside the loop.
+    - `KV_QUANT_MODE == 1` (FP8 per-tensor): dequantize using the
+      tensor-wide scale, unless Q is also FP8 and the caller folds the scales
+      into the attention score and output accumulator.
+    """
+    if KV_QUANT_MODE == 1:
+        if Q.dtype.is_fp8():
+            return data.to(Q.dtype)
+        return (data.to(tl.float32) * tl.load(tensor_scale)).to(Q.dtype)
+    return data.to(Q.dtype)
+
+
+# ---------------------------------------------------------------------------
+# Tensor-descriptor (TD) helpers
+#
+# Used when the caller enables ``USE_TD`` (Intel Xe2/Xe3 HW 2D block reads).
+# When ``USE_TD`` is False the helpers are dead-code-eliminated at Triton
+# compile time, leaving the pointer-arithmetic load/store path untouched.
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _load_q_td(
+    query_ptr,
+    q_block_local_len,
+    query_stride_0: tl.int64,
+    query_stride_1: tl.int64,
+    cur_batch_in_all_start_index,
+    q_block_local_idx,
+    kv_head_idx,
+    num_queries_per_kv: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    HEAD_SIZE_PADDED: tl.constexpr,
+):
+    """Load Q via a 2D tensor descriptor.
+
+    Caller guarantees (via the wrapper's `use_td_qo` gate):
+      * `HEAD_SIZE == HEAD_SIZE_PADDED` (head_size is a power of 2),
+      * `num_queries_per_kv` is a power of 2,
+      * the `num_queries_per_kv` heads of the current KV group are
+        contiguous in memory (`query_stride_1 == HEAD_SIZE`, which is
+        the default vLLM query layout).
+
+    Under those preconditions the inner two axes are flattened into one
+    row of size `num_queries_per_kv * HEAD_SIZE` with stride 1, which
+    avoids the non-power-of-2 `block_shape` error from the Triton
+    tensor-descriptor validator.  Returns (BLOCK_M, HEAD_SIZE_PADDED).
+    """
+    q_base = (
+        query_ptr
+        + (cur_batch_in_all_start_index + q_block_local_idx * BLOCK_Q) * query_stride_0
+        + (kv_head_idx * num_queries_per_kv) * query_stride_1
+    )
+    q_desc = tl.make_tensor_descriptor(
+        base=q_base,
+        shape=(q_block_local_len, num_queries_per_kv * HEAD_SIZE),
+        strides=(query_stride_0, 1),
+        block_shape=(BLOCK_Q, num_queries_per_kv * HEAD_SIZE_PADDED),
+    )
+    return q_desc.load([0, 0]).reshape(BLOCK_M, HEAD_SIZE_PADDED)
+
+
+@triton.jit
+def _load_kv_tile_td(
+    cache_ptr,
+    physical_block_idx_scalar,
+    kv_head_idx,
+    offset_in_block,
+    stride_cache_0: tl.int64,
+    stride_cache_1: tl.int64,
+    stride_cache_2: tl.int64,
+    stride_cache_3: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    TILE_SIZE: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    HEAD_SIZE_PADDED: tl.constexpr,
+):
+    """Load a KV cache tile via tensor descriptor.
+
+    Returns shape (TILE_SIZE, HEAD_SIZE_PADDED). Caller transposes for K.
+    Tensor descriptors zero-pad reads beyond the shape boundary, so
+    `HEAD_SIZE_PADDED > HEAD_SIZE` is handled correctly.
+    """
+    base = (
+        cache_ptr
+        + physical_block_idx_scalar * stride_cache_0
+        + kv_head_idx * stride_cache_2
+    )
+    desc = tl.make_tensor_descriptor(
+        base=base,
+        shape=(BLOCK_SIZE, HEAD_SIZE),
+        strides=(stride_cache_1, stride_cache_3),
+        block_shape=(TILE_SIZE, HEAD_SIZE_PADDED),
+    )
+    return desc.load([offset_in_block, 0])
+
+
+@triton.jit
+def _store_output_td(
+    base_ptr,
+    acc,
+    q_block_local_len,
+    stride_token: tl.int64,
+    stride_head: tl.int64,
+    num_queries_per_kv: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    HEAD_SIZE_PADDED: tl.constexpr,
+):
+    """Store an output tile via a tensor descriptor.
+
+    The 2D and 3D epilogues differ only in `base_ptr` and the
+    `(stride_token, stride_head)` pair: 2D writes directly to the
+    flat output buffer, 3D writes to a single per-segment slice of
+    `segm_output_ptr`.  Descriptor shape / block_shape / reshape
+    are the same in both modes, so share one helper.
+    """
+    acc = acc.to(base_ptr.dtype.element_ty)
+    output_desc = tl.make_tensor_descriptor(
+        base=base_ptr,
+        shape=(q_block_local_len, num_queries_per_kv, HEAD_SIZE),
+        strides=(stride_token, stride_head, 1),
+        block_shape=(BLOCK_Q, num_queries_per_kv, HEAD_SIZE_PADDED),
+    )
+    output_desc.store(
+        [0, 0, 0],
+        acc.reshape(BLOCK_Q, num_queries_per_kv, HEAD_SIZE_PADDED),
+    )
+
+
+@triton.jit
+def kernel_unified_attention(
+    # Output destination for the 2D path.  In 3D mode per-segment partials
+    # go to the ``segm_*`` tensors (see bottom of signature) and
+    # ``output_ptr`` is unused (callers may pass any non-null pointer).
+    output_ptr,
+    # Inputs
+    query_ptr,
+    key_cache_ptr,
+    value_cache_ptr,
+    sink_ptr,
+    block_tables_ptr,
+    seq_lens_ptr,
+    alibi_slopes_ptr,
+    qq_bias_ptr,
+    # Scalars
+    scale,
+    q_scale,
+    k_scale,
+    v_scale,
+    out_scale,
+    softcap,
     num_query_heads: tl.constexpr,  # int
     num_queries_per_kv: tl.constexpr,  # int
     block_table_stride: tl.int64,  # int
@@ -393,9 +332,15 @@ def kernel_unified_attention_2d(
     USE_SOFTCAP: tl.constexpr,  # bool
     USE_SINKS: tl.constexpr,  # bool
     SLIDING_WINDOW: tl.constexpr,  # int
+    USE_CAUSAL: tl.constexpr,  # bool
+    USE_PER_SEQ_CAUSAL: tl.constexpr,  # bool
+    per_seq_causal_ptr,  # [num_seqs] int32, or None
     USE_MM_PREFIX: tl.constexpr,  # bool
     MAX_MM_RANGES: tl.constexpr,  # int
-    mm_prefix_range_ptr,  # [num_seqs] - prefix length for each sequence
+    mm_prefix_range_ptr,
+    rswa_prefix_lens_ptr,
+    R_SWA_WINDOW: tl.constexpr,  # int
+    USE_R_SWA: tl.constexpr,  # bool
     stride_k_cache_0: tl.int64,  # int
     stride_k_cache_1: tl.int64,  # int
     stride_k_cache_2: tl.int64,  # int
@@ -404,965 +349,491 @@ def kernel_unified_attention_2d(
     stride_v_cache_1: tl.int64,  # int
     stride_v_cache_2: tl.int64,  # int
     stride_v_cache_3: tl.constexpr,  # int
-    query_start_len_ptr,  # [num_seqs+1]
-    BLOCK_Q: tl.constexpr,  # int
+    query_start_len_ptr,
+    BLOCK_Q: tl.constexpr,
     num_seqs: tl.int32,
-    BLOCK_M: tl.constexpr,  # int
-    USE_FP8: tl.constexpr,  # bool
+    BLOCK_M: tl.constexpr,
+    NUM_SEGMENTS_PER_SEQ: tl.constexpr,
+    USE_FP8: tl.constexpr,
+    # Toggles 2D vs 3D layout.  The 2D path runs the full sequence in one
+    # tile loop and writes to ``output_ptr``.  The 3D path scopes the loop
+    # to ``[segm_idx, segm_idx+1) × tiles_per_segment`` and writes
+    # per-segment partials, finalized by ``reduce_segments``.
+    IS_3D: tl.constexpr,
+    # Parameters below default to None so Triton can skip materialising them
+    # on call sites where the corresponding constexpr branch is dead.
+    # Credit: @quinnlp identified this as a perf regression source in
+    # intel/intel-xpu-backend-for-triton#6758 (review comment r3204641104).
+    # Per-segment outputs: used in 3D mode; unused in 2D (IS_3D=False).
+    segm_output_ptr=None,
+    segm_max_ptr=None,
+    segm_expsum_ptr=None,
+    # Per-(token, head) scale caches: used iff KV_QUANT_MODE in {2, 3}.
+    k_scale_cache_ptr=None,
+    v_scale_cache_ptr=None,
+    # ``tl.int64`` cannot be combined with a ``None`` default — Triton's JIT
+    # rejects ``Optional[tl.int64]`` / ``tl.int64 | None`` at trace time, and
+    # plain ``tl.int64 = None`` raises ``TypeError: 'NoneType' object cannot
+    # be interpreted as an integer`` when callers omit these arguments.
+    # ``int | None`` is the only annotation that lets the wrapper pass
+    # ``None`` here so Triton can skip materialising the strides when the
+    # ``USE_PER_TOKEN_HEAD_SCALES`` branch is dead.
+    stride_ks_blk: int | None = None,
+    stride_ks_slot: int | None = None,
+    stride_ks_head: int | None = None,
+    stride_vs_blk: int | None = None,
+    stride_vs_slot: int | None = None,
+    stride_vs_head: int | None = None,
+    # KV cache quantization mode handled inside this kernel via constexpr
+    # branches: NONE (0), FP8_PER_TENSOR (1), INT8_PER_TOKEN_HEAD (2),
+    # FP8_PER_TOKEN_HEAD (3). Sub-byte INT4 (4) uses its own
+    # int4_per_token_head kernel, not this one.
+    KV_QUANT_MODE: tl.constexpr = 0,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
+    # Chunked / block-local attention.  ``CHUNK_LOOKBACK >= 0`` enables
+    # chunked masking (used by Gemma3 block-local layers); takes precedence
+    # over ``SLIDING_WINDOW`` inside the helpers.  ``-1`` disables.
+    CHUNK_LOOKBACK: tl.constexpr = -1,
+    CHUNK_SIZE: tl.constexpr = -1,
+    # Tensor-descriptor load/store for HW 2D block reads on Intel Xe2/Xe3.
+    # ``USE_TD`` gates KV tile loads; ``USE_TD_QO`` separately gates Q/output
+    # (see ``unified_attention`` wrapper for the gating rules).
+    USE_TD: tl.constexpr = False,
+    USE_TD_QO: tl.constexpr = False,
+    Q_IS_FP8: tl.constexpr = False,
+    # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window
+    # instead of letting them override it. Default False preserves the
+    # original (causal AND SW) OR mm_prefix behavior for all other models.
+    MM_PREFIX_CLAMP_SW: tl.constexpr = False,
+    # 3D only: split the sliding window's tiles, not the whole sequence, into
+    # segments so every segment does useful work once seq_len exceeds the
+    # window. Enabled by the launcher for plain causal sliding windows only;
+    # ``reduce_segments`` must be launched with the same value.
+    WINDOW_SEGMENTS: tl.constexpr = False,
+    # Per-token-head K/V alignment and offset of V from K (kv_tile_alignment).
+    v_cache_delta: tl.int64 = 0,
+    K_ALIGN: tl.constexpr = 1,
+    V_ALIGN: tl.constexpr = 1,
 ):
+    # Strides as visible multiples of the alignment found by kv_tile_alignment,
+    # and V addressed from K, let the K/V tile loads compile to vector loads.
+    if K_ALIGN > 1:
+        stride_k_cache_0 = stride_k_cache_0 // K_ALIGN * K_ALIGN
+        stride_k_cache_1 = stride_k_cache_1 // K_ALIGN * K_ALIGN
+        stride_k_cache_2 = stride_k_cache_2 // K_ALIGN * K_ALIGN
+    if V_ALIGN > 1:
+        value_cache_ptr = key_cache_ptr + v_cache_delta // V_ALIGN * V_ALIGN
+        stride_v_cache_0 = stride_v_cache_0 // V_ALIGN * V_ALIGN
+        stride_v_cache_1 = stride_v_cache_1 // V_ALIGN * V_ALIGN
+        stride_v_cache_2 = stride_v_cache_2 // V_ALIGN * V_ALIGN
+
+    # Per-(token, head) scale caches: used iff KV_QUANT_MODE in {2, 3}.
+    USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = (KV_QUANT_MODE >= 2) and (
+        KV_QUANT_MODE <= 3
+    )
+    USE_FP8_Q_DESCALE: tl.constexpr = KV_QUANT_MODE == 1 and Q_IS_FP8
+
+    if USE_TD:
+        tl.static_assert(
+            BLOCK_SIZE % TILE_SIZE == 0,
+            "USE_TD requires BLOCK_SIZE to be a multiple of TILE_SIZE",
+        )
+
     q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
-
-    seq_idx = find_seq_idx(
-        query_start_len_ptr, q_block_global_idx, num_seqs, BLOCK_Q, True
-    )
-
-    q_block_start_idx = tl.load(query_start_len_ptr + seq_idx) // BLOCK_Q + seq_idx
-
-    q_block_local_idx = q_block_global_idx - q_block_start_idx
-
-    cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx)
-    cur_batch_in_all_stop_index = tl.load(query_start_len_ptr + seq_idx + 1)
-
-    cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
-
-    if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
-        return
-
-    offs_m = tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, HEAD_SIZE_PADDED)
-    offs_t = tl.arange(0, TILE_SIZE)
-    query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
-
-    query_offset_0 = cur_batch_in_all_start_index + query_pos
-    query_offset_1 = kv_head_idx * num_queries_per_kv + offs_m % num_queries_per_kv
-    query_offset = (
-        query_offset_0[:, None] * query_stride_0
-        + query_offset_1[:, None] * query_stride_1
-        + offs_d[None, :]
-    )
-
-    dim_mask = tl.where(offs_d < HEAD_SIZE, 1, 0).to(tl.int1)
-    query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
-    query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
-
-    # Q : (BLOCK_M, HEAD_SIZE_PADDED)
-    Q = tl.load(
-        query_ptr + query_offset,
-        mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
-        other=0.0,
-    )
-
-    block_table_offset = seq_idx * block_table_stride
-
-    if not USE_SINKS:
-        M = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
-    else:
-        M = tl.load(
-            sink_ptr + query_offset_1,
-            mask=query_mask_1,
-            other=float("-inf"),
-        ).to(dtype=tl.float32)
-
-    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
-    acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)
-
-    # sequence len for this particular sequence
-    seq_len = tl.load(seq_lens_ptr + seq_idx)
-
-    # context length for this particular sequences
-    context_len = seq_len - cur_batch_query_len
-
-    # alibi slope for this head
-    if USE_ALIBI_SLOPES:
-        alibi_slope = tl.load(
-            alibi_slopes_ptr + query_offset_1, mask=query_mask_1, other=0.0
-        )
-
-    # query-query attention bias
-    if USE_QQ_BIAS:
-        qq_bias_row_ptrs = (
-            qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
-        )  # shape: [BLOCK_M]
-
-    # compute the length of the longest sequence prefix spanned by any
-    # query token in the current q_block (q_block_local_idx)
-    max_seq_prefix_len = (
-        context_len
-        + q_block_local_idx * BLOCK_Q
-        + (BLOCK_M - 1) // num_queries_per_kv
-        + 1
-    )
-
-    if USE_MM_PREFIX:
-        # image bidirectional attention ranges require a full range
-        # including q_block padding to make sure doc mask is correct
-        max_seq_prefix_len = tl.maximum(max_seq_prefix_len, seq_len)
-    else:
-        # adjust for potential padding in the last q_block by considering the
-        # actual sequence length
-        max_seq_prefix_len = tl.minimum(max_seq_prefix_len, seq_len)
-
-    # calculate the number of tiles that need to be processed to
-    # cover the longest sequence prefix (due to causal masking, tiles beyond
-    # this prefix can be skipped)
-    num_tiles = cdiv_fn(max_seq_prefix_len, TILE_SIZE)
-
-    # ---- Sliding-window tile pruning --------------------
-    # Default: keep previous global behavior
-    tile_start = 0
-    tile_end = num_tiles
-    # TODO(Isotr0py): sliding window pruning with image bidirectional mask
-    if SLIDING_WINDOW > 0 and not USE_MM_PREFIX:
-        # Query rows covered by this Q-block
-        qpos_lo = q_block_local_idx * BLOCK_Q
-        qpos_hi = tl.minimum(
-            qpos_lo + (BLOCK_M - 1) // num_queries_per_kv,
-            cur_batch_query_len - 1,
-        )
-        # For sliding window, each query position q can only attend to
-        # keys in the range [q_abs - SLIDING_WINDOW + 1, q_abs]
-        # where q_abs = context_len + q
-        # The union of allowed key positions for this Q-block is:
-        # [context_len + qpos_lo - SLIDING_WINDOW + 1, context_len + qpos_hi]
-        first_allowed_key = context_len + qpos_lo - SLIDING_WINDOW + 1
-        last_allowed_key = context_len + qpos_hi
-        # Convert to tile indices and clamp
-        tile_start = tl.maximum(0, first_allowed_key // TILE_SIZE)
-        tile_end = tl.minimum((last_allowed_key // TILE_SIZE) + 1, num_tiles)
-
-    # iterate through tiles (now limited to the sliding window range)
-    for j in range(tile_start, tile_end):
-        seq_offset = j * TILE_SIZE + offs_t
-        tile_mask = seq_offset < max_seq_prefix_len
-
-        physical_block_idx = tl.load(
-            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
-        ).to(tl.int64)
-
-        v_offset = (
-            physical_block_idx[:, None] * stride_v_cache_0
-            + kv_head_idx * stride_v_cache_2
-            + offs_d[None, :] * stride_v_cache_3
-            + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
-        )
-
-        k_offset = (
-            physical_block_idx[None, :] * stride_k_cache_0
-            + kv_head_idx * stride_k_cache_2
-            + offs_d[:, None] * stride_k_cache_3
-            + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
-        )
-
-        # K : (HEAD_SIZE, TILE_SIZE)
-        K_load = tl.load(
-            key_cache_ptr + k_offset,
-            mask=dim_mask[:, None] & tile_mask[None, :],
-            other=0.0,
-        )
-
-        if K_load.dtype.is_fp8():
-            if Q.dtype.is_fp8():
-                K = K_load
-            else:
-                K = (K_load.to(tl.float32) * tl.load(k_scale)).to(Q.dtype)
-        else:
-            K = K_load
-
-        # V : (TILE_SIZE, HEAD_SIZE)
-        V_load = tl.load(
-            value_cache_ptr + v_offset,
-            mask=dim_mask[None, :] & tile_mask[:, None],
-            other=0.0,
-        )
-
-        if V_load.dtype.is_fp8():
-            if Q.dtype.is_fp8():
-                V = V_load
-            else:
-                V = (V_load.to(tl.float32) * tl.load(v_scale)).to(Q.dtype)
-        else:
-            V = V_load
-
-        # Compute attention mask: causal by default (key <= query)
-        query_abs_pos = context_len + query_pos[:, None]
-        seq_mask = seq_offset[None, :] <= query_abs_pos
-
-        # Apply sliding window to base mask BEFORE mm_prefix OR.
-        # Order must match FlexAttention: (causal AND sliding_window) OR mm_prefix
-        if SLIDING_WINDOW > 0:
-            seq_mask = seq_mask & ((query_abs_pos - seq_offset) < SLIDING_WINDOW)
-
-        # PrefixLM: extend mask with bidirectional ranges for multimodal tokens.
-        # Applied AFTER sliding window so mm_prefix ranges override SW restriction.
-        if USE_MM_PREFIX:
-            for i in range(MAX_MM_RANGES):
-                range_start = tl.load(
-                    mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2
-                )
-                range_end = tl.load(
-                    mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2 + 1
-                )
-
-                is_valid = range_start < range_end
-                q_in_range = (
-                    (query_abs_pos >= range_start)
-                    & (query_abs_pos <= range_end)
-                    & is_valid
-                )
-                k_in_range = (
-                    (seq_offset[None, :] >= range_start)
-                    & (seq_offset[None, :] <= range_end)
-                    & is_valid
-                )
-                seq_mask |= q_in_range & k_in_range
-
-        # S : (BLOCK_M, TILE_SIZE)
-        S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
-
-        S += scale * tl.dot(Q, K)
-
-        if USE_SOFTCAP:
-            S = apply_softcap(S, softcap)
-
-        S = tl.where(
-            query_mask_1[:, None] & query_mask_0[:, None] & seq_mask, S, float("-inf")
-        )
-
-        if USE_ALIBI_SLOPES:
-            if USE_ALIBI_SQRT:
-                relative_pos = seq_offset - (context_len + query_pos[:, None])
-                alibi_offset = tl.where(
-                    relative_pos <= 0,
-                    -tl.sqrt((-relative_pos).to(tl.float32)),
-                    0.0,
-                )
-            else:
-                alibi_offset = seq_offset - context_len
-            S += alibi_slope[:, None] * alibi_offset
-
-        if USE_QQ_BIAS:
-            # compute key positions relative to query section
-            key_rel_pos = seq_offset - context_len  # shape: [BLOCK_SIZE]
-            # load bias only for keys that correspond to queries
-            is_query_key = key_rel_pos >= 0 and key_rel_pos < qq_bias_stride_0
-            qq_bias = tl.load(
-                qq_bias_row_ptrs + key_rel_pos[None, :],
-                mask=is_query_key[None, :],  # avoid OOB for context keys
-                other=0.0,
-            )
-            S += qq_bias
-
-        # compute running maximum
-        # m_j : (BLOCK_M,)
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-
-        # For sliding window there's a chance the max is -inf due to masking of
-        # the entire row. In this case we need to set m_j 0 to avoid NaN
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-
-        # P : (BLOCK_M, TILE_SIZE)
-        P = tl.exp(S - m_j[:, None])
-
-        # l_j : (BLOCK_M,)
-        l_j = tl.sum(P, axis=1)
-
-        # alpha : (BLOCK_M, )
-        alpha = tl.exp(M - m_j)
-
-        # acc : (BLOCK_M, HEAD_SIZE_PADDED)
-        acc = acc * alpha[:, None]
-
-        # update constants
-        L = L * alpha + l_j
-        M = m_j
-
-        if SLIDING_WINDOW:
-            qpos_lo = q_block_local_idx * BLOCK_Q
-            V = tl.where(
-                (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW, V, 0.0
-            )
-
-        # acc : (BLOCK_M, HEAD_SIZE_PADDED)
-        # Keep softmax weights representable when the P @ V dot uses FP8
-        # tensor cores. Undo the power-of-two scale after the dot.
-        if V.dtype == tl.float8e4nv:
-            p_scale = 256.0
-        elif V.dtype.is_fp8():
-            p_scale = 128.0
-        else:
-            p_scale = 1.0
-        acc += tl.dot((P * p_scale).to(V.dtype), V) / p_scale
-
-    # epilogue
-    acc = acc / L[:, None]
-    if USE_FP8:
-        acc = acc * tl.load(out_scale)
-        acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
-
-    output_offset = (
-        query_offset_0[:, None] * output_stride_0
-        + query_offset_1[:, None] * output_stride_1
-        + offs_d[None, :]
-    )
-
-    tl.store(
-        output_ptr + output_offset,
-        acc,
-        mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
-    )
-
-
-@triton.jit
-def kernel_unified_attention_3d(
-    segm_output_ptr,
-    # [num_tokens, num_query_heads, num_segments, head_size_padded]
-    segm_max_ptr,  # [num_tokens, num_query_heads, num_segments]
-    segm_expsum_ptr,  # [num_tokens, num_query_heads, num_segments]
-    query_ptr,  # [num_tokens, num_query_heads, head_size]
-    key_cache_ptr,  # [num_blks, num_kv_heads, head_size // x, blk_size, x]
-    value_cache_ptr,  # [num_blks, num_kv_heads, head_size, blk_size]
-    sink_ptr,  # [num_query_heads]
-    block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
-    seq_lens_ptr,  # [num_seqs]
-    alibi_slopes_ptr,  # [num_query_heads]
-    qq_bias_ptr,  # [num_query_tokens, num_query_tokens]
-    scale,  # float32
-    k_scale,  # float32
-    v_scale,  # float32
-    softcap,  # float32
-    num_query_heads: tl.constexpr,  # int
-    num_queries_per_kv: tl.constexpr,  # int
-    block_table_stride: tl.int64,  # int
-    query_stride_0: tl.int64,  # int
-    query_stride_1: tl.int64,  # int, should be equal to head_size
-    qq_bias_stride_0: tl.int64,  # int
-    BLOCK_SIZE: tl.constexpr,  # int
-    TILE_SIZE: tl.constexpr,  # int, must be power of 2
-    HEAD_SIZE: tl.constexpr,  # int
-    HEAD_SIZE_PADDED: tl.constexpr,  # int, must be power of 2
-    USE_ALIBI_SLOPES: tl.constexpr,  # bool
-    USE_ALIBI_SQRT: tl.constexpr,  # bool
-    USE_QQ_BIAS: tl.constexpr,  # bool
-    USE_SOFTCAP: tl.constexpr,  # bool
-    USE_SINKS: tl.constexpr,  # bool
-    SLIDING_WINDOW: tl.constexpr,  # int
-    stride_k_cache_0: tl.int64,  # int
-    stride_k_cache_1: tl.int64,  # int
-    stride_k_cache_2: tl.int64,  # int
-    stride_k_cache_3: tl.constexpr,  # int
-    stride_v_cache_0: tl.int64,  # int
-    stride_v_cache_1: tl.int64,  # int
-    stride_v_cache_2: tl.int64,  # int
-    stride_v_cache_3: tl.constexpr,  # int
-    query_start_len_ptr,  # [num_seqs+1]
-    BLOCK_Q: tl.constexpr,  # int
-    num_seqs: tl.int32,
-    BLOCK_M: tl.constexpr,  # int
-    NUM_SEGMENTS_PER_SEQ: tl.constexpr,  # int
-    USE_MM_PREFIX: tl.constexpr,  # bool
-    MAX_MM_RANGES: tl.constexpr,  # int
-    mm_prefix_range_ptr,  # [num_seqs] - prefix length for each sequence
-):
-    q_block_global_idx = tl.program_id(0)
-    kv_head_idx = tl.program_id(1)
-    segm_idx = tl.program_id(2)
-
-    seq_idx = find_seq_idx(
-        query_start_len_ptr, q_block_global_idx, num_seqs, BLOCK_Q, True
-    )
-
-    q_block_start_idx = tl.load(query_start_len_ptr + seq_idx) // BLOCK_Q + seq_idx
-
-    q_block_local_idx = q_block_global_idx - q_block_start_idx
-
-    cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx)
-    cur_batch_in_all_stop_index = tl.load(query_start_len_ptr + seq_idx + 1)
-
-    cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
-
-    if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
-        return
-
-    # sequence len for this particular sequence
-    seq_len = tl.load(seq_lens_ptr + seq_idx)
-
-    # number of segments for this particular sequence
-    num_segments = NUM_SEGMENTS_PER_SEQ
-    tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
-
-    if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
-        return
-
-    offs_m = tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, HEAD_SIZE_PADDED)
-    offs_t = tl.arange(0, TILE_SIZE)
-    query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
-
-    query_offset_0 = cur_batch_in_all_start_index + query_pos
-    query_offset_1 = kv_head_idx * num_queries_per_kv + offs_m % num_queries_per_kv
-    query_offset = (
-        query_offset_0[:, None] * query_stride_0
-        + query_offset_1[:, None] * query_stride_1
-        + offs_d[None, :]
-    )
-
-    dim_mask = tl.where(offs_d < HEAD_SIZE, 1, 0).to(tl.int1)
-    query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
-    query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
-
-    # Q : (BLOCK_M, HEAD_SIZE_PADDED)
-    Q = tl.load(
-        query_ptr + query_offset,
-        mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
-        other=0.0,
-    )
-
-    block_table_offset = seq_idx * block_table_stride
-
-    if USE_SINKS:
-        if segm_idx == 0:
-            M = tl.load(
-                sink_ptr + query_offset_1,
-                mask=query_mask_1,
-                other=float("-inf"),
-            ).to(dtype=tl.float32)
-        else:
-            M = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
-    else:
-        M = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
-
-    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
-    acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)
-
-    # context length for this particular sequences
-    context_len = seq_len - cur_batch_query_len
-
-    # alibi slope for this head
-    if USE_ALIBI_SLOPES:
-        alibi_slope = tl.load(
-            alibi_slopes_ptr + query_offset_1, mask=query_mask_1, other=0.0
-        )
-
-    # query-query attention bias
-    if USE_QQ_BIAS:
-        qq_bias_row_ptrs = (
-            qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
-        )  # shape: [BLOCK_M]
-
-    # compute the length of the longest sequence prefix spanned by any
-    # query token in the current q_block (q_block_local_idx)
-    max_seq_prefix_len = (
-        context_len
-        + q_block_local_idx * BLOCK_Q
-        + (BLOCK_M - 1) // num_queries_per_kv
-        + 1
-    )
-
-    # adjust for potential padding in the last q_block by considering the
-    # actual sequence length
-    max_seq_prefix_len = tl.minimum(max_seq_prefix_len, seq_len)
-
-    # calculate the number of tiles that need to be processed to
-    # cover the longest sequence prefix (due to causal masking, tiles beyond
-    # this prefix can be skipped)
-    num_tiles = cdiv_fn(max_seq_prefix_len, TILE_SIZE)
-
-    # ---- Sliding-window tile pruning --------------------
-    # Default: keep previous global behavior
-    tile_start = 0
-    tile_end = num_tiles
-    # TODO(Isotr0py): sliding window pruning with image bidirectional mask
-    if SLIDING_WINDOW > 0 and not USE_MM_PREFIX:
-        # Query rows covered by this Q-block
-        qpos_lo = q_block_local_idx * BLOCK_Q
-        qpos_hi = tl.minimum(
-            qpos_lo + (BLOCK_M - 1) // num_queries_per_kv,
-            cur_batch_query_len - 1,
-        )
-        # For sliding window, each query position q can only attend to
-        # keys in the range [q_abs - SLIDING_WINDOW + 1, q_abs]
-        # where q_abs = context_len + q
-        # The union of allowed key positions for this Q-block is:
-        # [context_len + qpos_lo - SLIDING_WINDOW + 1, context_len + qpos_hi]
-        first_allowed_key = context_len + qpos_lo - SLIDING_WINDOW + 1
-        last_allowed_key = context_len + qpos_hi
-        # Convert to tile indices and clamp
-        tile_start = tl.maximum(0, first_allowed_key // TILE_SIZE)
-        tile_end = tl.minimum((last_allowed_key // TILE_SIZE) + 1, num_tiles)
-
-    # iterate through tiles (now limited to the sliding window range)
-    for j in range(
-        max(segm_idx * tiles_per_segment, tile_start),
-        min((segm_idx + 1) * tiles_per_segment, tile_end),
-    ):
-        seq_offset = j * TILE_SIZE + offs_t
-        tile_mask = seq_offset < max_seq_prefix_len
-
-        physical_block_idx = tl.load(
-            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
-        ).to(tl.int64)
-
-        v_offset = (
-            physical_block_idx[:, None] * stride_v_cache_0
-            + kv_head_idx * stride_v_cache_2
-            + offs_d[None, :] * stride_v_cache_3
-            + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
-        )
-
-        k_offset = (
-            physical_block_idx[None, :] * stride_k_cache_0
-            + kv_head_idx * stride_k_cache_2
-            + offs_d[:, None] * stride_k_cache_3
-            + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
-        )
-
-        # K : (HEAD_SIZE, TILE_SIZE)
-        K_load = tl.load(
-            key_cache_ptr + k_offset,
-            mask=dim_mask[:, None] & tile_mask[None, :],
-            other=0.0,
-        )
-
-        if K_load.dtype.is_fp8():
-            if Q.dtype.is_fp8():
-                K = K_load
-            else:
-                K = (K_load.to(tl.float32) * tl.load(k_scale)).to(Q.dtype)
-        else:
-            K = K_load
-
-        # V : (TILE_SIZE, HEAD_SIZE)
-        V_load = tl.load(
-            value_cache_ptr + v_offset,
-            mask=dim_mask[None, :] & tile_mask[:, None],
-            other=0.0,
-        )
-
-        if V_load.dtype.is_fp8():
-            if Q.dtype.is_fp8():
-                V = V_load
-            else:
-                V = (V_load.to(tl.float32) * tl.load(v_scale)).to(Q.dtype)
-        else:
-            V = V_load
-
-        # Compute attention mask: causal by default (key <= query)
-        query_abs_pos = context_len + query_pos[:, None]
-        seq_mask = seq_offset[None, :] <= query_abs_pos
-
-        # Apply sliding window to base mask BEFORE mm_prefix OR.
-        # Order must match FlexAttention: (causal AND sliding_window) OR mm_prefix
-        if SLIDING_WINDOW > 0:
-            seq_mask = seq_mask & ((query_abs_pos - seq_offset) < SLIDING_WINDOW)
-
-        # PrefixLM: extend mask with bidirectional ranges for multimodal tokens.
-        # Applied AFTER sliding window so mm_prefix ranges override SW restriction.
-        if USE_MM_PREFIX:
-            for i in range(MAX_MM_RANGES):
-                range_start = tl.load(
-                    mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2
-                )
-                range_end = tl.load(
-                    mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2 + 1
-                )
-
-                is_valid = range_start < range_end
-                q_in_range = (
-                    (query_abs_pos >= range_start)
-                    & (query_abs_pos <= range_end)
-                    & is_valid
-                )
-                k_in_range = (
-                    (seq_offset[None, :] >= range_start)
-                    & (seq_offset[None, :] <= range_end)
-                    & is_valid
-                )
-                seq_mask |= q_in_range & k_in_range
-
-        # S : (BLOCK_M, TILE_SIZE)
-        S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
-        S += scale * tl.dot(Q, K)
-
-        if USE_SOFTCAP:
-            S = apply_softcap(S, softcap)
-
-        S = tl.where(
-            query_mask_1[:, None] & query_mask_0[:, None] & seq_mask, S, float("-inf")
-        )
-
-        if USE_ALIBI_SLOPES:
-            if USE_ALIBI_SQRT:
-                relative_pos = seq_offset - (context_len + query_pos[:, None])
-                alibi_offset = tl.where(
-                    relative_pos <= 0,
-                    -tl.sqrt((-relative_pos).to(tl.float32)),
-                    0.0,
-                )
-            else:
-                alibi_offset = seq_offset - context_len
-            S += alibi_slope[:, None] * alibi_offset
-
-        if USE_QQ_BIAS:
-            # compute key positions relative to query section
-            key_rel_pos = seq_offset - context_len  # shape: [BLOCK_SIZE]
-            # load bias only for keys that correspond to queries
-            is_query_key = key_rel_pos >= 0 and key_rel_pos < qq_bias_stride_0
-            qq_bias = tl.load(
-                qq_bias_row_ptrs + key_rel_pos[None, :],
-                mask=is_query_key[None, :],  # avoid OOB for context keys
-                other=0.0,
-            )
-            S += qq_bias
-
-        # compute running maximum
-        # m_j : (BLOCK_M,)
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-
-        # For sliding window there's a chance the max is -inf due to masking of
-        # the entire row. In this case we need to set m_j 0 to avoid NaN
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-
-        # P : (BLOCK_M, TILE_SIZE,)
-        P = tl.exp(S - m_j[:, None])
-
-        # l_j : (BLOCK_M,)
-        l_j = tl.sum(P, axis=1)
-
-        # alpha : (BLOCK_M, )
-        alpha = tl.exp(M - m_j)
-
-        # acc : (BLOCK_M, HEAD_SIZE_PADDED)
-        acc = acc * alpha[:, None]
-
-        # update constants
-        L = L * alpha + l_j
-        M = m_j
-
-        if SLIDING_WINDOW:
-            qpos_lo = q_block_local_idx * BLOCK_Q
-            V = tl.where(
-                (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW, V, 0.0
-            )
-
-        # acc : (BLOCK_M, HEAD_SIZE_PADDED)
-        # Keep softmax weights representable when the P @ V dot uses FP8
-        # tensor cores. Undo the power-of-two scale after the dot.
-        if V.dtype == tl.float8e4nv:
-            p_scale = 256.0
-        elif V.dtype.is_fp8():
-            p_scale = 128.0
-        else:
-            p_scale = 1.0
-        acc += tl.dot((P * p_scale).to(V.dtype), V) / p_scale
-
-    segm_output_offset = (
-        query_offset_0[:, None].to(tl.int64)
-        * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
-        + query_offset_1[:, None] * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
-        + segm_idx * HEAD_SIZE_PADDED
-        + tl.arange(0, HEAD_SIZE_PADDED)[None, :]
-    )
-    tl.store(
-        segm_output_ptr + segm_output_offset,
-        acc,
-        mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
-    )
-    segm_offset = (
-        query_offset_0.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
-        + query_offset_1 * NUM_SEGMENTS_PER_SEQ
-        + segm_idx
-    )
-    tl.store(segm_max_ptr + segm_offset, M, mask=query_mask_0 & query_mask_1)
-    tl.store(segm_expsum_ptr + segm_offset, L, mask=query_mask_0 & query_mask_1)
-
-
-@triton.jit
-def kernel_unified_attention_3d_slim(
-    segm_output_ptr,  # [num_tokens, num_query_heads, num_segments, head_size] fp32
-    segm_max_ptr,  # [num_tokens, num_query_heads, num_segments]
-    segm_expsum_ptr,  # [num_tokens, num_query_heads, num_segments]
-    query_ptr,  # [num_tokens, num_query_heads, head_size]
-    key_cache_ptr,  # [num_blks, num_kv_heads, head_size//x, blk_size, x]
-    value_cache_ptr,  # [num_blks, num_kv_heads, head_size, blk_size]
-    block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
-    seq_lens_ptr,  # [num_seqs]
-    query_start_len_ptr,  # [num_seqs+1]
-    scale,  # float32
-    num_query_heads: tl.constexpr,  # int
-    num_queries_per_kv: tl.constexpr,  # int
-    block_table_stride: tl.int64,  # int
-    query_stride_0: tl.int64,  # int
-    query_stride_1: tl.int64,  # int, should be equal to head_size
-    stride_k_cache_0: tl.int64,  # int
-    stride_k_cache_1: tl.int64,  # int
-    stride_k_cache_2: tl.int64,  # int
-    stride_k_cache_3: tl.constexpr,  # int (== 1 on the gated shape)
-    stride_v_cache_0: tl.int64,  # int
-    stride_v_cache_1: tl.int64,  # int
-    stride_v_cache_2: tl.int64,  # int
-    stride_v_cache_3: tl.constexpr,  # int (== 1 on the gated shape)
-    BLOCK_SIZE: tl.constexpr,  # int
-    TILE_SIZE: tl.constexpr,  # int, must be power of 2
-    HEAD_SIZE: tl.constexpr,  # int, power of 2 (== padded; gate guarantees)
-    BLOCK_Q: tl.constexpr,  # int
-    num_seqs,  # int
-    BLOCK_M: tl.constexpr,  # int
-    NUM_SEGMENTS_PER_SEQ: tl.constexpr,  # int
-    OFFSETS_I32: tl.constexpr,  # bool: cache offsets computed in int32
-    SCALAR_PHYS: tl.constexpr,  # bool: tile never straddles a page
-):
-    # Specialized plain-causal prefill variant of kernel_unified_attention_3d.
-    # The launcher gates it to shapes where every feature branch of the
-    # generic kernel is compile-time dead, and verifies bitwise-identical
-    # outputs against it.
-    q_block_global_idx = tl.program_id(0)
-    kv_head_idx = tl.program_id(1)
-    segm_idx = tl.program_id(2)
-
-    seq_idx = find_seq_idx(
-        query_start_len_ptr, q_block_global_idx, num_seqs, BLOCK_Q, True
-    )
-
-    q_block_start_idx = tl.load(query_start_len_ptr + seq_idx) // BLOCK_Q + seq_idx
-    q_block_local_idx = q_block_global_idx - q_block_start_idx
-
-    cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx)
-    cur_batch_in_all_stop_index = tl.load(query_start_len_ptr + seq_idx + 1)
-    cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
-
-    if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
-        return
-
-    seq_len = tl.load(seq_lens_ptr + seq_idx)
-
-    num_segments = NUM_SEGMENTS_PER_SEQ
-    tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
-
-    if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
-        return
-
-    offs_m = tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, HEAD_SIZE)
-    offs_t = tl.arange(0, TILE_SIZE)
-    query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
-
-    query_offset_0 = cur_batch_in_all_start_index + query_pos
-    # exact GQA packing is a gate: num_kv_heads * num_queries_per_kv covers
-    # every (token, query head) row, so no query_mask_1 is needed
-    query_offset_1 = kv_head_idx * num_queries_per_kv + offs_m % num_queries_per_kv
-    query_offset = (
-        query_offset_0[:, None] * query_stride_0
-        + query_offset_1[:, None] * query_stride_1
-        + offs_d[None, :]
-    )
-    query_mask_0 = query_pos < cur_batch_query_len
-
-    # Q : (BLOCK_M, HEAD_SIZE), rows past the query length read as 0
-    Q = tl.load(query_ptr + query_offset, mask=query_mask_0[:, None], other=0.0)
-
-    if OFFSETS_I32:
-        bt_stride = block_table_stride.to(tl.int32)
-        sk0 = stride_k_cache_0.to(tl.int32)
-        sk1 = stride_k_cache_1.to(tl.int32)
-        sk2 = stride_k_cache_2.to(tl.int32)
-        sv0 = stride_v_cache_0.to(tl.int32)
-        sv1 = stride_v_cache_1.to(tl.int32)
-        sv2 = stride_v_cache_2.to(tl.int32)
-    else:
-        bt_stride = block_table_stride
-        sk0 = stride_k_cache_0
-        sk1 = stride_k_cache_1
-        sk2 = stride_k_cache_2
-        sv0 = stride_v_cache_0
-        sv1 = stride_v_cache_1
-        sv2 = stride_v_cache_2
-    block_table_offset = seq_idx * bt_stride
-
-    M = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
-    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
-    acc = tl.zeros([BLOCK_M, HEAD_SIZE], dtype=tl.float32)
-
-    context_len = seq_len - cur_batch_query_len
-
-    max_seq_prefix_len = tl.minimum(
-        context_len
-        + q_block_local_idx * BLOCK_Q
-        + (BLOCK_M - 1) // num_queries_per_kv
-        + 1,
+    segm_idx = tl.program_id(2) if IS_3D else 0
+
+    (
+        seq_idx,
+        q_block_local_idx,
+        cur_batch_in_all_start_index,
+        cur_batch_query_len,
         seq_len,
+    ) = resolve_seq_and_query_len(
+        query_start_len_ptr, seq_lens_ptr, q_block_global_idx, num_seqs, BLOCK_Q
     )
-    num_tiles = cdiv_fn(max_seq_prefix_len, TILE_SIZE)
 
-    q_lo = q_block_local_idx * BLOCK_Q
+    if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
+        return
 
-    seg_lo = segm_idx * tiles_per_segment
-    seg_hi = tl.minimum((segm_idx + 1) * tiles_per_segment, num_tiles)
-    # tiles strictly below the block's causal diagonal are fully visible to
-    # every real row and fully in-bounds: no masks of any kind needed there
-    full_end = (context_len + q_lo) // TILE_SIZE
+    if IS_3D:
+        segm_base_tile, tiles_per_segment, num_active_segments = split_k_segment_layout(
+            seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
+        )
+        if segm_idx >= num_active_segments:
+            return
+    else:
+        tiles_per_segment = 0
+        segm_base_tile = 0
 
-    # ---- phase A: fully-unmasked tiles ----
-    for j in range(seg_lo, tl.minimum(seg_hi, full_end)):
-        seq_offset = j * TILE_SIZE + offs_t
-        if SCALAR_PHYS:
-            page_idx = (j * TILE_SIZE) // BLOCK_SIZE
-            pbi_s = tl.load(block_tables_ptr + block_table_offset + page_idx)
-            if not OFFSETS_I32:
-                pbi_s = pbi_s.to(tl.int64)
-            in_page = seq_offset - page_idx * BLOCK_SIZE
+    # Number of valid query rows in this block (used by TD descriptor
+    # shapes, but always computed so the variable stays in scope).
+    q_block_local_len = tl.minimum(
+        BLOCK_Q, cur_batch_query_len - q_block_local_idx * BLOCK_Q
+    )
 
-            k_offset = (
-                pbi_s * sk0
-                + kv_head_idx * sk2
-                + offs_d[:, None] * stride_k_cache_3
-                + in_page[None, :] * sk1
-            )
-            v_offset = (
-                pbi_s * sv0
-                + kv_head_idx * sv2
-                + offs_d[None, :] * stride_v_cache_3
-                + in_page[:, None] * sv1
-            )
-        else:
-            pbi = tl.load(
-                block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
-            )
-            if OFFSETS_I32:
-                physical_block_idx = pbi
-            else:
-                physical_block_idx = pbi.to(tl.int64)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_SIZE_PADDED)
+    offs_t = tl.arange(0, TILE_SIZE)
+    query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
 
-            k_offset = (
-                physical_block_idx[None, :] * sk0
-                + kv_head_idx * sk2
-                + offs_d[:, None] * stride_k_cache_3
-                + (seq_offset % BLOCK_SIZE)[None, :] * sk1
-            )
-            v_offset = (
-                physical_block_idx[:, None] * sv0
-                + kv_head_idx * sv2
-                + offs_d[None, :] * stride_v_cache_3
-                + (seq_offset % BLOCK_SIZE)[:, None] * sv1
-            )
+    query_offset_0 = cur_batch_in_all_start_index + query_pos
+    query_offset_1 = kv_head_idx * num_queries_per_kv + offs_m % num_queries_per_kv
+    query_offset = (
+        query_offset_0[:, None] * query_stride_0
+        + query_offset_1[:, None] * query_stride_1
+        + offs_d[None, :]
+    )
 
-        K = tl.load(key_cache_ptr + k_offset)
-        V = tl.load(value_cache_ptr + v_offset)
+    dim_mask = tl.where(offs_d < HEAD_SIZE, 1, 0).to(tl.int1)
+    query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
+    query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
 
-        S = scale * tl.dot(Q, K)
+    # Q : (BLOCK_M, HEAD_SIZE_PADDED)
+    if USE_TD_QO:
+        Q = _load_q_td(
+            query_ptr,
+            q_block_local_len,
+            query_stride_0,
+            query_stride_1,
+            cur_batch_in_all_start_index,
+            q_block_local_idx,
+            kv_head_idx,
+            num_queries_per_kv,
+            BLOCK_Q,
+            BLOCK_M,
+            HEAD_SIZE,
+            HEAD_SIZE_PADDED,
+        )
+    else:
+        Q = tl.load(
+            query_ptr + query_offset,
+            mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
+            other=0.0,
+        )
 
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-        P = tl.exp(S - m_j[:, None])
-        l_j = tl.sum(P, axis=1)
-        alpha = tl.exp(M - m_j)
+    block_table_offset = seq_idx * block_table_stride
 
-        L = L * alpha + l_j
-        acc = acc * alpha[:, None]
-        # Keep softmax weights representable when the P @ V dot uses FP8
-        # tensor cores. Undo the power-of-two scale after the dot.
-        if V.dtype == tl.float8e4nv:
-            p_scale = 256.0
-        elif V.dtype.is_fp8():
-            p_scale = 128.0
-        else:
-            p_scale = 1.0
-        acc += tl.dot((P * p_scale).to(V.dtype), V) / p_scale
-        M = m_j
+    M = init_softmax_M(
+        sink_ptr, query_offset_1, query_mask_1, segm_idx, BLOCK_M, USE_SINKS, IS_3D
+    )
+    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+    # acc : (BLOCK_M, HEAD_SIZE_PADDED)
+    acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)
+    score_scale = scale
+    value_scale = 1.0
+    if USE_FP8_Q_DESCALE:
+        score_scale = scale * tl.load(q_scale) * tl.load(k_scale)
+        value_scale = tl.load(v_scale)
 
-    # ---- phase B: diagonal band, masked (generic path) ----
-    for j in range(tl.maximum(seg_lo, full_end), seg_hi):
+    context_len = seq_len - cur_batch_query_len
+
+    if USE_ALIBI_SLOPES:
+        alibi_slope = tl.load(
+            alibi_slopes_ptr + query_offset_1, mask=query_mask_1, other=0.0
+        )
+
+    if USE_QQ_BIAS:
+        qq_bias_row_ptrs = qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
+
+    loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
+        context_len,
+        seq_len,
+        cur_batch_query_len,
+        q_block_local_idx,
+        segm_idx,
+        tiles_per_segment,
+        TILE_SIZE,
+        BLOCK_M,
+        BLOCK_Q,
+        num_queries_per_kv,
+        SLIDING_WINDOW,
+        USE_MM_PREFIX,
+        IS_3D,
+        USE_CAUSAL,
+        USE_PER_SEQ_CAUSAL,
+        CHUNK_LOOKBACK,
+        CHUNK_SIZE,
+        USE_R_SWA,
+        MM_PREFIX_CLAMP_SW,
+        MAX_MM_RANGES,
+        mm_prefix_range_ptr,
+        seq_idx,
+        segm_base_tile_or_0=segm_base_tile,
+    )
+
+    # iterate through tiles (now limited to the sliding window range)
+    for j in range(loop_lo, loop_hi):
         seq_offset = j * TILE_SIZE + offs_t
         tile_mask = seq_offset < max_seq_prefix_len
 
-        if SCALAR_PHYS:
-            page_idx = (j * TILE_SIZE) // BLOCK_SIZE
-            pbi_s = tl.load(block_tables_ptr + block_table_offset + page_idx)
-            if not OFFSETS_I32:
-                pbi_s = pbi_s.to(tl.int64)
-            in_page = seq_offset - page_idx * BLOCK_SIZE
+        physical_block_idx = tl.load(
+            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+        ).to(tl.int64)
 
-            k_offset = (
-                pbi_s * sk0
-                + kv_head_idx * sk2
-                + offs_d[:, None] * stride_k_cache_3
-                + in_page[None, :] * sk1
-            )
-            v_offset = (
-                pbi_s * sv0
-                + kv_head_idx * sv2
-                + offs_d[None, :] * stride_v_cache_3
-                + in_page[:, None] * sv1
+        if USE_TD:
+            # All TILE_SIZE slots within a single KV tile map to one
+            # physical block (guaranteed by ``BLOCK_SIZE % TILE_SIZE == 0``
+            # from the static_assert above), so load the block index as
+            # a scalar instead of a broadcast reduction.
+            offset_in_block = (j * TILE_SIZE) % BLOCK_SIZE
+            physical_block_scalar = tl.load(
+                block_tables_ptr + block_table_offset + (j * TILE_SIZE) // BLOCK_SIZE
+            ).to(tl.int64)
+            # K : (HEAD_SIZE, TILE_SIZE)
+            K_load = _load_kv_tile_td(
+                key_cache_ptr,
+                physical_block_scalar,
+                kv_head_idx,
+                offset_in_block,
+                stride_k_cache_0,
+                stride_k_cache_1,
+                stride_k_cache_2,
+                stride_k_cache_3,
+                BLOCK_SIZE,
+                TILE_SIZE,
+                HEAD_SIZE,
+                HEAD_SIZE_PADDED,
+            ).T
+            # V : (TILE_SIZE, HEAD_SIZE)
+            V_load = _load_kv_tile_td(
+                value_cache_ptr,
+                physical_block_scalar,
+                kv_head_idx,
+                offset_in_block,
+                stride_v_cache_0,
+                stride_v_cache_1,
+                stride_v_cache_2,
+                stride_v_cache_3,
+                BLOCK_SIZE,
+                TILE_SIZE,
+                HEAD_SIZE,
+                HEAD_SIZE_PADDED,
             )
         else:
-            pbi = tl.load(
-                block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
-            )
-            if OFFSETS_I32:
-                physical_block_idx = pbi
-            else:
-                physical_block_idx = pbi.to(tl.int64)
-
-            k_offset = (
-                physical_block_idx[None, :] * sk0
-                + kv_head_idx * sk2
-                + offs_d[:, None] * stride_k_cache_3
-                + (seq_offset % BLOCK_SIZE)[None, :] * sk1
-            )
             v_offset = (
-                physical_block_idx[:, None] * sv0
-                + kv_head_idx * sv2
+                physical_block_idx[:, None] * stride_v_cache_0
+                + kv_head_idx * stride_v_cache_2
                 + offs_d[None, :] * stride_v_cache_3
-                + (seq_offset % BLOCK_SIZE)[:, None] * sv1
+                + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
             )
+            k_offset = (
+                physical_block_idx[None, :] * stride_k_cache_0
+                + kv_head_idx * stride_k_cache_2
+                + offs_d[:, None] * stride_k_cache_3
+                + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+            )
+            # K : (HEAD_SIZE, TILE_SIZE)
+            K_load = tl.load(
+                key_cache_ptr + k_offset,
+                mask=dim_mask[:, None] & tile_mask[None, :],
+                other=0.0,
+            )
+            # V : (TILE_SIZE, HEAD_SIZE)
+            V_load = tl.load(
+                value_cache_ptr + v_offset,
+                mask=dim_mask[None, :] & tile_mask[:, None],
+                other=0.0,
+            )
+        K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
+        V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
 
-        K = tl.load(key_cache_ptr + k_offset, mask=tile_mask[None, :], other=0.0)
-        V = tl.load(value_cache_ptr + v_offset, mask=tile_mask[:, None], other=0.0)
+        # Per-(token, head) scales for INT8 / FP8 per-token-head modes.
+        if USE_PER_TOKEN_HEAD_SCALES:
+            scale_idx = (
+                physical_block_idx * stride_ks_blk
+                + (seq_offset % BLOCK_SIZE) * stride_ks_slot
+                + kv_head_idx * stride_ks_head
+            )
+            k_token_head_scales = tl.load(
+                k_scale_cache_ptr + scale_idx, mask=tile_mask, other=1.0
+            )
+            v_scale_idx = (
+                physical_block_idx * stride_vs_blk
+                + (seq_offset % BLOCK_SIZE) * stride_vs_slot
+                + kv_head_idx * stride_vs_head
+            )
+            v_token_head_scales = tl.load(
+                v_scale_cache_ptr + v_scale_idx, mask=tile_mask, other=1.0
+            )
 
         query_abs_pos = context_len + query_pos[:, None]
-        seq_mask = seq_offset[None, :] <= query_abs_pos
+        seq_mask = compute_kv_seq_mask(
+            query_abs_pos,
+            seq_offset,
+            seq_idx,
+            seq_len,
+            mm_prefix_range_ptr,
+            SLIDING_WINDOW,
+            USE_MM_PREFIX,
+            MAX_MM_RANGES,
+            USE_CAUSAL,
+            USE_PER_SEQ_CAUSAL,
+            per_seq_causal_ptr,
+            rswa_prefix_lens_ptr,
+            R_SWA_WINDOW,
+            USE_R_SWA,
+            CHUNK_LOOKBACK,
+            CHUNK_SIZE,
+            MM_PREFIX_CLAMP_SW,
+        )
 
-        S = scale * tl.dot(Q, K)
-        S = tl.where(query_mask_0[:, None] & seq_mask, S, float("-inf"))
-
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-        P = tl.exp(S - m_j[:, None])
-        l_j = tl.sum(P, axis=1)
-        alpha = tl.exp(M - m_j)
-
-        L = L * alpha + l_j
-        acc = acc * alpha[:, None]
-        # Keep softmax weights representable when the P @ V dot uses FP8
-        # tensor cores. Undo the power-of-two scale after the dot.
-        if V.dtype == tl.float8e4nv:
-            p_scale = 256.0
-        elif V.dtype.is_fp8():
-            p_scale = 128.0
+        # S : (BLOCK_M, TILE_SIZE)
+        S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
+        if USE_PER_TOKEN_HEAD_SCALES:
+            # Per-token-head quant: fuse softmax_scale with per-head k_scale
+            # to avoid a separate BLOCK_M × TILE_SIZE multiply on S.
+            S += tl.dot(Q, K) * (score_scale * k_token_head_scales[None, :])
         else:
-            p_scale = 1.0
-        acc += tl.dot((P * p_scale).to(V.dtype), V) / p_scale
-        M = m_j
+            S += score_scale * tl.dot(Q, K)
 
-    # ---- epilogue into the fp32 segment workspace ----
-    segm_output_offset = (
-        query_offset_0[:, None].to(tl.int64)
-        * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE)
-        + query_offset_1[:, None] * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE)
-        + segm_idx * HEAD_SIZE
-        + offs_d[None, :]
-    )
-    tl.store(
-        segm_output_ptr + segm_output_offset, acc, mask=query_mask_0[:, None]
-    )
-    segm_offset = (
-        query_offset_0.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
-        + query_offset_1 * NUM_SEGMENTS_PER_SEQ
-        + segm_idx
-    )
-    tl.store(segm_max_ptr + segm_offset, M, mask=query_mask_0)
-    tl.store(segm_expsum_ptr + segm_offset, L, mask=query_mask_0)
+        if USE_SOFTCAP:
+            S = apply_softcap(S, softcap)
+
+        S = tl.where(
+            query_mask_1[:, None] & query_mask_0[:, None] & seq_mask, S, float("-inf")
+        )
+
+        if USE_ALIBI_SLOPES:
+            S = apply_alibi_to_score(
+                S, alibi_slope, seq_offset, context_len, query_pos, USE_ALIBI_SQRT
+            )
+
+        if USE_QQ_BIAS:
+            S += load_qq_bias_tile(
+                qq_bias_row_ptrs, seq_offset, context_len, qq_bias_stride_0
+            )
+
+        M, L, P, alpha = softmax_step(S, M, L)
+        acc = acc * alpha[:, None]
+
+        if SLIDING_WINDOW:
+            qpos_lo = q_block_local_idx * BLOCK_Q
+            dist = context_len + qpos_lo - seq_offset[:, None]
+            if USE_PER_SEQ_CAUSAL:
+                is_causal_seq = tl.load(per_seq_causal_ptr + seq_idx)
+                sw_mask_v = tl.where(
+                    is_causal_seq,
+                    dist < SLIDING_WINDOW,
+                    (dist < SLIDING_WINDOW) & (dist > -SLIDING_WINDOW),
+                )
+            elif USE_CAUSAL:
+                sw_mask_v = dist < SLIDING_WINDOW
+            else:
+                sw_mask_v = (dist < SLIDING_WINDOW) & (dist > -SLIDING_WINDOW)
+            V = tl.where(sw_mask_v, V, 0.0)
+        if USE_PER_TOKEN_HEAD_SCALES:
+            # Per-token-head quant: apply v_scale to P instead of V.
+            P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
+            acc += tl.dot(P_v, V)
+        else:
+            # Keep softmax weights representable when the P @ V dot uses FP8
+            # tensor cores. Undo the power-of-two scale after the dot.
+            if V.dtype == tl.float8e4nv:
+                p_scale = 256.0
+            elif V.dtype.is_fp8():
+                p_scale = 128.0
+            else:
+                p_scale = 1.0
+            acc += tl.dot((P * p_scale).to(V.dtype), V) / p_scale
+
+    # ---- Epilogue ---------------------------------------------------------
+    if IS_3D:
+        if USE_FP8_Q_DESCALE:
+            acc *= value_scale
+        # Store per-segment partials; finalized by ``reduce_segments``.
+        if USE_TD_QO:
+            # 3D target: segm_output[token, head, segm_idx, :].  Advance
+            # the base to the correct (token-start, head-start, segm)
+            # slice; strides step between tokens / heads of the flattened
+            # (T, H, SEGS, PAD) layout.
+            segm_base = (
+                segm_output_ptr
+                + (cur_batch_in_all_start_index + q_block_local_idx * BLOCK_Q).to(
+                    tl.int64
+                )
+                * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+                + (kv_head_idx * num_queries_per_kv)
+                * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+                + segm_idx * HEAD_SIZE_PADDED
+            )
+            _store_output_td(
+                segm_base,
+                acc,
+                q_block_local_len,
+                num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED,
+                NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED,
+                num_queries_per_kv,
+                BLOCK_Q,
+                HEAD_SIZE,
+                HEAD_SIZE_PADDED,
+            )
+        else:
+            segm_output_offset = (
+                query_offset_0[:, None].to(tl.int64)
+                * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+                + query_offset_1[:, None] * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+                + segm_idx * HEAD_SIZE_PADDED
+                + tl.arange(0, HEAD_SIZE_PADDED)[None, :]
+            )
+            tl.store(
+                segm_output_ptr + segm_output_offset,
+                acc,
+                mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
+            )
+        store_segm_reduce_scalars(
+            segm_max_ptr,
+            segm_expsum_ptr,
+            query_offset_0,
+            query_offset_1,
+            segm_idx,
+            M,
+            L,
+            query_mask_0,
+            query_mask_1,
+            num_query_heads,
+            NUM_SEGMENTS_PER_SEQ,
+        )
+    else:
+        acc = acc / L[:, None]
+        if USE_FP8_Q_DESCALE:
+            acc *= value_scale
+        if USE_FP8:
+            acc = acc * tl.load(out_scale)
+            acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
+        if USE_TD_QO:
+            # 2D target: flat output[token, head, :].  Strides come
+            # straight from the caller (``output_stride_0`` per token,
+            # ``output_stride_1`` per head).
+            output_base = (
+                output_ptr
+                + (cur_batch_in_all_start_index + q_block_local_idx * BLOCK_Q)
+                * output_stride_0
+                + (kv_head_idx * num_queries_per_kv) * output_stride_1
+            )
+            _store_output_td(
+                output_base,
+                acc,
+                q_block_local_len,
+                output_stride_0,
+                output_stride_1,
+                num_queries_per_kv,
+                BLOCK_Q,
+                HEAD_SIZE,
+                HEAD_SIZE_PADDED,
+            )
+        else:
+            output_offset = (
+                query_offset_0[:, None] * output_stride_0
+                + query_offset_1[:, None] * output_stride_1
+                + offs_d[None, :]
+            )
+            tl.store(
+                output_ptr + output_offset,
+                acc,
+                mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
+            )
 
 
 @triton.jit
@@ -1388,6 +859,10 @@ def reduce_segments(
     USE_FP8: tl.constexpr,  # bool
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
+    # Must match the WINDOW_SEGMENTS / SLIDING_WINDOW the segments were
+    # produced with (see kernel_unified_attention).
+    WINDOW_SEGMENTS: tl.constexpr = False,
+    SLIDING_WINDOW: tl.constexpr = 0,
 ):
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
@@ -1406,11 +881,11 @@ def reduce_segments(
         return
 
     # number of segments for this particular sequence
-    num_segments = NUM_SEGMENTS_PER_SEQ
-    tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
+    _, _, act_num_segments = split_k_segment_layout(
+        seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
+    )
 
     # create masks for subsequent loads
-    act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
     segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
         [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
     )
@@ -1423,14 +898,14 @@ def reduce_segments(
         + tl.arange(0, NUM_SEGMENTS_PER_SEQ)
     )
     segm_max = tl.load(segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf"))
-
-    # load and rescale segment exp sums
     segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
     # Empty segments must not set the maximum. Unvisited segments retain
     # the M=-inf,L=1 initial state.
     valid_segment = segm_mask & (segm_expsum > 0) & (segm_max != float("-inf"))
     segm_max = tl.where(valid_segment, segm_max, float("-inf"))
     overall_max = tl.max(segm_max)
+
+    # load and rescale segment exp sums
     segment_scale = tl.where(valid_segment, tl.exp(segm_max - overall_max), 0.0)
     segm_expsum = segm_expsum * segment_scale
     overall_expsum = tl.sum(segm_expsum)
@@ -1466,6 +941,24 @@ def reduce_segments(
     tl.store(output_ptr + output_offset, acc, mask=dim_mask)
 
 
+def kv_tile_alignment(k: torch.Tensor, v: torch.Tensor) -> tuple[int, int, int]:
+    """Alignment of per-token-head K/V tile loads, which Triton cannot infer.
+
+    Returns:
+        `(k_align, v_align, v_delta)`: the powers of two, at most 16, dividing
+        the K address and strides, and also the V strides and `v_delta`, the
+        offset of `v` from `k`. `v_align` is 1 unless `v` starts inside `k`.
+
+    """
+    if k.element_size() != 1:
+        return 1, 1, 0
+    k_align = math.gcd(16, k.data_ptr(), *k.stride()[:3])
+    v_delta = v.data_ptr() - k.data_ptr()
+    if not 0 < v_delta < k.stride(0) * k.shape[0]:
+        return k_align, 1, 0
+    return k_align, math.gcd(k_align, v_delta, *v.stride()[:3]), v_delta
+
+
 def _is_gemma3_attention(head_size: int, sliding_window: int) -> bool:
     """Detect Gemma3 models via unique (head_size, sliding_window) signature.
 
@@ -1482,12 +975,7 @@ def _get_tile_size(
     element_size: int,
     is_prefill: bool,
 ) -> int:
-    """Select tile size with Gemma3-specific optimization.
-
-    For Gemma3, use 32 for both prefill and decode to better utilize
-    the larger head dimension (128/256). For other models, use
-    the default vLLM behavior.
-    """
+    """Select tile size with Gemma3-specific optimization."""
     if _is_gemma3_attention(head_size, sliding_window):
         # Gemma3: use 32 for decode (default is 16)
         return 32
@@ -1495,6 +983,7 @@ def _get_tile_size(
     # Default behavior
     if is_prefill:
         return 32
+    # Note: tile size must be at least 32 for fp8 (element_size == 1).
     return 16 if element_size >= 2 else 32
 
 
@@ -1527,51 +1016,138 @@ def unified_attention(
     sinks=None,
     # Optional tensor for prefix lengths (PrefixLM support)
     mm_prefix_range=None,
-    use_alibi_sqrt=False,
-    # The upstream triton_attn backend passes these newer knobs by keyword.
-    # This gfx906 fork implements none of the features behind them yet;
-    # accept them for call compatibility and fail loudly when a run
-    # actually requests one (see the guard at the top of the body).
+    # R-SWA support: prefix tokens stay globally visible, generated tokens use
+    # a fixed sliding window.
     rswa_prefix_lens=None,
     rswa_window: int | None = None,
+    use_alibi_sqrt=False,
+    # KV cache quantization mode and per-token-head scale caches.
     kv_quant_mode: KVQuantMode = KVQuantMode.NONE,
     k_scale_cache=None,  # [num_blocks, block_size, num_kv_heads] float32
     v_scale_cache=None,  # [num_blocks, block_size, num_kv_heads] float32
-    chunk_lookback: int = -1,
-    # Tensor-descriptor loads (Intel Xe2/Xe3) are numerics-neutral; this
-    # fork never uses tensor descriptors, so the flag is accepted and
-    # ignored.
+    # Chunked attention: restrict attention to aligned blocks with lookback.
+    chunk_lookback=-1,
+    # Tensor-descriptor mode: use ``tl.make_tensor_descriptor`` for Q/K/V
+    # loads and output stores.  Enables HW 2D block reads on Intel Xe2/Xe3.
+    # The non-TD branch is dead-code-eliminated at Triton compile time so
+    # disabling this flag costs nothing.
     use_td: bool = False,
-    # Gemma4's backend sets this for sliding-attention layers. The mask this
-    # kernel builds is already (causal AND sliding window) OR mm_prefix, which
-    # is what Transformers composes for Gemma4 (masking_utils: or_masks(
-    # sliding_window_causal_mask_function, blockwise_overlay)), so the
-    # bidirectional image block already overrides the window and no separate
-    # clamping is needed. Accepted for call compatibility; inert by design.
+    # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window.
+    # Default False keeps the original behavior for every other model.
     mm_prefix_clamp_sliding_window: bool = False,
+    # Split only the sliding window's tiles into the 3D segments (see
+    # WINDOW_SEGMENTS). Takes effect only for plain causal sliding windows;
+    # False forces the whole-sequence split (for testing and A/B runs).
+    window_aware_segments: bool = True,
 ):
-    assert causal, "Only causal attention is supported"
-    assert q_descale is None, "Q scales not supported"
-
     if (
-        rswa_prefix_lens is not None
-        or rswa_window is not None
-        or chunk_lookback != -1
-        or k_scale_cache is not None
-        or v_scale_cache is not None
-        or kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR)
+        current_platform.is_rocm()
+        and causal is True
+        and q_descale is None
+        and rswa_prefix_lens is None
+        and rswa_window is None
+        and k_scale_cache is None
+        and v_scale_cache is None
+        and chunk_lookback == -1
+        and not use_td
+        and kv_quant_mode in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR)
     ):
-        # Per-tensor FP8 needs no new plumbing: its scales arrive through
-        # the k_descale / v_descale args above, as before the refactor.
-        raise NotImplementedError(
-            "The gfx906 Triton unified-attention fork does not implement "
-            "R-SWA, chunked attention or per-token-head/INT4 KV caches "
-            f"(kv_quant_mode={kv_quant_mode}, chunk_lookback={chunk_lookback}, "
-            f"rswa_window={rswa_window})."
+        from vllm.platforms.rocm import on_gfx906
+
+        if on_gfx906():
+            from vllm.v1.attention.ops.triton_unified_attention_gfx906 import (
+                unified_attention as unified_attention_gfx906,
+            )
+
+            return unified_attention_gfx906(
+                q=q,
+                k=k,
+                v=v,
+                out=out,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=max_seqlen_q,
+                seqused_k=seqused_k,
+                max_seqlen_k=max_seqlen_k,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                block_table=block_table,
+                softcap=softcap,
+                q_descale=q_descale,
+                k_descale=k_descale,
+                v_descale=v_descale,
+                seq_threshold_3D=seq_threshold_3D,
+                num_par_softmax_segments=num_par_softmax_segments,
+                softmax_segm_output=softmax_segm_output,
+                softmax_segm_max=softmax_segm_max,
+                softmax_segm_expsum=softmax_segm_expsum,
+                alibi_slopes=alibi_slopes,
+                output_scale=output_scale,
+                qq_bias=qq_bias,
+                sinks=sinks,
+                mm_prefix_range=mm_prefix_range,
+                use_alibi_sqrt=use_alibi_sqrt,
+                kv_quant_mode=kv_quant_mode,
+                mm_prefix_clamp_sliding_window=mm_prefix_clamp_sliding_window,
+            )
+
+    # Resolve causal: bool or per-seq tensor.
+    use_per_seq_causal = isinstance(causal, torch.Tensor)
+    use_causal = bool(causal) if not use_per_seq_causal else True
+    per_seq_causal_ptr = causal if use_per_seq_causal else None
+
+    # Sub-byte packed mode (INT4) needs a bespoke kernel (split-dot +
+    # sub-byte unpack); everything else goes through the core kernel below.
+    if kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
+        assert use_causal and not use_per_seq_causal, (
+            "INT4_PER_TOKEN_HEAD only supports causal attention"
         )
+        from vllm.v1.attention.ops.int4_per_token_head import (
+            unified_attention_int4,
+        )
+
+        if sinks is not None:
+            assert sinks.shape[0] == q.shape[1], "Sinks must be num_query_heads size"
+        unified_attention_int4(
+            q=q,
+            k_cache=k,
+            v_cache=v,
+            out=out,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            seqused_k=seqused_k,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=softmax_scale,
+            window_size=window_size,
+            block_table=block_table,
+            softcap=softcap,
+            sinks=sinks,
+            alibi_slopes=alibi_slopes,
+            use_alibi_sqrt=use_alibi_sqrt,
+            qq_bias=qq_bias,
+            output_scale=output_scale,
+            mm_prefix_range=mm_prefix_range,
+            k_scale_cache=k_scale_cache,
+            v_scale_cache=v_scale_cache,
+            seq_threshold_3D=seq_threshold_3D,
+            num_par_softmax_segments=num_par_softmax_segments,
+            softmax_segm_output=softmax_segm_output,
+            softmax_segm_max=softmax_segm_max,
+            softmax_segm_expsum=softmax_segm_expsum,
+        )
+        return
 
     if sinks is not None:
         assert sinks.shape[0] == q.shape[1], "Sinks must be num_query_heads size"
+
+    use_per_token_head_scales = kv_quant_mode in (
+        KVQuantMode.INT8_PER_TOKEN_HEAD,
+        KVQuantMode.FP8_PER_TOKEN_HEAD,
+    )
+    if use_per_token_head_scales:
+        assert k_scale_cache is not None and v_scale_cache is not None, (
+            f"{kv_quant_mode.name} requires k_scale_cache / v_scale_cache"
+        )
 
     use_mm_prefix = False
     max_mm_ranges = 0
@@ -1584,6 +1160,8 @@ def unified_attention(
                 f"Unsupported mm_prefix_range shape: {mm_prefix_range.shape}"
             )
 
+    use_rswa = rswa_window is not None and rswa_prefix_lens is not None
+
     use_alibi_slopes = alibi_slopes is not None
     use_qq_bias = qq_bias is not None
 
@@ -1593,48 +1171,65 @@ def unified_attention(
     num_kv_heads = k.shape[2]
     num_queries_per_kv = num_query_heads // num_kv_heads
     head_size = q.shape[2]
+    head_size_padded = triton.next_power_of_2(head_size)
 
-    gfx906_sched = _gfx906_sched_tuning_enabled()
-
-    # Spec-decode forwards (verify + draft) look like tiny prefills to the
-    # max_seqlen_q > 1 dispatch below but scan the whole decode context;
-    # flag them so they take the split-KV decode path instead (see
-    # ENABLE_GFX906_ATTN_SPEC_SPLIT_KV). The segment workspace is indexed
-    # by absolute token position (one row per scheduled token) and the
-    # backend sizes it to the decode batch threshold, so batches whose
-    # total spec tokens exceed that (multi-sequence speculative decoding)
-    # keep the previous routing through this bound (tuned-prefill split-KV
-    # when eager, the 2D kernel under CUDA-graph capture).
-    _spec_decode_batch = (
-        ENABLE_GFX906_ATTN_SPEC_SPLIT_KV
-        and gfx906_sched
-        and 1 < max_seqlen_q <= GFX906_SPEC_MAX_QUERY_LEN
-        and softmax_segm_output is not None
-        and softmax_segm_max is not None
-        and softmax_segm_expsum is not None
-        and q.shape[0] <= softmax_segm_output.shape[0]
-    )
-
-    # Spec batches share the decode row packing (one query token per block,
-    # reusing the KV-scan shape the decode path is tuned for) rather than
-    # the prefill BLOCK_M: on gfx906 GQA6/head-256, sweeping the spec shape
-    # (q=3) shows the 8-row/16-token/2-warp split-KV configuration
-    # 1.7-1.9x faster than the prefill 32/32/4 one at 4k-64k contexts
-    # (475->260us at 4k, 1563->788us at 16k, ~5.0->2.9ms at 64k per call).
-    decode_block_m = (
-        _decode_block_m(head_size, num_queries_per_kv)
-        if gfx906_sched and (max_seqlen_q == 1 or _spec_decode_batch)
-        else None
-    )
-    prefill_block_m = (
-        _prefill_block_m(head_size, num_queries_per_kv)
-        if gfx906_sched and max_seqlen_q > 1
-        else None
-    )
-    BLOCK_M = decode_block_m or prefill_block_m or (
+    BLOCK_M = (
         16 if num_queries_per_kv <= 16 else triton.next_power_of_2(num_queries_per_kv)
     )
     BLOCK_Q = BLOCK_M // num_queries_per_kv
+
+    # Tuned launch parameters; ``None`` lets Triton pick its defaults.
+    launch_num_warps: int | None = None
+    launch_num_stages: int | None = None
+    tuned_prefill_tile: int | None = None
+
+    # Prefill-shaped head_size 256 batches (diffusion-gemma canvas, gemma-4
+    # sliding layers) are under-tiled by the decode defaults. BLOCK_M=32 is
+    # ~2x faster on B200 (128 KV tile, 8 warps) and ~1.6x on B70 (4 warps:
+    # XPU warps are 16 lanes). XPU keeps short spec-decode verify batches on
+    # the 3D split-K path, which is faster for them.
+    is_xpu = current_platform.is_xpu()
+    tuned_large_head = (
+        head_size == 256
+        # Preserve batch invariance between single- and multi-query calls.
+        and not is_batch_invariant
+        and max_seqlen_q > 1
+        and num_queries_per_kv <= 16
+        and (
+            (is_xpu and max_seqlen_q > MAX_3D_QUERY_LEN)
+            or current_platform.is_device_capability_family(100)
+        )
+    )
+    if tuned_large_head:
+        BLOCK_M = 32
+        BLOCK_Q = BLOCK_M // num_queries_per_kv
+        launch_num_warps = 4 if is_xpu else 8
+        launch_num_stages = 2
+        if not is_xpu:
+            tuned_prefill_tile = 128
+
+    # gfx1201: prefill / chunked-prefill / mixed launch. It sets BLOCK_Q, so it comes
+    # before the grid size and the 2D/3D choice. The default launch is kept for
+    # batches with BLOCK_Q > 16 and an average query below 16 tokens, and for configs
+    # with TILE_SIZE < 32 when the query is fp8.
+    rdna_prefill_tile = None
+    if (
+        is_gfx1201
+        and num_queries_per_kv <= 16
+        and q.element_size() <= 2
+        and not is_batch_invariant
+    ):
+        config = _prefill_band_config(
+            _GFX1201_2D_CONFIGS, head_size_padded, max_seqlen_q
+        )
+        avg_query_len = q.shape[0] // max(num_seqs, 1)
+        if (
+            config is not None
+            and not (config[0] // num_queries_per_kv > 16 and avg_query_len < 16)
+            and (q.element_size() == 2 or config[1] >= 32)
+        ):
+            BLOCK_M, rdna_prefill_tile, launch_num_warps, launch_num_stages = config
+            BLOCK_Q = BLOCK_M // num_queries_per_kv
 
     # Ideally we would launch with kernel with:
     # \sum_i[ceil(query_len[i] / BLOCK_Q)] blocks.
@@ -1645,192 +1240,380 @@ def unified_attention(
     #    = \sum_i[floor(query_len[i] / BLOCK_Q)] + num_seqs
     #   <= floor(\sum_i(query_len[i]) / BLOCK_Q) + num_seqs
     #    = floor(q.shape[0] / BLOCK_Q) + num_seqs
-    if gfx906_sched:
-        total_num_q_blocks = _num_query_blocks(q.shape[0], num_seqs, BLOCK_Q)
-    else:
-        total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
+    total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
 
-    # Tile sizes for prefill and decode. Gemma3 models use optimized values.
-    # Note: tile size must be at least 32 for fp8 (element_size == 1).
     sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
+
+    # Compute chunked block size from sliding window if needed.
+    chunk_size = -1
+    if sliding_window_val > 0 and chunk_lookback > -1:
+        chunk_size = sliding_window_val // (chunk_lookback + 1)
+        assert chunk_size > 0, "sliding_window must be > chunk_lookback+1"
+    elif sliding_window_val <= 0:
+        chunk_lookback = -1
+
     TILE_SIZE_PREFILL = _get_tile_size(
-        head_size,
-        sliding_window_val,
-        q.element_size(),
-        is_prefill=True,
+        head_size, sliding_window_val, q.element_size(), is_prefill=True
     )
     TILE_SIZE_DECODE = _get_tile_size(
-        head_size,
-        sliding_window_val,
-        q.element_size(),
-        is_prefill=False,
+        head_size, sliding_window_val, q.element_size(), is_prefill=False
     )
 
-    def _launch_split_kv(
-        segm_output,
-        segm_max,
-        segm_expsum,
-        num_segments,
-        tile_size,
-        num_warps,
-    ):
-        if use_hip_spec_scan:
-            global _hip_spec_dbg_buf
-            if _hip_spec_dbg_buf is None or _hip_spec_dbg_buf.device != q.device:
-                _hip_spec_dbg_buf = torch.zeros(
-                    2, dtype=torch.int32, device=q.device)
-            torch.ops._C.gfx906_spec_attn_scan(
-                q,
-                k,
-                v,
-                block_table,
-                seqused_k,
-                segm_output,
-                segm_max,
-                segm_expsum,
-                softmax_scale,
-                q.shape[0],
-                num_segments,
-                block_size,
-                k.stride(0),
-                k.stride(1),
-                k.stride(2),
-                v.stride(0),
-                v.stride(1),
-                v.stride(2),
-                _hip_spec_dbg_buf,
-            )
-            if (
-                ENABLE_GFX906_HIP_ATTN_GUARD
-                and not torch.cuda.is_current_stream_capturing()
-            ):
-                hits = int(_hip_spec_dbg_buf[0].item()) + int(
-                    _hip_spec_dbg_buf[1].item())
-                if hits:
-                    logger.warning(
-                        "gfx906 spec hip scan clamped %d stale page/tin and "
-                        "%d stale pbi inputs", int(_hip_spec_dbg_buf[0].item()),
-                        int(_hip_spec_dbg_buf[1].item()))
-                    _hip_spec_dbg_buf.zero_()
-            reduce_segments[(q.shape[0], num_query_heads)](
-                output_ptr=out,
-                segm_output_ptr=segm_output,
-                segm_max_ptr=segm_max,
-                segm_expsum_ptr=segm_expsum,
-                seq_lens_ptr=seqused_k,
-                num_seqs=1,
-                num_query_heads=num_query_heads,
-                out_scale_inv=1 / output_scale if output_scale is not None else 1.0,
-                output_stride_0=out.stride(0),
-                output_stride_1=out.stride(1),
-                block_table_stride=block_table.stride(0),
-                TILE_SIZE=tile_size,
-                HEAD_SIZE=head_size,
-                HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
-                query_start_len_ptr=cu_seqlens_q,
-                BLOCK_Q=1,
-                NUM_SEGMENTS_PER_SEQ=num_segments,
-                USE_FP8=output_scale is not None,
-            )
-            return
-        if use_slim_3d:
-            kernel_unified_attention_3d_slim[
-                (total_num_q_blocks, num_kv_heads, num_segments)
-            ](
-                segm_output_ptr=segm_output,
-                segm_max_ptr=segm_max,
-                segm_expsum_ptr=segm_expsum,
-                query_ptr=q,
-                key_cache_ptr=k,
-                value_cache_ptr=v,
-                block_tables_ptr=block_table,
-                seq_lens_ptr=seqused_k,
-                query_start_len_ptr=cu_seqlens_q,
-                scale=softmax_scale,
-                num_query_heads=num_query_heads,
-                num_queries_per_kv=num_queries_per_kv,
-                block_table_stride=block_table.stride(0),
-                query_stride_0=q.stride(0),
-                query_stride_1=q.stride(1),
-                stride_k_cache_0=k.stride(0),
-                stride_k_cache_1=k.stride(1),
-                stride_k_cache_2=k.stride(2),
-                stride_k_cache_3=k.stride(3),
-                stride_v_cache_0=v.stride(0),
-                stride_v_cache_1=v.stride(1),
-                stride_v_cache_2=v.stride(2),
-                stride_v_cache_3=v.stride(3),
-                BLOCK_SIZE=block_size,
-                TILE_SIZE=tile_size,
-                HEAD_SIZE=head_size,
-                BLOCK_Q=BLOCK_Q,
-                num_seqs=num_seqs,
-                BLOCK_M=BLOCK_M,
-                NUM_SEGMENTS_PER_SEQ=num_segments,
-                OFFSETS_I32=True,
-                SCALAR_PHYS=scalar_phys,
-                num_warps=num_warps,
-                num_stages=1,
-            )
-        else:
-            kernel_unified_attention_3d[
-            (total_num_q_blocks, num_kv_heads, num_segments)
-        ](
-            segm_output_ptr=segm_output,
-            segm_max_ptr=segm_max,
-            segm_expsum_ptr=segm_expsum,
-            query_ptr=q,
-            key_cache_ptr=k,
-            value_cache_ptr=v,
-            sink_ptr=sinks,
-            block_tables_ptr=block_table,
-            seq_lens_ptr=seqused_k,
-            alibi_slopes_ptr=alibi_slopes,
-            qq_bias_ptr=qq_bias,
-            scale=softmax_scale,
-            k_scale=k_descale,
-            v_scale=v_descale,
-            softcap=softcap,
-            num_query_heads=num_query_heads,
-            num_queries_per_kv=num_queries_per_kv,
-            block_table_stride=block_table.stride(0),
-            query_stride_0=q.stride(0),
-            query_stride_1=q.stride(1),
-            qq_bias_stride_0=qq_bias.stride(0) if use_qq_bias else 0,
-            BLOCK_SIZE=block_size,
-            TILE_SIZE=tile_size,
-            HEAD_SIZE=head_size,
-            HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
-            USE_ALIBI_SLOPES=use_alibi_slopes,
-            USE_ALIBI_SQRT=use_alibi_sqrt,
-            USE_QQ_BIAS=use_qq_bias,
-            USE_SOFTCAP=(softcap > 0),
-            USE_SINKS=(sinks is not None),
-            USE_MM_PREFIX=use_mm_prefix,
-            MAX_MM_RANGES=max_mm_ranges,
-            mm_prefix_range_ptr=mm_prefix_range,
-            SLIDING_WINDOW=(1 + window_size[0]),
-            stride_k_cache_0=k.stride(0),
-            stride_k_cache_1=k.stride(1),
-            stride_k_cache_2=k.stride(2),
-            stride_k_cache_3=k.stride(3),
-            stride_v_cache_0=v.stride(0),
-            stride_v_cache_1=v.stride(1),
-            stride_v_cache_2=v.stride(2),
-            stride_v_cache_3=v.stride(3),
-            query_start_len_ptr=cu_seqlens_q,
-            BLOCK_Q=BLOCK_Q,
-            num_seqs=num_seqs,
-            BLOCK_M=BLOCK_M,
-            NUM_SEGMENTS_PER_SEQ=num_segments,
-            # num_warps=None keeps the Triton defaults on non-gfx906 platforms
-            **({"num_warps": num_warps, "num_stages": 1} if num_warps else {}),
+    # Only the 2D path (used when max_seqlen_q > 1) reads TILE_SIZE_PREFILL.
+    if tuned_prefill_tile is not None:
+        TILE_SIZE_PREFILL = tuned_prefill_tile
+    elif rdna_prefill_tile is not None:
+        TILE_SIZE_PREFILL = rdna_prefill_tile
+
+    # USE_TD requires BLOCK_SIZE % TILE_SIZE == 0 (enforced by a
+    # ``tl.static_assert`` in the kernel).  The default prefill tile
+    # size (32) is larger than a common ``block_size=16``, so clamp it
+    # down when TD is enabled.  Zero overhead when disabled.
+    if use_td:
+        TILE_SIZE_PREFILL = min(TILE_SIZE_PREFILL, block_size)
+        TILE_SIZE_DECODE = min(TILE_SIZE_DECODE, block_size)
+
+    # Tensor descriptors for Q load / output store require every element
+    # of ``block_shape`` to be a power of 2.  ``num_queries_per_kv`` is
+    # not always pow2 (e.g. Qwen2-7B: 28 / 4 = 7), so gate the Q/O paths
+    # separately from the KV tile loads (whose ``block_shape`` does not
+    # include ``num_queries_per_kv``).
+    #
+    # The Q/O descriptors also encode ``HEAD_SIZE_PADDED`` on the inner
+    # axis while the backing buffers (both flat output and per-segment
+    # output) are laid out with ``HEAD_SIZE``.  When they differ (e.g.
+    # Phi-3's head_size=96 → HEAD_SIZE_PADDED=128) the store would spill
+    # padded lanes into neighbouring heads because tensor-descriptor
+    # stores don't mask the padded tail.  Fall back to the pointer path
+    # for Q/O in that case — KV tile loads are unaffected because their
+    # ``shape`` already matches ``block_shape`` on the inner axis.
+    _is_pow2_nq = (num_queries_per_kv & (num_queries_per_kv - 1)) == 0
+    _is_pow2_hs = head_size == head_size_padded
+    use_td_qo = use_td and _is_pow2_nq and _is_pow2_hs
+
+    # ``_load_q_td`` / ``_store_output_td`` flatten ``(num_queries_per_kv,
+    # HEAD_SIZE)`` into a single contiguous inner axis.  That's only
+    # equivalent to the pointer path when the ``num_queries_per_kv`` heads
+    # for this KV group start at ``kv_head_idx * num_queries_per_kv`` and
+    # lie exactly HEAD_SIZE apart — i.e. ``query_stride_1 == HEAD_SIZE``
+    # and ``output_stride_1 == head_size``.  This is the default vLLM
+    # query/output layout; assert it explicitly so we fail fast if a
+    # future caller passes a non-contiguous query tensor.
+    if use_td_qo:
+        assert q.stride(1) == head_size, (
+            f"USE_TD_QO requires contiguous query heads "
+            f"(q.stride(1) = {q.stride(1)} != head_size = {head_size}); "
+            f"set VLLM_TRITON_USE_TD=0 or pad the query layout."
         )
+        assert out.stride(1) == head_size, (
+            f"USE_TD_QO requires contiguous output heads "
+            f"(out.stride(1) = {out.stride(1)} != head_size = {head_size})."
+        )
+
+    # gfx1201 decode: switch to the 2D kernel at half the threshold
+    # (64 // num_kv_heads sequences instead of 128 // num_kv_heads). Multi-token
+    # queries and fp8 KV caches keep the full threshold.
+    if (
+        is_gfx1201
+        and max_seqlen_q == 1
+        and k.element_size() == 2
+        and seq_threshold_3D is not None
+        and not is_batch_invariant
+    ):
+        seq_threshold_3D = max(1, seq_threshold_3D // 2)
+
+    # Launch the 2D kernel if
+    # 1. No split-K threshold or scratch buffers, or the scratch has fewer
+    #    rows than query tokens, or
+    # 2. max_seqlen_q > 1 and either it exceeds MAX_3D_QUERY_LEN, masking is
+    #    non-causal, per-sequence causal, or mm-prefix, or the tuned
+    #    large-head path applies, or
+    # 3. The number of Q blocks exceeds seq_threshold_3D, or
+    # 4. Batch invariance is enabled
+    use_3d = not (
+        seq_threshold_3D is None
+        or num_par_softmax_segments is None
+        or softmax_segm_output is None
+        or softmax_segm_max is None
+        or softmax_segm_expsum is None
+        or (
+            max_seqlen_q > 1
+            and (
+                max_seqlen_q > MAX_3D_QUERY_LEN
+                or not use_causal
+                or use_per_seq_causal
+                or use_mm_prefix
+                or tuned_large_head
+            )
+        )
+        or num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
+        or is_batch_invariant
+    )
+    if use_3d and softmax_segm_max.shape[0] < q.shape[0]:
+        logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
+        use_3d = False
+
+    # RDNA launch tuning, after vLLM's 2D/3D choice (it keeps vLLM's split-KV
+    # threshold). Only launch parameters change; sliding window, sinks, softcap and
+    # ALiBi are applied per element inside each tile. Batch-invariant mode keeps the
+    # default launch (vLLM then always runs 2D).
+    if (is_gfx1201 or is_gfx1100) and not is_batch_invariant:
+        grid_fill = num_seqs * num_kv_heads
+        # gfx1100 sliding-window decode: a split-KV batch runs as 2D from this
+        # requests x KV heads, and then gets the 2D tuning below.
+        sw_2d_fill = _GFX1100_SW_2D_MIN_FILL.get(head_size_padded)
+        if (
+            use_3d
+            and is_gfx1100
+            and q.element_size() == 2
+            and not use_td
+            and sliding_window_val > 0
+            and max_seqlen_q == 1
+            and sw_2d_fill is not None
+            and grid_fill >= sw_2d_fill
+        ):
+            use_3d = False
+        if use_3d:
+            # Split-KV segment count and launch. The count depends only on the batch
+            # size and the model shape, so it is fixed per CUDA graph.
+            if is_gfx1201 and head_size_padded in _GFX1201_3D_HEADS:
+                fp8_query = q.element_size() == 1
+                segments = _gfx1201_split_kv_segments(
+                    head_size_padded,
+                    grid_fill,
+                    sliding_window_val,
+                    fp8_query,
+                    num_par_softmax_segments,
+                )
+                rows = softmax_segm_max.shape[0] * num_par_softmax_segments // segments
+                if segments != num_par_softmax_segments and rows >= q.shape[0]:
+                    num_par_softmax_segments = segments
+                    softmax_segm_output = softmax_segm_output.view(-1)[
+                        : rows * num_query_heads * segments * head_size_padded
+                    ].view(rows, num_query_heads, segments, head_size_padded)
+                    softmax_segm_max = softmax_segm_max.view(-1)[
+                        : rows * num_query_heads * segments
+                    ].view(rows, num_query_heads, segments)
+                    softmax_segm_expsum = softmax_segm_expsum.view(-1)[
+                        : rows * num_query_heads * segments
+                    ].view(rows, num_query_heads, segments)
+                launch = _gfx1201_split_kv_launch(
+                    head_size_padded,
+                    sliding_window_val,
+                    fp8_query,
+                    num_par_softmax_segments,
+                )
+                if launch is not None:
+                    TILE_SIZE_DECODE, launch_num_warps, launch_num_stages = launch
+            elif (
+                is_gfx1100
+                and head_size_padded in _GFX1100_3D_CONFIGS
+                and q.element_size() == 2
+                and not use_td
+                and (sliding_window_val == 0 or sliding_window_val >= 512)
+            ):
+                segments = _gfx1100_split_kv_segments(
+                    head_size_padded, grid_fill, sliding_window_val
+                )
+                # The scratch holds query tokens x segments rows per Q head.
+                max_rows = softmax_segm_max.numel() // num_query_heads
+                while segments > num_par_softmax_segments and q.shape[0] * segments > (
+                    max_rows
+                ):
+                    segments //= 2
+                if segments > num_par_softmax_segments:
+                    num_par_softmax_segments = segments
+                    TILE_SIZE_DECODE, launch_num_warps, launch_num_stages = (
+                        _GFX1100_3D_CONFIGS[head_size_padded][1]
+                    )
+        else:
+            if (
+                is_gfx1100
+                and num_queries_per_kv <= 16
+                and q.element_size() == 2
+                and not use_td
+            ):
+                if max_seqlen_q > 1:
+                    config = _prefill_band_config(
+                        _GFX1100_2D_CONFIGS, head_size_padded, max_seqlen_q
+                    )
+                    if config is not None:
+                        (
+                            BLOCK_M,
+                            TILE_SIZE_PREFILL,
+                            launch_num_warps,
+                            launch_num_stages,
+                        ) = config
+                        BLOCK_Q = BLOCK_M // num_queries_per_kv
+                        total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
+                else:
+                    # an fp8 KV tile needs TILE_SIZE >= 32
+                    fp8_kv = kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+                    config = _decode_2d_config(
+                        _GFX1100_2D_DECODE_CONFIGS,
+                        head_size_padded,
+                        32 if fp8_kv else 0,
+                    )
+                    if config is not None:
+                        TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
+            elif is_gfx1201 and max_seqlen_q == 1 and q.element_size() <= 2:
+                # an fp8 query needs TILE_SIZE >= 32 (fp8 P @ V dot)
+                config = _decode_2d_config(
+                    _GFX1201_2D_DECODE_CONFIGS,
+                    head_size_padded,
+                    32 if q.element_size() == 1 else 0,
+                )
+                if config is not None:
+                    TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
+
+    # With a sliding window, splitting the whole sequence into segments leaves
+    # most of them outside the window once seq_len exceeds it. For a plain
+    # causal window and one query token per sequence (what
+    # split_k_segment_layout assumes), split only the window's tiles
+    # instead. Every other case keeps the whole-sequence split.
+    window_segments = (
+        use_3d
+        and window_aware_segments
+        and max_seqlen_q == 1
+        and sliding_window_val > 0
+        and chunk_lookback < 0
+        and use_causal
+        and not use_per_seq_causal
+        and not use_mm_prefix
+        and not use_rswa
+    )
+
+    # The kernel signature is the same for 2D and 3D — only the launch
+    # grid + a handful of constexpr toggles differ.  Per-token-head scale
+    # caches and their strides are passed as ``None`` when the
+    # ``USE_PER_TOKEN_HEAD_SCALES`` branch is dead so Triton can skip
+    # materialising those arguments and the associated registers.
+    if use_per_token_head_scales:
+        ks_strides = k_scale_cache.stride()
+        vs_strides = v_scale_cache.stride()
+        ks_blk, ks_slot, ks_head = ks_strides[0], ks_strides[1], ks_strides[2]
+        vs_blk, vs_slot, vs_head = vs_strides[0], vs_strides[1], vs_strides[2]
+        k_scale_ptr = k_scale_cache
+        v_scale_ptr = v_scale_cache
+    else:
+        ks_blk = ks_slot = ks_head = None
+        vs_blk = vs_slot = vs_head = None
+        k_scale_ptr = None
+        v_scale_ptr = None
+    # 3D needs real segm tensors; 2D never touches them.  Pass ``None`` in
+    # 2D mode so Triton can skip materialising these pointer arguments.
+    segm_output_ptr = softmax_segm_output if use_3d else None
+    segm_max_ptr = softmax_segm_max if use_3d else None
+    segm_expsum_ptr = softmax_segm_expsum if use_3d else None
+    num_segments = num_par_softmax_segments if use_3d else 1
+
+    grid: tuple[Any, ...]
+    if not use_3d:
+        grid = (total_num_q_blocks, num_kv_heads)
+        tile_size = TILE_SIZE_PREFILL
+    else:
+        grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
+        tile_size = TILE_SIZE_DECODE
+
+    launch_kwargs: dict[str, int] = {}
+    if launch_num_warps is not None:
+        launch_kwargs["num_warps"] = launch_num_warps
+    if launch_num_stages is not None:
+        launch_kwargs["num_stages"] = launch_num_stages
+
+    k_align, v_align, v_cache_delta = 1, 1, 0
+    if k_scale_cache is not None and not use_td:
+        k_align, v_align, v_cache_delta = kv_tile_alignment(k, v)
+
+    kernel_unified_attention[grid](
+        output_ptr=out,
+        segm_output_ptr=segm_output_ptr,
+        segm_max_ptr=segm_max_ptr,
+        segm_expsum_ptr=segm_expsum_ptr,
+        query_ptr=q,
+        key_cache_ptr=k,
+        value_cache_ptr=v,
+        sink_ptr=sinks,
+        block_tables_ptr=block_table,
+        seq_lens_ptr=seqused_k,
+        alibi_slopes_ptr=alibi_slopes,
+        qq_bias_ptr=qq_bias,
+        k_scale_cache_ptr=k_scale_ptr,
+        v_scale_cache_ptr=v_scale_ptr,
+        scale=softmax_scale,
+        q_scale=q_descale,
+        k_scale=k_descale,
+        v_scale=v_descale,
+        out_scale=1 / output_scale if output_scale is not None else 1.0,
+        softcap=softcap,
+        num_query_heads=num_query_heads,
+        num_queries_per_kv=num_queries_per_kv,
+        block_table_stride=block_table.stride(0),
+        query_stride_0=q.stride(0),
+        query_stride_1=q.stride(1),
+        output_stride_0=out.stride(0),
+        output_stride_1=out.stride(1),
+        qq_bias_stride_0=qq_bias.stride(0) if use_qq_bias else 0,
+        BLOCK_SIZE=block_size,
+        TILE_SIZE=tile_size,
+        HEAD_SIZE=head_size,
+        HEAD_SIZE_PADDED=head_size_padded,
+        USE_ALIBI_SLOPES=use_alibi_slopes,
+        USE_ALIBI_SQRT=use_alibi_sqrt,
+        USE_QQ_BIAS=use_qq_bias,
+        USE_SOFTCAP=(softcap > 0),
+        USE_SINKS=(sinks is not None),
+        SLIDING_WINDOW=(1 + window_size[0]),
+        USE_CAUSAL=use_causal,
+        USE_PER_SEQ_CAUSAL=use_per_seq_causal,
+        per_seq_causal_ptr=per_seq_causal_ptr,
+        USE_MM_PREFIX=use_mm_prefix,
+        MAX_MM_RANGES=max_mm_ranges,
+        mm_prefix_range_ptr=mm_prefix_range,
+        rswa_prefix_lens_ptr=rswa_prefix_lens if use_rswa else seqused_k,
+        R_SWA_WINDOW=rswa_window or 0,
+        USE_R_SWA=use_rswa,
+        stride_k_cache_0=k.stride(0),
+        stride_k_cache_1=k.stride(1),
+        stride_k_cache_2=k.stride(2),
+        stride_k_cache_3=k.stride(3),
+        stride_v_cache_0=v.stride(0),
+        stride_v_cache_1=v.stride(1),
+        stride_v_cache_2=v.stride(2),
+        stride_v_cache_3=v.stride(3),
+        stride_ks_blk=ks_blk,
+        stride_ks_slot=ks_slot,
+        stride_ks_head=ks_head,
+        stride_vs_blk=vs_blk,
+        stride_vs_slot=vs_slot,
+        stride_vs_head=vs_head,
+        query_start_len_ptr=cu_seqlens_q,
+        BLOCK_Q=BLOCK_Q,
+        num_seqs=num_seqs,
+        BLOCK_M=BLOCK_M,
+        NUM_SEGMENTS_PER_SEQ=num_segments,
+        USE_FP8=output_scale is not None,
+        IS_3D=use_3d,
+        KV_QUANT_MODE=kv_quant_mode,
+        Q_IS_FP8=(q.dtype == current_platform.fp8_dtype()),
+        CHUNK_LOOKBACK=chunk_lookback,
+        CHUNK_SIZE=chunk_size,
+        USE_TD=use_td,
+        USE_TD_QO=use_td_qo,
+        MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
+        WINDOW_SEGMENTS=window_segments,
+        v_cache_delta=v_cache_delta,
+        K_ALIGN=k_align,
+        V_ALIGN=v_align,
+        **launch_kwargs,
+    )
+
+    if use_3d:
         reduce_segments[(q.shape[0], num_query_heads)](
             output_ptr=out,
-            segm_output_ptr=segm_output,
-            segm_max_ptr=segm_max,
-            segm_expsum_ptr=segm_expsum,
+            segm_output_ptr=softmax_segm_output,
+            segm_max_ptr=softmax_segm_max,
+            segm_expsum_ptr=softmax_segm_expsum,
             seq_lens_ptr=seqused_k,
             num_seqs=num_seqs,
             num_query_heads=num_query_heads,
@@ -1838,357 +1621,13 @@ def unified_attention(
             output_stride_0=out.stride(0),
             output_stride_1=out.stride(1),
             block_table_stride=block_table.stride(0),
-            TILE_SIZE=tile_size,
+            TILE_SIZE=TILE_SIZE_DECODE,
             HEAD_SIZE=head_size,
-            HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+            HEAD_SIZE_PADDED=head_size_padded,
             query_start_len_ptr=cu_seqlens_q,
             BLOCK_Q=BLOCK_Q,
-            NUM_SEGMENTS_PER_SEQ=num_segments,
+            NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
+            WINDOW_SEGMENTS=window_segments,
+            SLIDING_WINDOW=sliding_window_val if window_segments else 0,
             USE_FP8=output_scale is not None,
-        )
-
-    # gfx906: run tuned-shape prefill through the split-KV (3D) kernel. The
-    # path is restricted to plain causal attention so the swept configuration
-    # (BLOCK_M 32 / TILE 32 / 4 warps / 1 stage / 2 segments) is the only one
-    # exercised, and is disabled under CUDA-graph capture because the segment
-    # workspace cannot be allocated inside a capture. Spec-decode batches are
-    # excluded: they take the split-KV decode path with backend-provided
-    # buffers instead (see _spec_decode_batch above).
-    _prefill_3d_shape = (
-        ENABLE_GFX906_ATTN_PREFILL_3D
-        and gfx906_sched
-        and prefill_block_m is not None
-        and sliding_window_val == 0
-        and not use_mm_prefix
-        and not use_qq_bias
-        and not use_alibi_slopes
-        and sinks is None
-        and softcap == 0
-        and output_scale is None
-        and not is_batch_invariant
-    )
-    use_prefill_3d = (
-        _prefill_3d_shape
-        and not _spec_decode_batch
-        and not torch.cuda.is_current_stream_capturing()
-    )
-
-    # Slim plain-causal prefill kernel: same math as the gated 3D path,
-    # specialized for exact-GQA packing with power-of-two heads (see the
-    # ENABLE_GFX906_ATTN_PREFILL_SLIM comment for the structural
-    # changes). Gated on the plain-causal shape family rather than on
-    # use_prefill_3d itself so the spec-decode split-KV launch (which runs
-    # under CUDA-graph capture with backend-provided buffers) can also use
-    # it. The slim kernel has no descale branch, and its tl.dot
-    # cannot take an fp8 KV cache, so a 1-byte-element KV cache (fp8
-    # e4m3/e5m2, which the backend always pairs with descale tensors)
-    # must fall back to the generic 3D kernel. Descale tensors on a
-    # 2-byte fp16/bf16 cache are inert (the generic kernel only applies
-    # them when the loaded cache is fp8; the GGUF backend passes unit
-    # scales unconditionally), so slim still takes those shapes.
-    use_slim_3d = (
-        _prefill_3d_shape
-        and ENABLE_GFX906_ATTN_PREFILL_SLIM
-        and k.element_size() > 1
-        and v.element_size() > 1
-        and num_query_heads == num_kv_heads * num_queries_per_kv
-        and head_size == triton.next_power_of_2(head_size)
-        and k.stride(3) == 1
-        and v.stride(3) == 1
-        and k.numel() < 2**31
-        and v.numel() < 2**31
-    )
-    # a 32-token tile never straddles an 800-token page, so the per-tile
-    # physical-block gather collapses to one scalar load
-    scalar_phys = block_size % TILE_SIZE_PREFILL == 0
-
-    # Handwritten gfx906 HIP scanner: single-sequence fp16 fast path on the
-    # tuned shape. Writes the same fp32 segment workspace the Triton path
-    # consumes, so only the scanner launch is replaced.
-    use_hip_scan = (
-        use_slim_3d
-        and ENABLE_GFX906_ATTN_PREFILL_HIP
-        and hasattr(torch.ops._C, "gfx906_prefill_attn_scan")
-        and num_seqs == 1
-        and q.dtype == torch.float16
-        and k.dtype == torch.float16
-        and head_size == 256
-        and num_query_heads == 24
-        and num_kv_heads == 4
-        # the scanner takes the page size as a runtime parameter; a
-        # 32-token KV tile must never straddle a page (800/832 both qualify)
-        and block_size % 32 == 0
-        and q.is_contiguous()
-        and k.stride(3) == 1
-        and v.stride(3) == 1
-        # the HIP scanner stages K/V rows with 16B vector loads; every row
-        # stride must be a multiple of 8 halves (contiguous and serve
-        # interleaved layouts both qualify; the strides are in the miss log)
-        and k.stride(0) % 8 == 0
-        and k.stride(1) % 8 == 0
-        and k.stride(2) % 8 == 0
-        and v.stride(0) % 8 == 0
-        and v.stride(1) % 8 == 0
-        and v.stride(2) % 8 == 0
-        and block_table.dtype == torch.int32
-        and block_table.stride(1) == 1
-    )
-
-    # Handwritten gfx906 HIP scanner for the spec-decode shape: replaces the
-    # Triton split-KV scanner 1:1 on the same single-sequence fp16
-    # head-256/GQA6 shape (runtime cache block size), gated to the spec
-    # branch so real prefill
-    # calls (which use the 2-segment/32-tile layout through the path above)
-    # keep their own scanner.
-    use_hip_spec_scan = (
-        _spec_decode_batch
-        and use_slim_3d
-        and ENABLE_GFX906_ATTN_SPEC_HIP
-        and hasattr(torch.ops._C, "gfx906_spec_attn_scan")
-        and num_seqs == 1
-        and q.dtype == torch.float16
-        and k.dtype == torch.float16
-        and head_size == 256
-        and num_query_heads == 24
-        and num_kv_heads == 4
-        and q.is_contiguous()
-        and k.stride(3) == 1
-        and v.stride(3) == 1
-        and k.stride(0) % 8 == 0
-        and k.stride(1) % 8 == 0
-        and k.stride(2) % 8 == 0
-        and v.stride(0) % 8 == 0
-        and v.stride(1) % 8 == 0
-        and v.stride(2) % 8 == 0
-        and block_table.dtype == torch.int32
-        and block_table.stride(1) == 1
-    )
-
-    if _spec_decode_batch and not use_hip_spec_scan:
-        _log_hip_spec_miss_once(
-            True,
-            use_slim_3d,
-            hasattr(torch.ops._C, "gfx906_spec_attn_scan"),
-            num_seqs,
-            str(q.dtype),
-            str(k.dtype),
-            head_size,
-            num_query_heads,
-            num_kv_heads,
-            block_size,
-            q.is_contiguous(),
-            tuple(k.stride()),
-            tuple(v.stride()),
-            str(block_table.dtype),
-            block_table.stride(1),
-        )
-
-    if use_prefill_3d:
-        num_segments = GFX906_PREFILL_SEGMENTS
-        segm_output, segm_max, segm_expsum = _prefill_segment_buffers(
-            q.shape[0],
-            num_query_heads,
-            num_segments,
-            triton.next_power_of_2(head_size),
-            q.device,
-        )
-        if use_hip_scan:
-            _log_hip_prefill_scan_once()
-            global _hip_dbg_buf
-            if _hip_dbg_buf is None or _hip_dbg_buf.device != q.device:
-                _hip_dbg_buf = torch.zeros(
-                    2, dtype=torch.int32, device=q.device)
-            _hip_dbg = _hip_dbg_buf
-            torch.ops._C.gfx906_prefill_attn_scan(
-                q,
-                k,
-                v,
-                block_table,
-                seqused_k,
-                segm_output,
-                segm_max,
-                segm_expsum,
-                softmax_scale,
-                q.shape[0],
-                block_size,
-                k.stride(0),
-                k.stride(1),
-                k.stride(2),
-                v.stride(0),
-                v.stride(1),
-                v.stride(2),
-                _hip_dbg,
-            )
-            if ENABLE_GFX906_HIP_ATTN_GUARD:
-                hits = int(_hip_dbg[0].item()) + int(_hip_dbg[1].item())
-                if hits:
-                    logger.warning(
-                        "gfx906 hip scan clamped %d stale page/tin and %d "
-                        "stale pbi inputs", int(_hip_dbg[0].item()),
-                        int(_hip_dbg[1].item()))
-                    _hip_dbg.zero_()
-            # the HIP scanner uses 64-row q blocks (BLOCK_Q 10) and 32-token
-            # KV tiles; reduce_segments recomputes the segment layout from
-            # these, so both must match the scanner above
-            reduce_segments[(q.shape[0], num_query_heads)](
-                output_ptr=out,
-                segm_output_ptr=segm_output,
-                segm_max_ptr=segm_max,
-                segm_expsum_ptr=segm_expsum,
-                seq_lens_ptr=seqused_k,
-                num_seqs=1,
-                num_query_heads=num_query_heads,
-                out_scale_inv=1.0,
-                output_stride_0=out.stride(0),
-                output_stride_1=out.stride(1),
-                block_table_stride=block_table.stride(0),
-                TILE_SIZE=32,
-                HEAD_SIZE=head_size,
-                HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
-                query_start_len_ptr=cu_seqlens_q,
-                BLOCK_Q=10,
-                NUM_SEGMENTS_PER_SEQ=num_segments,
-                USE_FP8=False,
-            )
-            return
-        _log_hip_prefill_miss_once(
-            num_seqs, str(q.dtype), str(k.dtype), head_size, num_query_heads,
-            num_kv_heads, block_size, q.is_contiguous(), tuple(k.stride()),
-            tuple(v.stride()), str(block_table.dtype), block_table.stride(1),
-            hasattr(torch.ops._C, "gfx906_prefill_attn_scan"), use_slim_3d)
-        _launch_split_kv(
-            segm_output,
-            segm_max,
-            segm_expsum,
-            num_segments,
-            TILE_SIZE_PREFILL,
-            4,
-        )
-        return
-
-    # Launch the 2D kernel if
-    # 1. No intermediate tiled softmax buffers for the 3D kernel have been allocated, or
-    # 2. The batch includes at least one prefill request, or
-    # 3. The number of sequences exceeds the configured threshold, or
-    # 4. Batch invariance is enabled
-    # Spec-decode batches (few query tokens per sequence, see
-    # _spec_decode_batch) are excluded from (2) so they fall through to the
-    # split-KV path below.
-    if (
-        seq_threshold_3D is None
-        or num_par_softmax_segments is None
-        or softmax_segm_output is None
-        or softmax_segm_max is None
-        or softmax_segm_expsum is None
-        or (max_seqlen_q > 1 and not _spec_decode_batch)
-        or num_seqs > seq_threshold_3D
-        or is_batch_invariant
-    ):
-        kernel_unified_attention_2d[
-            (
-                total_num_q_blocks,
-                num_kv_heads,
-            )
-        ](
-            output_ptr=out,
-            query_ptr=q,
-            key_cache_ptr=k,
-            value_cache_ptr=v,
-            sink_ptr=sinks,
-            block_tables_ptr=block_table,
-            seq_lens_ptr=seqused_k,
-            alibi_slopes_ptr=alibi_slopes,
-            qq_bias_ptr=qq_bias,
-            scale=softmax_scale,
-            k_scale=k_descale,
-            v_scale=v_descale,
-            out_scale=1 / output_scale if output_scale is not None else 1.0,
-            softcap=softcap,
-            num_query_heads=num_query_heads,
-            num_queries_per_kv=num_queries_per_kv,
-            block_table_stride=block_table.stride(0),
-            query_stride_0=q.stride(0),
-            query_stride_1=q.stride(1),
-            output_stride_0=out.stride(0),
-            output_stride_1=out.stride(1),
-            qq_bias_stride_0=qq_bias.stride(0) if use_qq_bias else 0,
-            BLOCK_SIZE=block_size,
-            TILE_SIZE=TILE_SIZE_PREFILL,
-            HEAD_SIZE=head_size,
-            HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
-            USE_ALIBI_SLOPES=use_alibi_slopes,
-            USE_ALIBI_SQRT=use_alibi_sqrt,
-            USE_QQ_BIAS=use_qq_bias,
-            USE_SOFTCAP=(softcap > 0),
-            USE_SINKS=(sinks is not None),
-            USE_MM_PREFIX=use_mm_prefix,
-            MAX_MM_RANGES=max_mm_ranges,
-            mm_prefix_range_ptr=mm_prefix_range,
-            SLIDING_WINDOW=(1 + window_size[0]),
-            stride_k_cache_0=k.stride(0),
-            stride_k_cache_1=k.stride(1),
-            stride_k_cache_2=k.stride(2),
-            stride_k_cache_3=k.stride(3),
-            stride_v_cache_0=v.stride(0),
-            stride_v_cache_1=v.stride(1),
-            stride_v_cache_2=v.stride(2),
-            stride_v_cache_3=v.stride(3),
-            query_start_len_ptr=cu_seqlens_q,
-            BLOCK_Q=BLOCK_Q,
-            num_seqs=num_seqs,
-            BLOCK_M=BLOCK_M,
-            USE_FP8=output_scale is not None,
-            **(
-                # tuned prefill shapes run 4 warps; everything else (incl. the
-                # decode fallback through the 2D kernel) keeps 2 warps
-                {"num_warps": 4 if prefill_block_m else 2, "num_stages": 1}
-                if gfx906_sched
-                else {}
-            ),
-        )
-    else:
-        # gfx906: scale split-KV parallelism with the decode batch shape and
-        # context length instead of the fixed default, bounded by the segment
-        # buffers allocated by the backend.
-        num_segments = num_par_softmax_segments
-        if gfx906_sched and softmax_segm_output is not None:
-            num_segments = min(
-                _decode_num_segments(
-                    max_seqlen_k,
-                    total_num_q_blocks,
-                    num_kv_heads,
-                    num_queries_per_kv,
-                ),
-                softmax_segm_output.shape[2],
-            )
-        if _spec_decode_batch:
-            # Fixed segment count: graph capture runs with seq_lens=1, so a
-            # context-derived count would freeze at the capture-time context
-            # while replay scans the real one. On the decode-tuned shape the
-            # batch shares the decode tile/warp configuration (see
-            # decode_block_m above); other shapes keep the swept prefill
-            # configuration their q blocks were sized against.
-            num_segments = min(
-                GFX906_SPEC_ATTN_SEGMENTS, softmax_segm_output.shape[2]
-            )
-            if decode_block_m is not None:
-                splitkv_tile_size = TILE_SIZE_DECODE
-                splitkv_num_warps = 2
-            else:
-                splitkv_tile_size = TILE_SIZE_PREFILL
-                splitkv_num_warps = 4
-        else:
-            splitkv_tile_size = TILE_SIZE_DECODE
-            splitkv_num_warps = (
-                _decode_num_warps(head_size, max_seqlen_k, num_queries_per_kv)
-                if gfx906_sched
-                else None
-            )
-        _launch_split_kv(
-            softmax_segm_output,
-            softmax_segm_max,
-            softmax_segm_expsum,
-            num_segments,
-            splitkv_tile_size,
-            splitkv_num_warps,
         )

@@ -89,7 +89,7 @@ This is a modified version of [vLLM](https://github.com/vllm-project/vllm) for A
 - **ROCm**: One of the following community-supported combinations; both require the kernel-mode driver:
   - ROCm 6.3 + PyTorch 2.9 + triton-gfx906 v3.5.0+gfx906 (original compatibility stack)
   - ROCm 7.2 + PyTorch 2.11 + Triton 3.8.0 (currently validated stack, using the native PyPI `triton` package)
-- **Python**: 3.10+
+- **Python**: 3.11+
 - **Operating system**: Linux (tested on Ubuntu)
 
 For the ROCm 6.3 Triton setup, see the

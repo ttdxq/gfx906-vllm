@@ -19,13 +19,14 @@ from tests.v1.attention.utils import (
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.v1.kv_cache_interface import MambaSpec
 
 BLOCK_SIZE = 16
 DEVICE = torch.device("cpu")
 
 
-@dataclass
+@dataclass(slots=True)
 class ReplaySSMBuildCase:
     """A decode batch and its expected per-row write_pos / is_flush.
 
@@ -195,22 +196,18 @@ def _make_mamba_spec(
     mamba_backend: MambaBackendEnum,
     num_speculative_tokens: int = 0,
 ) -> MambaSpec:
-    ring_buffer_len = buffer_len + (
-        1 + num_speculative_tokens
-        if mamba_backend == MambaBackendEnum.FLASHINFER
-        else 0
-    )
-    shapes = (
-        (1, 1),
-        (1, 1, 1),
-        (1, ring_buffer_len, 1),
-        (1, ring_buffer_len),
-        (1, ring_buffer_len, 1),
+    shapes = MambaStateShapeCalculator.append_replayssm_ring(
+        ((1, 1), (1, 1, 1)),
+        n_groups=1,
+        tp_world_size=1,
+        logical_window=buffer_len,
+        backend=mamba_backend,
+        num_speculative_tokens=num_speculative_tokens,
     )
     return MambaSpec(
         block_size=BLOCK_SIZE,
         shapes=shapes,
-        dtypes=(torch.float32,),
+        dtypes=(torch.float32,) * 5,
     )
 
 
@@ -259,27 +256,14 @@ def _build(
 
 
 @pytest.mark.parametrize(
-    "case", REPLAYSSM_BUILD_CASES.values(), ids=REPLAYSSM_BUILD_CASES.keys()
+    "enable_prefix_caching", [False, True], ids=["no_prefix_caching", "prefix_caching"]
 )
-def test_replayssm_write_pos(case: ReplaySSMBuildCase):
-    builder = _create_replayssm_builder(case.buffer_len, case.mamba_cache_mode)
-    meta = _build(builder, case)
-
-    assert meta.write_pos_d is not None
-    assert meta.is_flush_d is not None
-    n = len(case.expected_write_pos)
-    assert meta.write_pos_d[:n].tolist() == case.expected_write_pos
-    assert meta.is_flush_d[:n].tolist() == case.expected_is_flush
-
-
-def test_resumed_request_differs_from_fresh():
-    """Same token count, different decode_base: fresh (base 100) -> write_pos 5,
-    resumed (base 105) -> write_pos 0."""
-    builder = _create_replayssm_builder(16)
-    batch = BatchSpec(seq_lens=[106, 106], query_lens=[1, 1])
-    common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE).replace(
-        is_prefilling=torch.tensor([False, False]),
-        replayssm_decode_base_cpu=torch.tensor([100, 105], dtype=torch.int32),
+def test_triton_replayssm_planning_buffers(enable_prefix_caching):
+    builder = _create_replayssm_builder(16, enable_prefix_caching)
+    case = ReplaySSMBuildCase(
+        seq_lens=[106, 113, 140],
+        query_lens=[1, 1, 34],
+        is_prefilling=[False, False, True],
     )
     meta = builder.build(0, common)
 
@@ -301,14 +285,20 @@ def test_spec_decode_single_token_chunk_synthesizes_acceptance_metadata():
     assert meta.num_accepted_tokens.tolist() == [1]
 
 
-def test_flashinfer_replayssm_state_indices_are_stable_for_full_cudagraph():
-    checkpointing_ssu = pytest.importorskip("flashinfer.mamba.checkpointing_ssu")
-    if not hasattr(checkpointing_ssu, "allocate_checkpointing_ssu_scratch"):
-        pytest.skip("requires FlashInfer ReplaySSM autotuning support")
+@pytest.mark.parametrize(
+    "mamba_backend", [MambaBackendEnum.TRITON, MambaBackendEnum.FLASHINFER]
+)
+def test_replayssm_tracker_state_indices_are_stable_for_full_cudagraph(
+    mamba_backend,
+):
+    if mamba_backend == MambaBackendEnum.FLASHINFER:
+        checkpointing_ssu = pytest.importorskip("flashinfer.mamba.checkpointing_ssu")
+        if not hasattr(checkpointing_ssu, "allocate_checkpointing_ssu_scratch"):
+            pytest.skip("requires FlashInfer ReplaySSM autotuning support")
 
     builder = _create_replayssm_builder(
         16,
-        mamba_backend=MambaBackendEnum.FLASHINFER,
+        mamba_backend=mamba_backend,
         num_speculative_tokens=3,
     )
     builder.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
@@ -346,3 +336,4 @@ def test_flashinfer_replayssm_state_indices_are_stable_for_full_cudagraph():
     assert second_indices is not None
     assert second_indices.data_ptr() == first_ptr
     assert torch.equal(second_indices, second.state_indices_tensor_d[:, 0])
+    assert second.write_pos_d is None and second.bc_pre_scratch is None

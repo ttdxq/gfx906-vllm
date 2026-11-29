@@ -157,6 +157,7 @@ __global__ void fusedQKNormRopeKernel(
     int const headIdx = isQ ? localHeadIdx : localHeadIdx - num_heads_q;
 
     int const num_heads = num_heads_q + num_heads_k + num_heads_v;
+    qkv += static_cast<int64_t>(tokenIdx) * num_heads * head_dim;
 
     static_assert(head_dim % (32 * 2) == 0,
                   "head_dim must be divisible by 64 (each warp processes one "
@@ -174,13 +175,9 @@ __global__ void fusedQKNormRopeKernel(
 
     int offsetWarp;  // Offset for the warp
     if (isQ) {
-      // Q segment: token offset + head offset within Q segment
-      offsetWarp = tokenIdx * num_heads * head_dim + headIdx * head_dim;
+      offsetWarp = headIdx * head_dim;
     } else {
-      // K segment: token offset + entire Q segment + head offset within K
-      // segment
-      offsetWarp = tokenIdx * num_heads * head_dim + num_heads_q * head_dim +
-                   headIdx * head_dim;
+      offsetWarp = num_heads_q * head_dim + headIdx * head_dim;
     }
     int offsetThread = offsetWarp + laneId * numElemsPerThread;
 

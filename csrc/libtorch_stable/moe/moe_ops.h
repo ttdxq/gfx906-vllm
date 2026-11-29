@@ -5,6 +5,23 @@
 #include <optional>
 #include <tuple>
 
+#ifdef USE_CUDA
+void muse_spark_routing(torch::stable::Tensor& topk_weights,
+                        torch::stable::Tensor& topk_ids,
+                        const torch::stable::Tensor& logits,
+                        const torch::stable::Tensor& bias, double multiplier,
+                        double route_scale, double division_eps,
+                        const std::optional<torch::stable::Tensor>& is_padding);
+
+void fused_globalize_align_block_size(
+    torch::stable::Tensor topk_idx, torch::stable::Tensor psum,
+    int64_t rank_expert_offset, int64_t global_num_experts,
+    int64_t local_num_experts, int64_t block_size,
+    torch::stable::Tensor sorted_ids, torch::stable::Tensor expert_ids,
+    torch::stable::Tensor num_tokens_post_pad,
+    std::optional<torch::stable::Tensor> scatter_idx);
+#endif
+
 void topk_softmax(torch::stable::Tensor& topk_weights,
                   torch::stable::Tensor& topk_indices,
                   torch::stable::Tensor& token_expert_indices,
@@ -72,11 +89,23 @@ torch::stable::Tensor moe_wna16_gemm(
     int64_t BLOCK_SIZE_M, int64_t BLOCK_SIZE_N, int64_t BLOCK_SIZE_K,
     int64_t bit);
 
+#ifdef VLLM_ENABLE_LUT_B_MOE
+void lut_b_moe_gemm(torch::stable::Tensor const& a,
+                    torch::stable::Tensor const& a_scales,
+                    torch::stable::Tensor const& b, torch::stable::Tensor& c,
+                    std::optional<torch::stable::Tensor> topk_weights,
+                    torch::stable::Tensor const& sorted_token_ids,
+                    torch::stable::Tensor const& expert_ids,
+                    torch::stable::Tensor const& num_tokens_post_padded,
+                    int64_t top_k);
+#endif
+
 #ifndef USE_ROCM
 std::tuple<torch::stable::Tensor, torch::stable::Tensor> grouped_topk(
     const torch::stable::Tensor& scores, int64_t n_group, int64_t topk_group,
     int64_t topk, bool renormalize, double routed_scaling_factor,
-    const torch::stable::Tensor& bias, int64_t scoring_func);
+    const torch::stable::Tensor& bias, int64_t scoring_func,
+    const std::optional<torch::stable::Tensor>& is_padding);
 #endif
 
 bool moe_permute_unpermute_supported();
@@ -87,3 +116,14 @@ int64_t moe_permute_sort_workspace_size(int64_t num_expanded_rows,
 void shuffle_rows(const torch::stable::Tensor& input_tensor,
                   const torch::stable::Tensor& dst2src_map,
                   torch::stable::Tensor& output_tensor);
+
+#ifdef VLLM_ENABLE_LUT_B_MOE
+void lut_b_moe_gemm(torch::stable::Tensor const& a,
+                    torch::stable::Tensor const& a_scales,
+                    torch::stable::Tensor const& b, torch::stable::Tensor& c,
+                    std::optional<torch::stable::Tensor> topk_weights,
+                    torch::stable::Tensor const& sorted_token_ids,
+                    torch::stable::Tensor const& expert_ids,
+                    torch::stable::Tensor const& num_tokens_post_padded,
+                    int64_t top_k);
+#endif

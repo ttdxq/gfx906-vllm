@@ -130,13 +130,14 @@ from .utils import (
     maybe_fuse_shared_experts,
     maybe_prefix,
     sequence_parallel_chunk,
+    spec_decode_needs_target_embed,
 )
 
 logger = init_logger(__name__)
 
 
 def _gdn_recurrent_state_to_cache(state: torch.Tensor) -> torch.Tensor:
-    """Convert GDN operator state ``[N, H, K, V]`` to cache ``[N, H, V, K]``."""
+    """Convert GDN operator state `[N, H, K, V]` to cache `[N, H, V, K]`."""
     return state.transpose(-1, -2)
 
 
@@ -160,6 +161,7 @@ def _append_qwen35_runtime_debug(message: str) -> None:
             f.write(message + "\n")
     except Exception:
         pass
+
 
 KVCache = tuple[torch.Tensor, torch.Tensor]
 
@@ -268,9 +270,18 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
 
+        # INC/AutoRound decides per layer whether the routed gate is quantized
+        # (Intel/Qwen3-Coder-Next-int4-AutoRound stores it as int4); other
+        # formats keep the historical unquantized gate.
+        gate_quant_config = (
+            quant_config
+            if quant_config is not None and quant_config.get_name() == "inc"
+            else None
+        )
         self.gate = GateLinear(
             config.hidden_size,
             config.num_experts,
+            quant_config=gate_quant_config,
             prefix=f"{prefix}.gate",
         )
 
@@ -609,9 +620,7 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
         k_numel = seq_len * k_dim
         v_numel = seq_len * v_dim
         query = fused[:q_numel].view(1, seq_len, -1, self.head_k_dim)
-        key = fused[q_numel : q_numel + k_numel].view(
-            1, seq_len, -1, self.head_k_dim
-        )
+        key = fused[q_numel : q_numel + k_numel].view(1, seq_len, -1, self.head_k_dim)
         value = fused[q_numel + k_numel : q_numel + k_numel + v_numel].view(
             1, seq_len, -1, self.head_v_dim
         )
@@ -735,14 +744,19 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
         ).lower() in {"1", "true", "yes", "on"}
         if use_combined_decode:
             try:
-                if getattr(self, "prefix", "") == "language_model.model.layers.0.linear_attn":
+                if (
+                    getattr(self, "prefix", "")
+                    == "language_model.model.layers.0.linear_attn"
+                ):
                     _append_qwen35_runtime_debug(
                         "DECODE_COMBINED_PACKED mixed_qkv={} a={} b={} out={} indices={} transposed_state={} tiled_qk={}".format(
                             tuple(mixed_qkv.shape),
                             tuple(a.shape),
                             tuple(b.shape),
                             tuple(out_buf.shape),
-                            tuple(non_spec_state_indices_tensor[:num_actual_tokens].shape),
+                            tuple(
+                                non_spec_state_indices_tensor[:num_actual_tokens].shape
+                            ),
                             getattr(
                                 self, "use_transposed_state_for_packed_decode", False
                             ),
@@ -761,9 +775,7 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                     scale=self.head_k_dim**-0.5,
                     initial_state=ssm_state,
                     out=out_buf,
-                    ssm_state_indices=non_spec_state_indices_tensor[
-                        :num_actual_tokens
-                    ],
+                    ssm_state_indices=non_spec_state_indices_tensor[:num_actual_tokens],
                     pad_slot_id=PAD_SLOT_ID,
                     silu_activation=self.activation in ["silu", "swish"],
                     use_qk_l2norm_in_kernel=getattr(
@@ -778,11 +790,12 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 )
                 return
             except (AttributeError, RuntimeError) as exc:
-                if getattr(self, "prefix", "") == "language_model.model.layers.0.linear_attn":
+                if (
+                    getattr(self, "prefix", "")
+                    == "language_model.model.layers.0.linear_attn"
+                ):
                     _append_qwen35_runtime_debug(
-                        "DECODE_COMBINED_PACKED_FALLBACK {}: {}".format(
-                            type(exc).__name__, exc
-                        )
+                        f"DECODE_COMBINED_PACKED_FALLBACK {type(exc).__name__}: {exc}"
                     )
 
         mixed_qkv = causal_conv1d_update(
@@ -845,9 +858,7 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 device=device,
                 dtype=dtype,
             )
-            g = torch.randn(
-                1, num_tokens, num_v_heads, device=device, dtype=dtype
-            )
+            g = torch.randn(1, num_tokens, num_v_heads, device=device, dtype=dtype)
             beta = torch.randn_like(g)
             state = torch.zeros(
                 1,
@@ -857,9 +868,7 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 device=device,
                 dtype=state_dtype,
             )
-            cu_seqlens = torch.tensor(
-                [0, num_tokens], device=device, dtype=torch.int32
-            )
+            cu_seqlens = torch.tensor([0, num_tokens], device=device, dtype=torch.int32)
 
             try:
                 chunk_gated_delta_rule(
@@ -1020,9 +1029,7 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
             mixed_qkv_non_spec
         )
         if getattr(self, "expand_qk_heads_for_gdn", True):
-            query_spec, key_spec = self._expand_qk_heads_for_gdn(
-                query_spec, key_spec
-            )
+            query_spec, key_spec = self._expand_qk_heads_for_gdn(query_spec, key_spec)
             query_non_spec, key_non_spec = self._expand_qk_heads_for_gdn(
                 query_non_spec, key_non_spec
             )
@@ -1055,9 +1062,7 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 beta_non_spec = beta
 
         # 2. Recurrent attention
-        use_qk_l2norm_in_kernel = getattr(
-            self, "use_qk_l2norm_in_kernel_for_gdn", True
-        )
+        use_qk_l2norm_in_kernel = getattr(self, "use_qk_l2norm_in_kernel_for_gdn", True)
 
         # 2.1: Process the multi-query part
         if spec_sequence_masks is not None:
@@ -1131,20 +1136,12 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 self, "use_transposed_state_for_packed_decode", False
             )
             cached_state = ssm_state[non_spec_state_indices_tensor]
-            if getattr(self, "prefix", "") == "language_model.model.layers.0.linear_attn":
+            if (
+                getattr(self, "prefix", "")
+                == "language_model.model.layers.0.linear_attn"
+            ):
                 _append_qwen35_runtime_debug(
-                    "PREFILL q={} k={} v={} g={} beta={} q_stride={} k_stride={} v_stride={} g_stride={} beta_stride={}".format(
-                        tuple(query_non_spec.shape) if query_non_spec is not None else None,
-                        tuple(key_non_spec.shape) if key_non_spec is not None else None,
-                        tuple(value_non_spec.shape) if value_non_spec is not None else None,
-                        tuple(g_non_spec.shape) if g_non_spec is not None else None,
-                        tuple(beta_non_spec.shape) if beta_non_spec is not None else None,
-                        tuple(query_non_spec.stride()) if query_non_spec is not None else None,
-                        tuple(key_non_spec.stride()) if key_non_spec is not None else None,
-                        tuple(value_non_spec.stride()) if value_non_spec is not None else None,
-                        tuple(g_non_spec.stride()) if g_non_spec is not None else None,
-                        tuple(beta_non_spec.stride()) if beta_non_spec is not None else None,
-                    )
+                    f"PREFILL q={tuple(query_non_spec.shape) if query_non_spec is not None else None} k={tuple(key_non_spec.shape) if key_non_spec is not None else None} v={tuple(value_non_spec.shape) if value_non_spec is not None else None} g={tuple(g_non_spec.shape) if g_non_spec is not None else None} beta={tuple(beta_non_spec.shape) if beta_non_spec is not None else None} q_stride={tuple(query_non_spec.stride()) if query_non_spec is not None else None} k_stride={tuple(key_non_spec.stride()) if key_non_spec is not None else None} v_stride={tuple(value_non_spec.stride()) if value_non_spec is not None else None} g_stride={tuple(g_non_spec.stride()) if g_non_spec is not None else None} beta_stride={tuple(beta_non_spec.stride()) if beta_non_spec is not None else None}"
                 )
             capability = current_platform.get_device_capability()
             use_sigmoid_prefill_for_split_qwen35 = (
@@ -1241,20 +1238,12 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 target_uses_kv_layout=cache_uses_kv_layout,
             ).to(ssm_state.dtype)
         elif attn_metadata.num_decodes > 0:
-            if getattr(self, "prefix", "") == "language_model.model.layers.0.linear_attn":
+            if (
+                getattr(self, "prefix", "")
+                == "language_model.model.layers.0.linear_attn"
+            ):
                 _append_qwen35_runtime_debug(
-                    "DECODE q={} k={} v={} g={} beta={} q_stride={} k_stride={} v_stride={} g_stride={} beta_stride={}".format(
-                        tuple(query_non_spec.shape) if query_non_spec is not None else None,
-                        tuple(key_non_spec.shape) if key_non_spec is not None else None,
-                        tuple(value_non_spec.shape) if value_non_spec is not None else None,
-                        tuple(g_non_spec.shape) if g_non_spec is not None else None,
-                        tuple(beta_non_spec.shape) if beta_non_spec is not None else None,
-                        tuple(query_non_spec.stride()) if query_non_spec is not None else None,
-                        tuple(key_non_spec.stride()) if key_non_spec is not None else None,
-                        tuple(value_non_spec.stride()) if value_non_spec is not None else None,
-                        tuple(g_non_spec.stride()) if g_non_spec is not None else None,
-                        tuple(beta_non_spec.stride()) if beta_non_spec is not None else None,
-                    )
+                    f"DECODE q={tuple(query_non_spec.shape) if query_non_spec is not None else None} k={tuple(key_non_spec.shape) if key_non_spec is not None else None} v={tuple(value_non_spec.shape) if value_non_spec is not None else None} g={tuple(g_non_spec.shape) if g_non_spec is not None else None} beta={tuple(beta_non_spec.shape) if beta_non_spec is not None else None} q_stride={tuple(query_non_spec.stride()) if query_non_spec is not None else None} k_stride={tuple(key_non_spec.stride()) if key_non_spec is not None else None} v_stride={tuple(value_non_spec.stride()) if value_non_spec is not None else None} g_stride={tuple(g_non_spec.stride()) if g_non_spec is not None else None} beta_stride={tuple(beta_non_spec.stride()) if beta_non_spec is not None else None}"
                 )
             capability = current_platform.get_device_capability()
             if (
@@ -1290,14 +1279,13 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                     use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
                 )
             else:
-                force_local_recurrent_decode = (
-                    getattr(self, "use_local_recurrent_decode_for_gdn", False)
-                    or (
-                        current_platform.is_rocm()
-                        and capability is not None
-                        and capability.major == 9
-                        and capability.minor == 0
-                    )
+                force_local_recurrent_decode = getattr(
+                    self, "use_local_recurrent_decode_for_gdn", False
+                ) or (
+                    current_platform.is_rocm()
+                    and capability is not None
+                    and capability.major == 9
+                    and capability.minor == 0
                 )
                 if force_local_recurrent_decode:
                     core_attn_out_packed = torch.empty(
@@ -1402,9 +1390,6 @@ class Qwen3NextAttention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
-        self.dual_chunk_attention_config = getattr(
-            config, "dual_chunk_attention_config", None
-        )
         self.attn_output_gate = getattr(config, "attn_output_gate", True)
 
         self.qkv_proj = QKVParallelLinear(
@@ -1430,7 +1415,6 @@ class Qwen3NextAttention(nn.Module):
             head_size=self.head_dim,
             max_position=config.max_position_embeddings,
             rope_parameters=config.rope_parameters,
-            dual_chunk_attention_config=self.dual_chunk_attention_config,
             mrope_positions_factor=mrope_positions_factor,
         )
 
@@ -1452,12 +1436,6 @@ class Qwen3NextAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             attn_type=attn_type,
-            **{
-                "layer_idx": extract_layer_index(prefix),
-                "dual_chunk_attention_config": self.dual_chunk_attention_config,
-            }
-            if self.dual_chunk_attention_config
-            else {},
         )
 
         self.q_norm = Qwen3NextRMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -1478,22 +1456,21 @@ class Qwen3NextAttention(nn.Module):
             torch.float16,
             torch.bfloat16,
         )
-        self.use_fused_qk_norm_rope_gate = (
+        self.supports_fused_qk_norm_rope_gate = (
             self.attn_output_gate
             and getattr(self.rotary_emb, "is_neox_style", False)
-            and (
-                current_platform.is_cuda()
-                or current_platform.is_xpu()
-                or (
-                    current_platform.is_rocm()
-                    and (capability := current_platform.get_device_capability())
-                    is not None
-                    and capability.major == 9
-                    and capability.minor == 0
-                )
-            )
             and supports_dtype
             and (text_only or supports_mrope)
+        )
+        self.use_fused_qk_norm_rope_gate = self.supports_fused_qk_norm_rope_gate and (
+            current_platform.is_cuda()
+            or current_platform.is_xpu()
+            or (
+                current_platform.is_rocm()
+                and (capability := current_platform.get_device_capability()) is not None
+                and capability.major == 9
+                and capability.minor == 0
+            )
         )
 
         # Off by default; Qwen3.5 enables the fused sigmoid-gate-mul Triton
@@ -1508,7 +1485,7 @@ class Qwen3NextAttention(nn.Module):
         """Return post-norm, post-RoPE (q, k, v) and the pre-sigmoid gate.
 
         Dispatches between the fused Triton kernel and the eager
-        split + QK-RMSNorm + RoPE path. ``gate`` is ``None`` when output
+        split + QK-RMSNorm + RoPE path. `gate` is `None` when output
         gating is disabled.
         """
         if self.use_fused_qk_norm_rope_gate:
@@ -1786,10 +1763,13 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
 
         self.vocab_size = config.vocab_size
 
-        self.embed_tokens = VocabParallelEmbedding(
-            self.vocab_size,
-            config.hidden_size,
-        )
+        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+            self.embed_tokens = VocabParallelEmbedding(
+                self.vocab_size,
+                config.hidden_size,
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
 
         def get_layer(prefix: str):
             return Qwen3NextDecoderLayer(
@@ -1995,11 +1975,14 @@ class Qwen3NextForCausalLM(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
 
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        if get_pp_group().is_last_rank:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+        else:
+            self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
@@ -2071,6 +2054,7 @@ class Qwen3NextForCausalLM(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
 

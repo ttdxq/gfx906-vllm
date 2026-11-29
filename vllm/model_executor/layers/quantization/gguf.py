@@ -7,7 +7,7 @@ from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from threading import Lock
 from types import MappingProxyType
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import gguf
 import torch
@@ -52,6 +52,9 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 
 logger = init_logger(__name__)
 
@@ -495,8 +498,10 @@ class _GGUFMoEWorkspace:
                 stream.wait_event(self.done)
             self.buffer.record_stream(stream)
             output = self.buffer[:output_bytes].view(x.dtype).view(tokens * top_k, rows)
-            quant_x = self.buffer[quant_offset:size].view(torch.int32).view(
-                tokens, quant_cols
+            quant_x = (
+                self.buffer[quant_offset:size]
+                .view(torch.int32)
+                .view(tokens, quant_cols)
             )
             try:
                 yield output, quant_x
@@ -993,10 +998,7 @@ IQ_MOE_MMQ_QUANT_TYPES = {
     WeightType.IQ4_NL,
 }
 MOE_MMQ_QUANT_TYPES = (
-    STANDARD_QUANT_TYPES
-    | KQUANT_TYPES
-    | IQ_MOE_MMQ_QUANT_TYPES
-    | Q2_0_QUANT_TYPES
+    STANDARD_QUANT_TYPES | KQUANT_TYPES | IQ_MOE_MMQ_QUANT_TYPES | Q2_0_QUANT_TYPES
 )
 
 
@@ -2056,9 +2058,7 @@ def _fused_moe_gguf(
                 staging.lease(
                     topk_ids,
                     w1.shape[0],
-                    compact=staging.can_compact(
-                        w1, w2, w1_offloaded, w2_offloaded
-                    ),
+                    compact=staging.can_compact(w1, w2, w1_offloaded, w2_offloaded),
                 )
             )
         return _fused_moe_gguf_impl(

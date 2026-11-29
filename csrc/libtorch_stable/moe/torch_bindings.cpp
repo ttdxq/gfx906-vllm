@@ -36,6 +36,23 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
   m.def(
       "moe_weighted_sum(Tensor input, Tensor weights, Tensor! output) -> ()");
 
+#ifdef USE_CUDA
+  m.def(
+      "muse_spark_routing(Tensor! topk_weights, Tensor! topk_ids, "
+      "Tensor logits, Tensor bias, float multiplier, float route_scale, "
+      "float division_eps, Tensor? is_padding) -> ()");
+
+  // Fused globalize + align + sort for the DeepEP-v2 humming INDEXED decode
+  // path (one launch; num_recv read on device from psum[-1], cudagraph-safe).
+  m.def(
+      "fused_globalize_align_block_size(Tensor! topk_idx, Tensor psum,"
+      "                     int rank_expert_offset, int global_num_experts,"
+      "                     int local_num_experts, int block_size,"
+      "                     Tensor! sorted_ids, Tensor! expert_ids,"
+      "                     Tensor! num_tokens_post_pad,"
+      "                     Tensor(a!)? scatter_idx=None) -> ()");
+#endif
+
   // Aligning the number of tokens to be processed by each expert such
   // that it is divisible by the block size.
   m.def(
@@ -79,13 +96,20 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "Tensor expert_ids, Tensor num_tokens_post_pad, "
       "int top_k, int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, "
       "int bit) -> Tensor");
+#ifdef VLLM_ENABLE_LUT_B_MOE
+  // Rubin LUT-B weight x MXFP8 activation grouped GEMM.
+  m.def(
+      "lut_b_moe_gemm(Tensor a, Tensor a_scales, Tensor b, Tensor! c, "
+      "Tensor? topk_weights, Tensor sorted_token_ids, Tensor expert_ids, "
+      "Tensor num_tokens_post_padded, int top_k) -> ()");
+#endif
 
 #ifndef USE_ROCM
 
   m.def(
       "moe_wna16_marlin_gemm(Tensor! a, Tensor? c_or_none,"
       "Tensor! b_q_weight, Tensor? b_bias_or_none,"
-      "Tensor! b_scales, Tensor? a_scales, Tensor? global_scale, Tensor? "
+      "Tensor! b_scales, Tensor? global_scale, Tensor? "
       "b_zeros_or_none,"
       "Tensor! workspace,"
       "Tensor sorted_token_ids,"
@@ -139,7 +163,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
   m.def(
       "grouped_topk(Tensor scores, int n_group, int "
       "topk_group, int topk, bool renormalize, float "
-      "routed_scaling_factor, Tensor bias, int scoring_func) -> (Tensor, "
+      "routed_scaling_factor, Tensor bias, int scoring_func, Tensor? "
+      "is_padding=None) -> (Tensor, "
       "Tensor)");
 #endif
 }
@@ -154,7 +179,15 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
          TORCH_BOX(&batched_moe_align_block_size));
   m.impl("moe_lora_align_block_size", TORCH_BOX(&moe_lora_align_block_size));
   m.impl("moe_wna16_gemm", TORCH_BOX(&moe_wna16_gemm));
+#ifdef VLLM_ENABLE_LUT_B_MOE
+  m.impl("lut_b_moe_gemm", TORCH_BOX(&lut_b_moe_gemm));
+#endif
   m.impl("moe_weighted_sum", TORCH_BOX(&moe_weighted_sum));
+#ifdef USE_CUDA
+  m.impl("muse_spark_routing", TORCH_BOX(&muse_spark_routing));
+  m.impl("fused_globalize_align_block_size",
+         TORCH_BOX(&fused_globalize_align_block_size));
+#endif
 #ifndef USE_ROCM
   m.impl("shuffle_rows", TORCH_BOX(&shuffle_rows));
   m.impl("grouped_topk", TORCH_BOX(&grouped_topk));

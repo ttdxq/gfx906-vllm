@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import TypeAlias, cast
-from typing_extensions import assert_never
+from typing import TypeAlias, assert_never, cast
 
 from fastapi.responses import Response, StreamingResponse
 
@@ -12,7 +11,7 @@ from vllm.utils.serial_utils import EmbedDType, Endianness
 
 from ..base.io_processor import PoolingIOProcessor
 from ..base.serving import PoolingServing
-from ..typing import PoolingServeContext
+from ..types import PoolingServeContext
 from ..utils import (
     BytesEncodingFormat,
     JsonEncodingFormat,

@@ -13,6 +13,9 @@ import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
+from vllm.model_executor.determinism.batch_invariant_configs import (
+    get_batch_invariant_moe_config,
+)
 from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
     apply_moe_activation,
@@ -28,6 +31,7 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
 from vllm.model_executor.layers.fused_moe.utils import (
     enable_swap_ab,
     moe_kernel_quantize_input,
+    moe_use_td_hw_supported,
     resolve_moe_use_td,
     warn_if_moe_use_td_ineffective,
 )
@@ -110,6 +114,8 @@ def fused_moe_kernel_gptq_awq(
     has_zp: tl.constexpr,
     use_int4_w4a16: tl.constexpr,
     use_int8_w8a16: tl.constexpr,
+    # int4_w4a16 only.
+    USE_TD: tl.constexpr = False,
 ):
     """Implements the fused computation for a Mixture of Experts (MOE) using
     token and expert matrices.
@@ -184,25 +190,45 @@ def fused_moe_kernel_gptq_awq(
 
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-    a_ptrs = a_ptr + (
-        offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
-    )
 
-    if use_int4_w4a16:
-        b_ptrs = (
-            b_ptr
-            + off_experts * stride_be
-            + (offs_k[:, None] // 2) * stride_bk
-            + offs_bn[None, :] * stride_bn
+    if USE_TD:
+        m_td = num_valid_tokens // top_k
+        a_desc = tl.make_tensor_descriptor(
+            base=a_ptr,
+            shape=(m_td, K),
+            strides=(stride_am, stride_ak),
+            block_shape=(1, BLOCK_SIZE_K),
         )
-        b_shifter = (offs_k[:, None] % 2) * 4
-    elif use_int8_w8a16:
-        b_ptrs = (
-            b_ptr
-            + off_experts * stride_be
-            + offs_k[:, None] * stride_bk
-            + offs_bn[None, :] * stride_bn
+        # Padding entries (offs_token == num_valid_tokens) gather row m_td,
+        # one past the end: the descriptor fills it with zeros and those rows
+        # are masked at the store.
+        gather_idx = (offs_token // top_k).to(tl.int32)
+        # B is packed 2 nibbles/byte along K: (E, N, K // 2) bytes.
+        b_desc = tl.make_tensor_descriptor(
+            base=b_ptr + off_experts * stride_be,
+            shape=(N, K // 2),
+            strides=(stride_bn, stride_bk),
+            block_shape=(BLOCK_SIZE_N, BLOCK_SIZE_K // 2),
         )
+    else:
+        a_ptrs = a_ptr + (
+            offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
+        )
+        if use_int4_w4a16:
+            b_ptrs = (
+                b_ptr
+                + off_experts * stride_be
+                + (offs_k[:, None] // 2) * stride_bk
+                + offs_bn[None, :] * stride_bn
+            )
+            b_shifter = (offs_k[:, None] % 2) * 4
+        elif use_int8_w8a16:
+            b_ptrs = (
+                b_ptr
+                + off_experts * stride_be
+                + offs_k[:, None] * stride_bk
+                + offs_bn[None, :] * stride_bn
+            )
 
     if not has_zp and use_int4_w4a16:
         b_zp_num = 8
@@ -228,14 +254,22 @@ def fused_moe_kernel_gptq_awq(
             k_mask = None
             k_other = None
 
-        a = tl.load(
-            a_ptrs,
-            mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
-            other=0.0,
-        )
-        b = tl.load(b_ptrs)
-        if use_int4_w4a16:
-            b = (b >> b_shifter) & 0xF
+        if USE_TD:
+            a = a_desc.gather(gather_idx, k * BLOCK_SIZE_K)
+            # Interleave along the K // 2 axis before transposing.
+            b_packed = b_desc.load([pid_n * BLOCK_SIZE_N, (k * BLOCK_SIZE_K) // 2])
+            b_lo = b_packed & 0xF  # even k
+            b_hi = (b_packed >> 4) & 0xF  # odd k
+            b = tl.interleave(b_lo, b_hi).T
+        else:
+            a = tl.load(
+                a_ptrs,
+                mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
+                other=0.0,
+            )
+            b = tl.load(b_ptrs)
+            if use_int4_w4a16:
+                b = (b >> b_shifter) & 0xF
 
         b_scale_ptrs = (
             b_scale_ptr
@@ -275,12 +309,13 @@ def fused_moe_kernel_gptq_awq(
             b = ((b.to(tl.float32) - b_zp_num) * b_scale).to(compute_type)
         accumulator = tl.dot(a, b, acc=accumulator)
 
-        # Advance the ptrs to the next K block.
-        a_ptrs += BLOCK_SIZE_K * stride_ak
-        if use_int4_w4a16:
-            b_ptrs += (BLOCK_SIZE_K // 2) * stride_bk
-        else:
-            b_ptrs += BLOCK_SIZE_K * stride_bk
+        if not USE_TD:
+            # Advance the ptrs to the next K block.
+            a_ptrs += BLOCK_SIZE_K * stride_ak
+            if use_int4_w4a16:
+                b_ptrs += (BLOCK_SIZE_K // 2) * stride_bk
+            else:
+                b_ptrs += BLOCK_SIZE_K * stride_bk
 
     if MUL_ROUTED_WEIGHT:
         moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0)
@@ -309,6 +344,7 @@ def fused_moe_kernel(
     sorted_token_ids_ptr,
     expert_ids_ptr,
     num_tokens_post_padded_ptr,
+    a_desc,
     # Matrix dimensions
     N,
     K,
@@ -354,6 +390,8 @@ def fused_moe_kernel(
     # Tensor-descriptor path for the A gather and B load in the K-loop.
     USE_TD: tl.constexpr = False,
     USE_TMA_B: tl.constexpr = False,
+    USE_TMA_A: tl.constexpr = False,
+    C_IS_SORTED: tl.constexpr = False,
 ):
     """Implements the fused computation for a Mixture of Experts (MOE) using
     token and expert matrices.
@@ -432,8 +470,8 @@ def fused_moe_kernel(
             stride_cn,
             pid_n,
             N,
-            offs_token,
-            token_mask,
+            offs_token_id if C_IS_SORTED else offs_token,
+            (offs_token_id < EM) if C_IS_SORTED else token_mask,
             BLOCK_SIZE_M,
             BLOCK_SIZE_N,
             compute_type,
@@ -445,6 +483,9 @@ def fused_moe_kernel(
     # TD gather and the SWAP_AB accumulator layout are mutually exclusive.
     tl.static_assert(not (USE_TD and SWAP_AB))
     tl.static_assert(not (USE_TD and USE_TMA_B))
+    tl.static_assert(not (USE_TMA_A and USE_TD))
+    tl.static_assert(not USE_TMA_A or USE_TMA_B)
+    tl.static_assert(not (C_IS_SORTED and naive_block_assignment))
     if USE_TD:
         # ``tt.descriptor_gather`` requires block_shape[0] == 1 and i32 idx.
         m_td = num_valid_tokens // top_k
@@ -471,9 +512,10 @@ def fused_moe_kernel(
             + (offs_bn[:, None] * stride_bn + offs_k[None, :] * stride_bk)
         )
     else:
-        a_ptrs = a_ptr + (
-            offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
-        )
+        if not USE_TMA_A:
+            a_ptrs = a_ptr + (
+                offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
+            )
         b_ptrs = (
             b_ptr
             + off_experts * stride_be
@@ -488,8 +530,12 @@ def fused_moe_kernel(
     if use_fp8_w8a8 or use_int8_w8a8:
         # block-wise
         if group_k > 0 and group_n > 0:
-            a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * stride_asm
-            offs_bsn = offs_bn // group_n
+            a_scale_rows = offs_token_id if USE_TMA_A else offs_token // top_k
+            a_scale_ptrs = a_scale_ptr + a_scale_rows * stride_asm
+            if group_n >= BLOCK_SIZE_N and group_n % BLOCK_SIZE_N == 0:
+                offs_bsn = pid_n * BLOCK_SIZE_N // group_n
+            else:
+                offs_bsn = offs_bn // group_n
             b_scale_ptrs = (
                 b_scale_ptr + off_experts * stride_bse + offs_bsn * stride_bsn
             )
@@ -525,6 +571,10 @@ def fused_moe_kernel(
         if USE_TD:
             a = a_desc.gather(gather_idx, k * BLOCK_SIZE_K)
             b = b_desc.load([pid_n * BLOCK_SIZE_N, k * BLOCK_SIZE_K]).T
+        elif USE_TMA_A:
+            a = a_desc.load([pid_m * BLOCK_SIZE_M, k * BLOCK_SIZE_K])
+            if SWAP_AB:
+                a = a.T
         elif SWAP_AB:
             a_mask = (offs_k[:, None] < K - k * BLOCK_SIZE_K) & token_mask[None, :]
             a = tl.load(a_ptrs, mask=a_mask, other=0.0)
@@ -558,7 +608,12 @@ def fused_moe_kernel(
                     a_scale_ptrs + offs_ks * stride_ask, mask=token_mask, other=0.0
                 )
                 b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk)
-                if SWAP_AB:
+                if group_n >= BLOCK_SIZE_N and group_n % BLOCK_SIZE_N == 0:
+                    if SWAP_AB:
+                        accumulator += tl.dot(b, a) * b_scale * a_scale[None, :]
+                    else:
+                        accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale
+                elif SWAP_AB:
                     accumulator += tl.dot(b, a) * b_scale[:, None] * a_scale[None, :]
                 else:
                     accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
@@ -575,7 +630,8 @@ def fused_moe_kernel(
             accumulator += tl.dot(a, b)
         if not USE_TD:
             # Advance the ptrs to the next K block.
-            a_ptrs += BLOCK_SIZE_K * stride_ak
+            if not USE_TMA_A:
+                a_ptrs += BLOCK_SIZE_K * stride_ak
             b_ptrs += BLOCK_SIZE_K * stride_bk
 
     if SWAP_AB:
@@ -617,8 +673,13 @@ def fused_moe_kernel(
     # -----------------------------------------------------------
     # Write back the block of the output
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
-    c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
+    c_rows = offs_token_id if C_IS_SORTED else offs_token
+    c_ptrs = c_ptr + stride_cm * c_rows[:, None] + stride_cn * offs_cn[None, :]
+    c_mask = (c_rows[:, None] < EM if C_IS_SORTED else token_mask[:, None]) & (
+        offs_cn[None, :] < N
+    )
+    if C_IS_SORTED:
+        accumulator = tl.where(token_mask[:, None], accumulator, 0)
     tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
@@ -631,7 +692,7 @@ def invoke_fused_moe_wna16_cuda_kernel(
     B_scale: torch.Tensor | None,
     B_zp: torch.Tensor | None,
     topk_weights: torch.Tensor | None,
-    sorted_token_ids: torch.Tensor | None,
+    sorted_token_ids: torch.Tensor,
     expert_ids: torch.Tensor,
     num_tokens_post_padded: torch.Tensor,
     mul_routed_weight: bool,
@@ -645,7 +706,11 @@ def invoke_fused_moe_wna16_cuda_kernel(
 
     M = A.size(0)
     num_tokens = M * top_k
-    bit = 4
+    bit = (
+        8
+        if current_platform.is_rocm() and on_gfx906() and B.size(2) == A.size(1)
+        else 4
+    )
 
     config = config.copy()
     config.update(
@@ -699,10 +764,34 @@ def invoke_fused_moe_wna16_triton_kernel(
     use_int8_w8a16: bool,
     use_int4_w4a16: bool,
     block_shape: list[int] | None,
+    num_input_tokens: int | None = None,
 ):
     assert B_scale is not None and B_scale.ndim == 3
     assert B_zp is None or B_zp.ndim == 3
     assert block_shape is not None and block_shape[0] == 0
+
+    if (
+        current_platform.is_rocm()
+        and on_gfx906()
+        and block_shape[1] in (32, 64, 128)
+        and (use_int4_w4a16 or use_int8_w8a16)
+    ):
+        invoke_fused_moe_wna16_cuda_kernel(
+            A,
+            B,
+            C,
+            B_scale,
+            B_zp,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            top_k,
+            config,
+            block_shape,
+        )
+        return
 
     M = A.size(0)
     num_tokens = M * top_k
@@ -732,6 +821,41 @@ def invoke_fused_moe_wna16_triton_kernel(
             block_size_m=config["BLOCK_SIZE_M"],
         )
     )
+
+    # The down projection gets num_input_tokens * top_k rows (and top_k=1),
+    # so A.size(0) is the MoE layer's token count only for the first GEMM.
+    if num_input_tokens is None:
+        num_input_tokens = M
+    use_td = (
+        use_int4_w4a16
+        and resolve_moe_use_td()
+        and moe_use_td_hw_supported()
+        # TD and pointer paths may round differently: keep every batch size
+        # on one path.
+        and not envs.VLLM_BATCH_INVARIANT
+        # tensor_descriptor.gather() needs at least 8 rows.
+        and config["BLOCK_SIZE_M"] >= 8
+        # TD was ~40% slower than the pointer path at BLOCK_SIZE_M=32 on
+        # Arc Pro B60. Not measured on other devices, so keep the pointer
+        # path there as well.
+        and config["BLOCK_SIZE_M"] != 32
+        # Descriptor setup does not pay off for single-token batches.
+        and num_input_tokens > 1
+        # The packed-byte B descriptor needs an inner block of >= 16 bytes.
+        and config["BLOCK_SIZE_K"] >= 32
+    )
+    if use_td and A.size(1) % config["BLOCK_SIZE_K"] != 0:
+        # Same fallback as invoke_fused_moe_triton_kernel: the TD path is
+        # not validated with a K tail.
+        logger.warning_once(
+            "Disabling VLLM_TRITON_USE_TD for this WNA16 MoE launch: K=%d is "
+            "not a multiple of BLOCK_SIZE_K=%d.",
+            A.size(1),
+            config["BLOCK_SIZE_K"],
+        )
+        use_td = False
+    if use_td:
+        set_triton_allocator(A.device)
 
     fused_moe_kernel_gptq_awq[grid](
         A,
@@ -768,6 +892,7 @@ def invoke_fused_moe_wna16_triton_kernel(
         has_zp=B_zp is not None,
         use_int4_w4a16=use_int4_w4a16,
         use_int8_w8a16=use_int8_w8a16,
+        USE_TD=use_td,
         **config,
     )
 
@@ -793,10 +918,15 @@ def invoke_fused_moe_triton_kernel(
     per_channel_quant: bool,
     block_shape: list[int] | None = None,
     B_bias: torch.Tensor | None = None,
+    per_out_ch_quant: bool | None = None,
+    A_is_sorted: bool = False,
+    C_is_sorted: bool = False,
 ):
     assert topk_weights is not None or not mul_routed_weight
-    assert topk_weights is None or topk_weights.stride(1) == 1
+    if topk_weights is not None and not topk_weights.is_contiguous():
+        raise ValueError("topk_weights must be contiguous")
     assert sorted_token_ids is None or sorted_token_ids.stride(0) == 1
+    assert not (A_is_sorted or C_is_sorted) or sorted_token_ids is not None
 
     if use_fp8_w8a8:
         SWAP_AB = enable_swap_ab(config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"])
@@ -832,10 +962,10 @@ def invoke_fused_moe_triton_kernel(
         assert B_scale is None
 
     M = A.size(0)
-    num_tokens = M * top_k
+    num_tokens = C.size(0) * C.size(1) if A_is_sorted else M * top_k
     if sorted_token_ids is not None:
         EM = sorted_token_ids.size(0)
-        if A.size(0) < config["BLOCK_SIZE_M"]:
+        if not A_is_sorted and A.size(0) < config["BLOCK_SIZE_M"]:
             # optimize for small batch_size.
             # We assume that top_ids of each token is unique,
             # so num_valid_experts <= batch_size <= BLOCK_SIZE_M,
@@ -862,7 +992,10 @@ def invoke_fused_moe_triton_kernel(
         and block_shape is not None
         and all(block_shape)
         and current_platform.is_cuda()
-        and current_platform.is_device_capability(90)
+        and (
+            current_platform.is_device_capability_family(90)
+            or current_platform.is_device_capability_family(100)
+        )
         and B.device.type == "cuda"
         and B.is_contiguous()
         and B.size(1) % config["BLOCK_SIZE_N"] == 0
@@ -876,6 +1009,21 @@ def invoke_fused_moe_triton_kernel(
         b_desc = TensorDescriptor.from_tensor(
             B, [1, config["BLOCK_SIZE_N"], BLOCK_SIZE_K]
         )
+    use_tma_a = (
+        A_is_sorted
+        and use_tma_b
+        and A.is_contiguous()
+        and A.size(0) == EM
+        and A.size(1) % BLOCK_SIZE_K == 0
+        and A_scale is not None
+        and A_scale.ndim == 2
+        and A_scale.size(0) == EM
+    )
+    if A_is_sorted and not use_tma_a:
+        raise ValueError("Sorted MoE activation requires a valid A TMA descriptor")
+    a_desc = None
+    if use_tma_a:
+        a_desc = TensorDescriptor.from_tensor(A, [config["BLOCK_SIZE_M"], BLOCK_SIZE_K])
     if use_td and A.size(1) % BLOCK_SIZE_K != 0:
         # TD gather/load feeding tl.dot with a non-block-aligned K
         # miscompiles (~74% of output elements wrong) on real HW;
@@ -907,6 +1055,7 @@ def invoke_fused_moe_triton_kernel(
         sorted_token_ids,
         expert_ids,
         num_tokens_post_padded,
+        a_desc,
         B.size(1),
         B.size(2),
         EM,
@@ -942,6 +1091,8 @@ def invoke_fused_moe_triton_kernel(
         SWAP_AB=SWAP_AB,
         USE_TD=use_td,
         USE_TMA_B=use_tma_b,
+        USE_TMA_A=use_tma_a,
+        C_IS_SORTED=C_is_sorted,
         **config,
     )
 
@@ -968,9 +1119,12 @@ def dispatch_fused_moe_kernel(
     per_channel_quant: bool,
     block_shape: list[int] | None = None,
     B_bias: torch.Tensor | None = None,
+    per_out_ch_quant: bool | None = None,
+    num_input_tokens: int | None = None,
 ) -> None:
     assert topk_weights is not None or not mul_routed_weight
-    assert topk_weights is None or topk_weights.stride(1) == 1
+    if topk_weights is not None and not topk_weights.is_contiguous():
+        raise ValueError("topk_weights must be contiguous")
     assert sorted_token_ids is None or sorted_token_ids.stride(0) == 1
 
     M = A.size(0)
@@ -980,6 +1134,7 @@ def dispatch_fused_moe_kernel(
         block_shape is not None and block_shape[1] > 0
     ):
         assert B_bias is None
+        assert sorted_token_ids is not None
 
         use_moe_wna16_cuda = should_moe_wna16_use_cuda(
             num_valid_tokens=num_tokens,
@@ -1022,6 +1177,7 @@ def dispatch_fused_moe_kernel(
             use_int8_w8a16,
             use_int4_w4a16,
             block_shape,
+            num_input_tokens=num_input_tokens,
         )
 
     else:
@@ -1136,8 +1292,9 @@ def get_config_file_name(
     if "H200" in device_name.split("_"):
         device_name = "NVIDIA_H200"
     dtype_selector = "" if not dtype else f",dtype={dtype}"
-    block_shape_selector = ("" if not block_shape or not all(block_shape) else
-                            f",block_shape={block_shape}").replace(" ", "")
+    block_shape_selector = (
+        "" if not block_shape or not all(block_shape) else f",block_shape={block_shape}"
+    ).replace(" ", "")
     gfx906_names = [
         "Instinct_MI50",
         "Instinct_MI60",
@@ -1159,6 +1316,7 @@ def get_moe_configs(
     dtype: str | None,
     block_n: int | None = None,
     block_k: int | None = None,
+    down_moe: bool = False,
 ) -> dict[int, Any] | None:
     """Return optimized configurations for the fused MoE kernel.
 
@@ -1166,6 +1324,7 @@ def get_moe_configs(
     batch sizes to configurations of the fused_moe kernel. To evaluate the
     kernel on a given batch size bs, the closest batch size in the grid should
     be picked and the associated configuration chosen to invoke the kernel.
+    A down-projection config is optional and uses a separate `_down.json` file.
     """
     # Avoid optimizing for the batch invariant case. Use default config
     if envs.VLLM_BATCH_INVARIANT:
@@ -1175,6 +1334,8 @@ def get_moe_configs(
     # directory
     block_shape = [block_n, block_k] if block_n and block_k else None
     json_file_name = get_config_file_name(E, N, dtype, block_shape)
+    if down_moe:
+        json_file_name = json_file_name.removesuffix(".json") + "_down.json"
 
     config_file_paths = []
 
@@ -1207,12 +1368,12 @@ def get_moe_configs(
 
     # If no optimized configuration is available, we will use the default
     # configuration
-    logger.warning_once(
-        "Using default MoE config. Performance might be sub-optimal! "
-        "Config file not found at %s",
-        ", ".join(config_file_paths),
-        scope="local",
-    )
+    if not down_moe:
+        logger.warning_once(
+            "Using default MoE config. Performance might be sub-optimal! "
+            "Config file not found at %s",
+            ", ".join(config_file_paths),
+        )
     return None
 
 
@@ -1338,12 +1499,19 @@ def get_moe_wna16_block_config(
         return {"BLOCK_SIZE_N": block_size_n, "BLOCK_SIZE_K": block_size_k}
 
 
-def should_moe_wna16_use_cuda(num_valid_tokens: int, group_size: int,
-                              num_experts: int, bit: int):
+def should_moe_wna16_use_cuda(
+    num_valid_tokens: int, group_size: int, num_experts: int, bit: int
+):
     if current_platform.is_rocm() and on_gfx906():
         return bit in (4, 8) and group_size in [32, 64, 128]
-    return current_platform.is_cuda_alike() and bit in (4, 8) and \
-        group_size in [32, 64, 128] and num_valid_tokens / num_experts <= 6
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
+    return (
+        current_platform.is_cuda()
+        and bit == 4
+        and group_size in [32, 64, 128]
+        and num_valid_tokens / num_experts <= 6
+    )
 
 
 def get_default_config(
@@ -1356,13 +1524,7 @@ def get_default_config(
     block_shape: list[int] | None = None,
 ) -> dict[str, int]:
     if envs.VLLM_BATCH_INVARIANT:
-        return {
-            "BLOCK_SIZE_M": 64,
-            "BLOCK_SIZE_N": 64,
-            "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 8,
-            "SPLIT_K": 1,
-        }
+        return get_batch_invariant_moe_config(E, N, K, dtype, block_shape)
 
     # num_stages can cause triton.runtime.errors.OutOfResources on ROCm.
     num_stages_rocm = 2
@@ -1621,7 +1783,7 @@ direct_register_custom_op(
 
 def _weights_host_resident(*weights: torch.Tensor) -> bool:
     """True when any of the expert weights is read from host memory in place,
-    as UVA weight offloading (``--offload-backend uva``) leaves them."""
+    as UVA weight offloading (`--offload-backend uva`) leaves them."""
     return any(getattr(w, "_vllm_is_uva_offloaded", False) for w in weights)
 
 
@@ -1646,9 +1808,15 @@ def _prepare_expert_assignment(
     # path of the fused_moe_kernel kernel, which reads an expert's weights once
     # per (token, expert) pair. Not for weights in host memory: there every
     # repeated read crosses PCIe, so group each expert's tokens instead.
+    # On integrated/unified-memory GPUs (e.g. GB10 / DGX Spark), naive block
+    # assignment re-reads shared expert weights across multi-token batches,
+    # saturating unified memory bandwidth. Restrict naive assignment to
+    # num_tokens == 1 where no collision occurs.
+    device_idx = topk_ids.device.index if topk_ids.device.index is not None else 0
     naive_block_assignment = (
         expert_map is None
         and not weights_host_resident
+        and (num_tokens == 1 or not current_platform.is_integrated_gpu(device_idx))
         and num_tokens * top_k_num * 4 <= global_num_experts
         and not (
             (use_int8_w8a16 or use_int4_w4a16)
@@ -1937,6 +2105,8 @@ def fused_experts_impl(
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
         B_bias=w2_bias,
+        per_out_ch_quant=per_out_ch_quant,
+        num_input_tokens=num_tokens,
     )
 
     ops.moe_sum(

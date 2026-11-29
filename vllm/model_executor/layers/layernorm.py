@@ -171,8 +171,9 @@ class GemmaRMSNorm(CustomOp):
         return ir.ops.fused_add_rms_norm(x, residual, weight, self.variance_epsilon)
 
     @staticmethod
-    def _use_gfx906_kernel(x: torch.Tensor, weight: torch.Tensor,
-                           residual: torch.Tensor | None) -> bool:
+    def _use_gfx906_kernel(
+        x: torch.Tensor, weight: torch.Tensor, residual: torch.Tensor | None
+    ) -> bool:
         if not current_platform.is_rocm() or not x.is_cuda:
             return False
         try:
@@ -329,13 +330,13 @@ class RMSNormGated(CustomOp):
         """Pure-PyTorch RMS normalization with optional gating.
 
         This static method contains the full native logic so that both
-        ``forward_native`` and ``MatcherRMSNormGated`` (used by the
+        `forward_native` and `MatcherRMSNormGated` (used by the
         compilation pattern matcher) can share the same implementation.
 
         If *z* is not None and *norm_before_gate* is True:
-            ``out = rms_norm(x) * act(z)``
+            `out = rms_norm(x) * act(z)`
         If *z* is not None and *norm_before_gate* is False:
-            ``out = rms_norm(x * act(z))``
+            `out = rms_norm(x * act(z))`
         """
         x = x.float()
         weight = weight.float()

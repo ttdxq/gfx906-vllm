@@ -11,7 +11,8 @@ output equivalence against a torch eager reference.
 import pytest
 import torch
 
-import vllm.v1.attention.ops.triton_unified_attention as unified_attn
+import vllm.v1.attention.ops.triton_unified_attention_gfx906 as unified_attn
+from vllm.v1.attention.ops.triton_unified_attention import unified_attention
 from vllm.platforms import current_platform
 
 
@@ -138,7 +139,7 @@ def test_v1_unified_attention_gqa6_decode_matches_reference(kv_len: int, num_seq
     )
     softmax_segm_expsum = torch.empty_like(softmax_segm_max)
 
-    unified_attn.unified_attention(
+    unified_attention(
         q=q,
         k=k,
         v=v,
@@ -197,7 +198,7 @@ def test_v1_unified_attention_prefill_split_kv_matches_reference(
         1, -1
     )
 
-    unified_attn.unified_attention(
+    unified_attention(
         q=q,
         k=k,
         v=v,
@@ -263,7 +264,7 @@ def test_v1_unified_attention_prefill_matches_reference():
         1, -1
     )
 
-    unified_attn.unified_attention(
+    unified_attention(
         q=q,
         k=k,
         v=v,
@@ -354,7 +355,7 @@ def test_v1_unified_attention_spec_decode_split_kv_matches_reference(
     )
     softmax_segm_expsum = torch.empty_like(softmax_segm_max)
 
-    unified_attn.unified_attention(
+    unified_attention(
         q=q,
         k=k,
         v=v,
@@ -439,7 +440,7 @@ def test_v1_unified_attention_spec_decode_falls_back_below_workspace_rows(
     )
     softmax_segm_expsum = torch.empty_like(softmax_segm_max)
 
-    unified_attn.unified_attention(
+    unified_attention(
         q=q,
         k=k,
         v=v,
@@ -563,7 +564,7 @@ def test_v1_unified_attention_spec_hip_scan_matches_reference(
     )
     softmax_segm_expsum = torch.empty_like(softmax_segm_max)
 
-    unified_attn.unified_attention(
+    unified_attention(
         q=q,
         k=k,
         v=v,

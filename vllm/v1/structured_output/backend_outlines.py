@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
 try:
     from re import _constants, _parser  # type: ignore[attr-defined]
 except ImportError:  # Python 3.10: internal names live in the sre_* modules
     import sre_constants as _constants  # type: ignore[no-redef]
     import sre_parse as _parser  # type: ignore[no-redef]
-from typing import TYPE_CHECKING
 
 import torch
 from regex import escape as regex_escape
@@ -18,7 +19,6 @@ from regex import escape as regex_escape
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams
 from vllm.utils.import_utils import LazyLoader
-from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.structured_output.backend_types import (
     StructuredOutputBackend,
     StructuredOutputGrammar,
@@ -88,14 +88,6 @@ class OutlinesBackend(StructuredOutputBackend):
             vocab_size=self.vocab_size,
             eos_token_id=self.vocabulary.inner.get_eos_token_id(),
             guide=oc.Guide(index, max_rollback=max_rollback_tokens),
-        )
-
-    def allocate_token_bitmask(self, max_num_seqs: int) -> torch.Tensor:
-        return torch.full(
-            (max_num_seqs, (self.vocab_size + 31) // 32),
-            -1,
-            dtype=torch.int32,
-            pin_memory=PIN_MEMORY,
         )
 
     def destroy(self):

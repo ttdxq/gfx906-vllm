@@ -3,12 +3,9 @@
 """Unit tests for the V2 GPU-accelerated n-gram speculator.
 
 These tests target the Triton proposer in
-``vllm.v1.worker.gpu.spec_decode.ngram.speculator`` and complement the CPU
-``NgramProposer`` tests in ``test_ngram.py``. The GPU speculator follows a
-slightly different policy than the CPU one: when multiple n-gram matches of
-the same length exist, the GPU kernel picks the right-most (most recent)
-match inside the active context, whereas the CPU implementation returns the
-left-most. The expectations below reflect the GPU behavior.
+`vllm.v1.worker.gpu.spec_decode.ngram.speculator`. When multiple n-gram
+matches of the same length exist, the GPU kernel picks the right-most (most
+recent) match inside the active context.
 """
 
 from __future__ import annotations
@@ -215,7 +212,7 @@ def test_zero_sampled_disables_proposal():
 
 
 def test_tail_is_padded_when_few_tokens_after_match():
-    """Fewer than k tokens after the match → invalid tail slots use -1.
+    """Fewer than k tokens after the match → the tail is padded with -1.
 
     Tokens: [1, 2, 1, 2] (seq_len=4). Suffix (1, 2) matches at position 0
     (the match at position 2 is the suffix itself and is excluded). With

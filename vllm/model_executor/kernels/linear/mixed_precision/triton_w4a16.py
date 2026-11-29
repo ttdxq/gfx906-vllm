@@ -351,9 +351,11 @@ class TritonW4A16LinearKernel(MPLinearKernel):
         ):
             return (
                 False,
-                f"Group size {gs} not supported; "
-                f"supported: {TRITON_W4A16_SUPPORTED_GROUP_SIZES} "
-                f"or full K ({c.full_weight_shape[0]})",
+                (
+                    f"Group size {gs} not supported; "
+                    f"supported: {TRITON_W4A16_SUPPORTED_GROUP_SIZES} "
+                    f"or full K ({c.full_weight_shape[0]})"
+                ),
             )
 
         K = c.partition_weight_shape[0]
