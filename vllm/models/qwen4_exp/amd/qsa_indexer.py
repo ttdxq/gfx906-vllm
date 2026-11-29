@@ -358,6 +358,8 @@ class QSAIndexer(nn.Module):
         q: torch.Tensor,
         metadata: QSAIndexerMetadata,
         out: torch.Tensor | None,
+        *,
+        max_seq_len: int | None = None,
     ) -> torch.Tensor:
         from .ops.qsa import qsa_select_paged_tokens
 
@@ -374,7 +376,7 @@ class QSAIndexer(nn.Module):
             single_row_decode=(
                 metadata.num_prefills == 0 and metadata.decode_query_len == 1
             ),
-            max_seq_len=metadata.max_seq_len,
+            max_seq_len=metadata.max_seq_len if max_seq_len is None else max_seq_len,
         )
 
     def forward(

@@ -1,14 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import MethodType, SimpleNamespace
-
 import pytest
 import torch
 
-from vllm.models.qwen4_exp.amd.ops.qsa import qsa_sparse_paged_attention
 from vllm.models.qwen4_exp.amd.ops.qsa_decode import run_qsa_decode
-from vllm.models.qwen4_exp.amd.qsa_indexer import QSAIndexer
 from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
 from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
 from vllm.platforms import current_platform
@@ -18,106 +14,94 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _attention(mrope, context_length=32):
+def _attention(tmp_path, mrope, token_topk, context_length):
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import (
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
+
+    rope = {
+        "rope_type": "default",
+        "rope_theta": 1000000.0,
+        "partial_rotary_factor": 0.25,
+    }
+    if mrope:
+        rope["mrope_section"] = [11, 11, 10]
+    config = Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        hidden_size=640,
+        num_attention_heads=12,
+        num_key_value_heads=1,
+        head_dim=256,
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=token_topk,
+        indexer_compress_ratio=4,
+        max_position_embeddings=8192,
+        rope_parameters=rope,
+        eos_token_id=1,
+        ple_layer_ids=[],
+    )
+    config.save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), dtype="half", max_model_len=8192),
+        scheduler_config=SchedulerConfig(
+            max_model_len=8192,
+            max_num_batched_tokens=8192,
+            max_num_seqs=1,
+            is_encoder_decoder=False,
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        attn = Qwen4ExpQSAAttention(
+            vllm_config=vllm_config,
+            config=config,
+            layer_id=0,
+            prefix="model.layers.0.self_attn",
+        ).to(device="cuda", dtype=torch.float16)
+    for parameter in attn.parameters():
+        parameter.normal_(std=0.01)
+    # Bind cache storage just as the model runner does, using real owners.
     pages = (context_length + 7) // 16 + 1
-
-    def norm(size):
-        return SimpleNamespace(
-            weight=torch.randn(size, device="cuda", dtype=torch.float16) * 0.1,
-            variance_epsilon=1e-6,
-        )
-
-    raw = torch.randn(
+    attn.kv_cache = torch.randn(pages, 1, 16, 512, device="cuda", dtype=torch.float16)
+    raw_cache = attn.indexer.raw_key_cache
+    raw_cache.kv_cache = torch.randn(
         2, 4, 1, 140 if mrope else 128, device="cuda", dtype=torch.float16
     )
     if mrope:
-        raw[..., 128:].zero_()
-        raw[1, :, 0, 128:].view(torch.int64).copy_(
-            torch.arange(context_length - 4, context_length, device="cuda")[
-                :, None
-            ].expand(4, 3)
+        group_start = (context_length - 1) // 4 * 4
+        raw_cache.kv_cache[..., 128:].zero_()
+        raw_cache.kv_cache[1, :, 0, 128:].view(torch.int64).copy_(
+            torch.arange(group_start, group_start + 4, device="cuda")[:, None].expand(
+                4, 3
+            )
         )
-    rope = torch.randn(8192, 64, device="cuda", dtype=torch.float16)
-    indexer = SimpleNamespace(
-        index_n_heads=4,
-        index_head_dim=128,
-        indexer_dtype=torch.float16,
-        compress_ratio=4,
-        raw_key_cache=SimpleNamespace(
-            kv_cache=raw,
-            cache_rope_positions=mrope,
-            rope_position_offset=128,
-        ),
-        compressed_key_cache=SimpleNamespace(
-            kv_cache=torch.randn(pages, 4, 1, 128, device="cuda", dtype=torch.float16),
-        ),
-        q_layernorm=norm(128),
-        k_layernorm=norm(128),
-        rotary_emb=SimpleNamespace(cos_sin_cache=rope),
-        project=lambda hidden: (hidden[:, :512], hidden[:, 512:]),
+    attn.indexer.compressed_key_cache.kv_cache = torch.randn(
+        pages, 4, 1, 128, device="cuda", dtype=torch.float16
     )
-    if mrope:
-        indexer.rotary_emb.mrope_section = (11, 11, 10)
-    indexer._fused_prepare = MethodType(QSAIndexer._fused_prepare, indexer)
-    indexer._select = MethodType(QSAIndexer._select, indexer)
-    indexer.token_topk = 32
-    indexer.output_width = 35
-    attn = SimpleNamespace(
-        indexer=indexer,
-        kv_cache=torch.randn(pages, 1, 16, 512, device="cuda", dtype=torch.float16),
-        kv_cache_dtype="auto",
-        _k_scale_float=1.0,
-        _v_scale_float=1.0,
-        q_norm=norm(256),
-        k_norm=norm(256),
-        topk_indices_buffer=torch.empty(1, 35, device="cuda", dtype=torch.int32),
-    )
-
-    def forward(layer, query, kv, metadata, output, *, token_to_req):
-        key, value = kv.transpose(1, 2).split(256, dim=-1)
-        qsa_sparse_paged_attention(
-            query,
-            key,
-            value,
-            layer.topk_indices_buffer[:1],
-            metadata.block_table,
-            token_to_req,
-            output,
-        )
-
-    attn.impl = SimpleNamespace(forward=forward)
     return attn
 
 
 @pytest.mark.parametrize("mrope", [False, True])
 @pytest.mark.parametrize("token_topk", [32, 2048])
-@pytest.mark.parametrize("context_length", [32, 4096])
+@pytest.mark.parametrize("context_length", [3, 32, 4096, 4097, 4608])
 @torch.inference_mode()
 def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
-    mrope, token_topk, context_length
+    tmp_path, dist_init, mrope, token_topk, context_length
 ):
     """Replay exact kernels over advancing state with freshly allocated inputs."""
-    import copy
-
     torch.manual_seed(4047)
-    attn = _attention(mrope, context_length)
-    attn.indexer.token_topk = token_topk
-    attn.indexer.output_width = token_topk + 3
-    attn.topk_indices_buffer = torch.empty(
-        1, token_topk + 3, device="cuda", dtype=torch.int32
-    )
-    # Keep parameter/cache layouts identical, with independent state storage.
-    reference = copy.copy(attn)
-    reference.indexer = copy.copy(attn.indexer)
-    reference.indexer.raw_key_cache = copy.copy(attn.indexer.raw_key_cache)
-    reference.indexer.compressed_key_cache = copy.copy(
-        attn.indexer.compressed_key_cache
-    )
-    reference.indexer._fused_prepare = MethodType(
-        QSAIndexer._fused_prepare, reference.indexer
-    )
-    reference.indexer._select = MethodType(QSAIndexer._select, reference.indexer)
-    reference.topk_indices_buffer = torch.empty_like(attn.topk_indices_buffer)
+    attn = _attention(tmp_path, mrope, token_topk, context_length)
+    reference = _attention(tmp_path, mrope, token_topk, context_length)
+    reference.load_state_dict(attn.state_dict())
     for step, position in enumerate(range(context_length - 1, context_length + 7)):
         reference.kv_cache = attn.kv_cache.clone()
         reference.indexer.raw_key_cache.kv_cache = (
@@ -202,7 +186,7 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
             main.slot_mapping,
             expected_gate,
         )
-        reference.indexer._select(iq, compressed, reference.topk_indices_buffer)
+        reference.indexer._select(iq, compressed, reference.topk_indices_buffer[:1])
         reference.impl.forward(
             reference, mq, reference.kv_cache, main, expected, token_to_req=mapping
         )
@@ -213,7 +197,7 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
             (output, expected),
             (gate, expected_gate),
             (attn.kv_cache, reference.kv_cache),
-            (attn.topk_indices_buffer, reference.topk_indices_buffer),
+            (attn.topk_indices_buffer[:1], reference.topk_indices_buffer[:1]),
             (
                 attn.indexer.raw_key_cache.kv_cache,
                 reference.indexer.raw_key_cache.kv_cache,
@@ -223,7 +207,7 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
                 reference.indexer.compressed_key_cache.kv_cache,
             ),
         ]:
-            if actual is attn.topk_indices_buffer:
+            if actual.dtype == torch.int32:
                 # The existing atomic top-k emits an unordered selection.
                 actual = actual.sort().values
                 wanted = wanted.sort().values
@@ -232,7 +216,8 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
                 torch.testing.assert_close(actual, wanted, rtol=2e-3, atol=2e-3)
             else:
                 torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
-    # Eight decode steps cross three compressed-context widths. Each new
-    # width needs its own launch plan; steps within a width still replay it.
-    assert attn._native_decode_plans.builds == 3
-    assert attn._native_decode_plans.replays == 5
+    # Compressed columns grow every four tokens, but only a capacity boundary
+    # should rebuild the plan. Exact visible lengths still change on the GPU.
+    builds = 2 if context_length in (4096, 4608) else 1
+    assert attn._native_decode_plans.builds == builds
+    assert attn._native_decode_plans.replays == 8 - builds

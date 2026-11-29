@@ -61,6 +61,9 @@ vision tower even when a projector file is present; this also preserves
 automatic text prefill sizing.
 
 The AMD QSA backend supports FP16 activations and FP16 main and indexer caches.
+Native single-token QSA decode reuses submission plans within bounded workspace
+capacity buckets. Exact visible lengths remain GPU inputs, preserving sparse
+selection as the context grows and rebuilding at capacity or layout changes.
 Use `--dtype half` on gfx906. FP32 accumulation remains enabled for attention
 and normalization, and no BF16 opt-in is required.
 
