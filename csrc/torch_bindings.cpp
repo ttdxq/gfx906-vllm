@@ -25,6 +25,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       .def(torch::init<int64_t>())
       .def("add_kernel", &Qwen4ExpQSADecodePlan::add_kernel)
       .def("add_topk", &Qwen4ExpQSADecodePlan::add_topk)
+      .def("bind_inputs", &Qwen4ExpQSADecodePlan::bind_inputs)
+      .def("try_run", &Qwen4ExpQSADecodePlan::try_run)
       .def("run", &Qwen4ExpQSADecodePlan::run);
 #endif
   // vLLM custom ops

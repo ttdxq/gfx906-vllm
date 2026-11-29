@@ -473,6 +473,8 @@ steps:
   timeout_in_minutes: 40
   device: h200_35gb
   source_file_dependencies:
+  - csrc/rocm/qsa_decode_plan.h
+  - csrc/torch_bindings.cpp
   - vllm/models/qwen4_exp/
   - vllm/config/compilation.py
   - vllm/v1/attention/backends/short_conv_attn.py
