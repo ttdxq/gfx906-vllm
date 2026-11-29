@@ -44,6 +44,44 @@ _NATIVE_WEIGHT_TYPES = [
 _TEST_WEIGHT_STORAGE = []
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_native_moe_weighted_sum_preserves_sequential_rounding(dtype):
+    """Splitting hidden rows must retain expert order and each dtype boundary."""
+    torch.manual_seed(7319)
+    for tokens in (1, 4, 5):
+        for hidden in (1, 255, 257, 2560):
+            for topk in (1, 5, 10, 17):
+                for weight_dtype in (torch.float32, dtype):
+                    x = torch.randn(tokens, topk, hidden, device="cuda", dtype=dtype)
+                    weights = torch.randn(
+                        tokens, topk, device="cuda", dtype=weight_dtype
+                    )
+                    # Five tokens retain the original launch geometry. Compare
+                    # the same rows, including the native kernel's contraction
+                    # and dtype conversions, rather than a different reduction.
+                    reference_x = x.repeat(5, 1, 1)[:5].contiguous()
+                    reference_weights = weights.repeat(5, 1)[:5].contiguous()
+                    reference = torch.empty(5, hidden, device="cuda", dtype=dtype)
+                    ops.moe_weighted_sum(reference_x, reference_weights, reference)
+                    expected = reference[:tokens].clone()
+                    actual = torch.full_like(expected, float("nan"))
+                    ops.moe_weighted_sum(x, weights, actual)
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                    if tokens == 1 and hidden == 257 and topk == 10:
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            actual.fill_(float("nan"))
+                            ops.moe_weighted_sum(x, weights, actual)
+                        graph.replay()
+                        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                        x.zero_()
+                        graph.replay()
+                        torch.testing.assert_close(
+                            actual, torch.zeros_like(actual), atol=0, rtol=0
+                        )
+
+
 def _packed_moe_test_weights(qtype, experts, rows, cols):
     block, size = gguf.GGML_QUANT_SIZES[qtype]
     rng = np.random.default_rng(7319 + int(qtype))
