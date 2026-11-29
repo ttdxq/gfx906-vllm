@@ -179,6 +179,21 @@ Packed-weight copies are format independent; resident experts still follow
 the cache's supported quantization formats, device, stream, and serving limits. Set
 `VLLM_GGUF_MOE_PREFILL_REUSE=0` to restore full invalidation on each staging lease.
 
+Single-request eager GGUF hybrid models with chunked prefill and prefix caching
+can opt into cache pages aligned to the prefill token budget with
+`VLLM_GGUF_PREFILL_BLOCK_ALIGN=1`. The planner chooses the
+smallest legal page that divides the budget, respects all attention backend
+and SSM checkpoint alignments, and grows the minimum page by at most 50%.
+For example, a 4096-token budget and a 1600-token minimum page can use 2048-token
+pages, allowing full 4096-token chunks. Explicit `--block-size`, packed hybrid
+layouts, and heterogeneous KV cache dtypes keep their existing page selection.
+If no suitable page exists, the original size is retained. The scheduler still
+honors a smaller budget selected later by memory profiling, using private
+running state when a cache page requires multiple chunks. This policy is
+independent of the weight quantization format. It is disabled by default:
+larger pages consume more KV capacity, and fewer chunks do not guarantee
+better throughput. Measure both before enabling it for a workload.
+
 Eager prefill batches larger than four tokens share the W1 MMVQ output and
 Q8 activation scratch across layers and tail shapes. This scratch belongs
 to each runner execution slot and grows only during warmup. Larger unwarmed

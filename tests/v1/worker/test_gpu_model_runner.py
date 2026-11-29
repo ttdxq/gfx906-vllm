@@ -251,6 +251,146 @@ class _CheckpointingMambaLayer(MambaBase):
         return ()
 
 
+@pytest.mark.parametrize(
+    "budget,explicit_block,prefix,quantization,expected",
+    [
+        (4096, None, True, "gguf", 2048),
+        (2048, None, True, "gguf", 2048),
+        (3200, None, True, "gguf", 1600),
+        (768, None, True, "gguf", 1600),
+        (5000, None, True, "gguf", 1600),
+        (8192, None, True, "gguf", 2048),
+        (4096, 1600, True, "gguf", 1600),
+        (4096, None, False, "gguf", 1600),
+        (4096, None, True, None, 1600),
+    ],
+)
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_gguf_hybrid_pages_align_prefill_budget(
+    tmp_path,
+    monkeypatch,
+    budget,
+    explicit_block,
+    prefix,
+    quantization,
+    expected,
+    enabled,
+):
+    """Legal pages use the full prefill budget without overriding explicit sizes."""
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import (
+        CacheConfig,
+        ModelConfig,
+        ParallelConfig,
+        SchedulerConfig,
+        VllmConfig,
+    )
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSABackend
+
+    if enabled is None:
+        monkeypatch.delenv("VLLM_GGUF_PREFILL_BLOCK_ALIGN", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_GGUF_PREFILL_BLOCK_ALIGN", str(int(enabled)))
+    Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        eos_token_id=1,
+        hidden_size=2560,
+        num_attention_heads=24,
+        num_key_value_heads=2,
+        head_dim=256,
+        linear_num_key_heads=16,
+        linear_num_value_heads=48,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        hc_count=4,
+    ).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            dtype="half",
+            max_model_len=32768,
+            quantization=quantization,
+            enforce_eager=True,
+            skip_tokenizer_init=True,
+        ),
+        parallel_config=ParallelConfig(tensor_parallel_size=2),
+        cache_config=CacheConfig(
+            block_size=explicit_block,
+            enable_prefix_caching=prefix,
+            mamba_ssm_cache_dtype="float32",
+        ),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=1,
+            max_model_len=32768,
+            max_num_batched_tokens=budget,
+            is_encoder_decoder=False,
+        ),
+    )
+    Platform._align_hybrid_block_size(config, Qwen4ExpQSABackend)
+    cache = config.cache_config
+    assert cache.block_size == (expected if enabled else 1600)
+    assert Qwen4ExpQSABackend.supports_block_size(cache.block_size)
+    assert cache.mamba_page_size_padded >= max(
+        spec.page_size_bytes
+        for spec in Qwen4ExpForCausalLM.get_mamba_specs_from_config(config)
+    )
+    if prefix:
+        assert cache.mamba_block_size == cache.block_size
+    if budget == 4096 and explicit_block is None and prefix and quantization == "gguf":
+        from tests.v1.core.utils import new_kv_cache_group
+        from vllm import SamplingParams
+        from vllm.v1.core.sched.scheduler import Scheduler
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+        from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+        from vllm.v1.request import Request
+        from vllm.v1.structured_output import StructuredOutputManager
+
+        block = cache.block_size
+        cache.num_gpu_blocks = 64
+        attn = FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=block, num_kv_heads=1, head_size=1, dtype=torch.float32
+            )
+        )
+        mamba = MambaManager.layer_config(
+            MambaSpec(block_size=block, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        )
+        kv = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["attn"], attn),
+                new_kv_cache_group(["mamba"], mamba),
+            ],
+        )
+        for scheduled in (4096, 768):
+            config.scheduler_config.max_num_scheduled_tokens = scheduled
+            scheduler = Scheduler(
+                config, kv, StructuredOutputManager(config), block_size=block
+            )
+            request = Request("split", [1] * 16384, SamplingParams(max_tokens=1), None)
+            chunks = []
+            while request.num_computed_tokens < request.num_prompt_tokens:
+                remaining = request.num_prompt_tokens - request.num_computed_tokens
+                chunk = scheduler._mamba_block_aligned_split(
+                    request, min(scheduled, remaining)
+                )
+                assert 0 < chunk <= scheduled
+                chunks.append(chunk)
+                request.num_computed_tokens += chunk
+            if scheduled == 4096:
+                assert chunks == (
+                    [4096, 4096, 4096, 2048, 2048] if enabled else [3200] * 5 + [384]
+                )
+            else:
+                assert chunks == (
+                    [768, 768, 512] * 8 if enabled else [768, 768, 64] * 10 + [384]
+                )
+
+
 def _align_qwen3_5_blocks(*prefill_checkpoint_alignments: int | None):
     from tests.v1.attention.utils import create_vllm_config
 

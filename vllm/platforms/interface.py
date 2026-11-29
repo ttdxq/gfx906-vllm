@@ -1190,6 +1190,50 @@ class Platform:
                 attn_block_size, backend_block_alignment
             )
 
+        scheduler_config = vllm_config.scheduler_config
+        if (
+            packed_block_size is None
+            and not cache_config.user_specified_block_size
+            and cache_config.enable_prefix_caching
+            and not cache_config.kv_cache_dtype_skip_layers
+            and model_config.quantization == "gguf"
+            and model_config.enforce_eager
+            and scheduler_config.max_num_seqs == 1
+            and scheduler_config.enable_chunked_prefill
+            and os.getenv("VLLM_GGUF_PREFILL_BLOCK_ALIGN", "0") == "1"
+        ):
+            minimum = max(cache_config.block_size, attn_block_size)
+            budget = min(
+                scheduler_config.max_num_batched_tokens,
+                scheduler_config.max_num_scheduled_tokens
+                or scheduler_config.max_num_batched_tokens,
+            )
+            if scheduler_config.long_prefill_token_threshold > 0:
+                budget = min(budget, scheduler_config.long_prefill_token_threshold)
+            alignment = lcm(kernel_block_alignment_size, backend_block_alignment)
+            backends = [backend_cls, *cls._find_non_ssm_backends(vllm_config)]
+            # Avoid partial prefill budgets without increasing a page by more
+            # than 50%. Check every backend before padding the Mamba pages.
+            with set_current_vllm_config(vllm_config):
+                for candidate in range(
+                    alignment * cdiv(minimum, alignment),
+                    min(budget, minimum * 3 // 2) + 1,
+                    alignment,
+                ):
+                    if budget % candidate == 0 and all(
+                        backend.supports_block_size(candidate) for backend in backends
+                    ):
+                        attn_block_size = candidate
+                        if candidate > minimum:
+                            logger.info(
+                                "Aligning GGUF hybrid block size from %d to %d "
+                                "tokens to divide the %d-token prefill budget.",
+                                minimum,
+                                candidate,
+                                budget,
+                            )
+                        break
+
         if cache_config.block_size < attn_block_size:
             cache_config.block_size = attn_block_size
             logger.info(

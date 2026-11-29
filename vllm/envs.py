@@ -225,6 +225,7 @@ if TYPE_CHECKING:
     VLLM_GGUF_MOE_WIDE_MMQ: bool = True
     VLLM_GGUF_MOE_PREFILL_FUSED_ACT: bool = True
     VLLM_GGUF_MOE_PREFILL_REUSE: bool = True
+    VLLM_GGUF_PREFILL_BLOCK_ALIGN: bool = False
     VLLM_MARLIN_USE_ATOMIC_ADD: bool = False
     VLLM_HUMMING_ONLINE_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
@@ -1780,6 +1781,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # L2-resident across the wave). Bit-identical block-order change.
     "VLLM_GGUF_MMQ_GRIDSWAP": lambda: (
         os.environ.get("VLLM_GGUF_MMQ_GRIDSWAP", "0") == "1"
+    ),
+    # Fit hybrid cache pages to the single-request eager prefill budget.
+    "VLLM_GGUF_PREFILL_BLOCK_ALIGN": lambda: (
+        os.environ.get("VLLM_GGUF_PREFILL_BLOCK_ALIGN", "0") == "1"
     ),
     # Reuse expert residents outside the shared prefill staging prefix.
     "VLLM_GGUF_MOE_PREFILL_REUSE": lambda: (
