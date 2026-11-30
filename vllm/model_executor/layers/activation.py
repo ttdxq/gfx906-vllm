@@ -18,6 +18,39 @@ from vllm.utils.collection_utils import LazyDict
 logger = init_logger(__name__)
 
 
+@CustomOp.register("sigmoid_and_mul")
+class SigmoidAndMul(CustomOp):
+    """Multiply token rows by scalar sigmoid gates, retaining dtype rounding."""
+
+    def __init__(self):
+        super().__init__()
+        self._use_native = current_platform.is_rocm() and hasattr(
+            torch.ops._C, "scalar_sigmoid_mul"
+        )
+
+    def forward_native(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(gate) * x
+
+    def forward_cuda(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        if not (
+            self._use_native
+            and x.is_cuda
+            and x.ndim == gate.ndim == 2
+            and gate.shape == (x.shape[0], 1)
+            and x.dtype == gate.dtype
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and x.device == gate.device
+            and x.stride(1) == 1
+        ):
+            return self.forward_native(x, gate)
+        output = torch.empty_like(x, memory_format=torch.contiguous_format)
+        torch.ops._C.scalar_sigmoid_mul(output, x, gate)
+        return output
+
+    def forward_cpu(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        return self.forward_native(x, gate)
+
+
 @triton.jit
 def _swiglustep_and_mul_kernel(
     o_ptr,

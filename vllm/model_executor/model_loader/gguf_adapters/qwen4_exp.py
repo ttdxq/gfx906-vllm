@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 import gguf
 import torch
 
+from vllm.transformers_utils.gguf_utils import read_gguf
+
 from .base import BaseGGUFWeightsAdapter, get_mmproj_file
 
 if TYPE_CHECKING:
@@ -209,7 +211,7 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
     def transform_mmproj_weights(
         self, weights, model_config, gguf_to_hf_name_map, mmproj_file
     ):
-        reader = gguf.GGUFReader(str(mmproj_file), mode="c")
+        reader = read_gguf(mmproj_file, mode="c")
         temporal_patch = next(
             (
                 tensor

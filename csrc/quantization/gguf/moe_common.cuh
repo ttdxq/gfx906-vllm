@@ -7,7 +7,8 @@
 template <typename scalar_t, int qk, int qr, int qi, bool need_sum,
           typename block_q_t, int mmq_x, int mmq_y, int nwarps,
           allocate_tiles_cuda_t allocate_tiles, load_tiles_cuda_t load_tiles,
-          int vdr, vec_dot_q_mul_mat_cuda_t vec_dot, int storage_qk = qk>
+          int vdr, vec_dot_q_mul_mat_cuda_t vec_dot, int storage_qk = qk,
+          bool load_q8_with_scales = false, bool cache_q8_route_columns = false>
 static __device__ __forceinline__ void moe_q(
     const void* __restrict__ vx, const void* __restrict__ vy,
     scalar_t* __restrict__ dst, const int* __restrict__ sorted_token_ids,
@@ -31,8 +32,17 @@ static __device__ __forceinline__ void moe_q(
   if (exp_idx < 0) return;
 
   int token_offs[mmq_x / nwarps];
+  int input_columns[mmq_x / nwarps];
   for (int i = 0; i < mmq_x; i += nwarps) {
-    token_offs[i / nwarps] = sorted_token_ids[col_dst_0 + threadIdx.y + i];
+    const int offset = sorted_token_ids[col_dst_0 + threadIdx.y + i];
+    if constexpr (cache_q8_route_columns) {
+      input_columns[i / nwarps] = offset / top_k;
+    } else {
+      token_offs[i / nwarps] = offset;
+    }
+    if constexpr (load_q8_with_scales && !cache_q8_route_columns) {
+      input_columns[i / nwarps] = offset / top_k;
+    }
   }
 
   const block_q_t* x = (const block_q_t*)((char*)vx + exp_idx * exp_stride);
@@ -62,9 +72,12 @@ static __device__ __forceinline__ void moe_q(
       const auto kqs = ir * WARP_SIZE_GGUF + threadIdx.x;
       const int kbxd = kqs / QI8_1;
 
-#pragma unroll
+      constexpr int q8_load_unroll =
+          cache_q8_route_columns ? 1 : mmq_x / nwarps;
+#pragma unroll q8_load_unroll
       for (int i = 0; i < mmq_x; i += nwarps) {
-        const int col_y_eff = token_offs[i / nwarps] / top_k;
+        const int col_y_eff = load_q8_with_scales ? input_columns[i / nwarps]
+                                                  : token_offs[i / nwarps] / top_k;
         const int block_x = ib0 * (storage_qk / QK8_1) + kbxd;
         if (col_y_eff < ncols_y && block_x < blocks_per_col_y) {
           const block_q8_1* by0 = &y[col_y_eff * blocks_per_col_y + block_x];
@@ -72,10 +85,25 @@ static __device__ __forceinline__ void moe_q(
               (threadIdx.y + i) * WARP_SIZE_GGUF + kqs % WARP_SIZE_GGUF;
           tile_y_qs[index_y] =
               get_int_from_int8_aligned(by0->qs, threadIdx.x % QI8_1);
+          if constexpr (load_q8_with_scales) {
+            // The lane owning the first word also loads the block's scale.
+            // Reuse the address above instead of decoding the route again.
+            if (threadIdx.x % QI8_1 == 0) {
+              const int index_ds =
+                  (threadIdx.y + i) * (WARP_SIZE_GGUF / QI8_1) +
+                  threadIdx.x / QI8_1;
+              const half2 ds = by0->ds;
+              if constexpr (need_sum) {
+                tile_y_ds[index_ds] = ds;
+              } else {
+                reinterpret_cast<float*>(tile_y_ds)[index_ds] = __low2float(ds);
+              }
+            }
+          }
         }
       }
 
-      if constexpr (mmq_x > 8) {
+      if constexpr (!load_q8_with_scales && mmq_x > 8) {
         // Wider token tiles need scales for every group of nwarps tokens.
         const auto kby = threadIdx.x % (WARP_SIZE_GGUF / QI8_1);
         const int block_x =
@@ -99,7 +127,7 @@ static __device__ __forceinline__ void moe_q(
             *dfi_dst = __low2float(*dsi_src);
           }
         }
-      } else if (threadIdx.x < n_per_r / QK8_1) {
+      } else if (!load_q8_with_scales && threadIdx.x < n_per_r / QK8_1) {
         const auto kby = threadIdx.x % (WARP_SIZE_GGUF / QI8_1);
         const int col_y_eff = token_offs[0] / top_k;
         const int block_x =
@@ -141,7 +169,9 @@ static __device__ __forceinline__ void moe_q(
 
 #pragma unroll
   for (int j = 0; j < mmq_x; j += nwarps) {
-    const int col_dst = token_offs[j / nwarps];
+    const int col_dst = cache_q8_route_columns
+                            ? sorted_token_ids[col_dst_0 + threadIdx.y + j]
+                            : token_offs[j / nwarps];
     if (col_dst >= ncols_dst) {
       return;
     }

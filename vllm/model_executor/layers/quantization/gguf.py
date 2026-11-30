@@ -973,17 +973,15 @@ IQ_MMQ_QUANT_TYPES = {
     WeightType.IQ3_S,
     WeightType.IQ4_NL,
 }
-# Q2_0 (GGML type 42): 2-bit single-scale blocks. The dequant, MoE vec
-# (MMVQ) and grouped MoE MMQ kernels all exist; dense MMQ does not, so Q2_0
-# stays out of MMQ_QUANT_TYPES but MoE layers take the grouped MMQ path for
-# prefill batches.
-Q2_0_QUANT_TYPES = {WeightType.Q2_0}
+# Q2_0 (GGML type 42) has dequantization and MoE kernels. Dense linear layers
+# fall back to dequantization because their MMVQ and MMQ kernels lack type 42.
+_Q2_0 = getattr(WeightType, "Q2_0", None)
+Q2_0_QUANT_TYPES = {_Q2_0} if _Q2_0 is not None else set()
 DEQUANT_TYPES = (
     STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES | Q2_0_QUANT_TYPES
 )
-MMVQ_QUANT_TYPES = (
-    STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES | Q2_0_QUANT_TYPES
-)
+MMVQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES
+MOE_MMVQ_QUANT_TYPES = MMVQ_QUANT_TYPES | Q2_0_QUANT_TYPES
 # Q8_1 is an activation format here; native weight kernels do not support it.
 MMQ_QUANT_TYPES = (
     STANDARD_QUANT_TYPES | KQUANT_TYPES | {WeightType.IQ4_XS} | IQ_MMQ_QUANT_TYPES
@@ -1033,6 +1031,14 @@ def _gguf_moe_prefill_token_tile(
     # Q8_0 also retains it until a wider shape has a measured advantage.
     if quant_type in (8, 12):
         return 0
+    # The shared Q8 value/scale load makes the 32-token IQ4_NL tile
+    # faster on short projections even with fewer routes per expert.
+    if (
+        quant_type == WeightType.IQ4_NL
+        and x.shape[1] <= 512
+        and routed_tokens >= 32 * experts
+    ):
+        return 32
     if quant_type in (2, 3, 10, 13, 14, 20, 23) and routed_tokens < 48 * experts:
         return 0
     # Q4/Q5 reuse packed blocks efficiently across 64 tokens. IQ/K loaders
@@ -1201,6 +1207,19 @@ def _fused_mul_mat_gguf_cached_mmvq(
     owner: Any,
     cache_name: Any,
 ) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        descriptor = getattr(owner, "_gguf_eager_mmvq", None)
+        if (
+            descriptor is not None
+            and qweight is descriptor[0]
+            and qweight_type == descriptor[1]
+            and not ENABLE_GGUF_SINGLE_MMVQ_Q8_CACHE
+            and not ENABLE_GGUF_FORCE_DEQUANT_MATMUL
+            and not ENABLE_GGUF_Q8_0_FAST_MMVQ
+            and not ENABLE_GGUF_LINEAR_PROFILE
+            and 0 < x.shape[0] <= descriptor[2]
+        ):
+            return ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, descriptor[3])
     if (
         not ENABLE_GGUF_SINGLE_MMVQ_Q8_CACHE
         or qweight_type not in MMVQ_QUANT_TYPES
@@ -1209,6 +1228,10 @@ def _fused_mul_mat_gguf_cached_mmvq(
         or x.shape[0] == 0
         or x.shape[0] > _mmvq_safe_batch(qweight, qweight_type)
     ):
+        # Keep runtime dispatch opaque while compiling, but avoid a Python
+        # dispatcher round trip when the caller is already running eagerly.
+        if not torch.compiler.is_compiling():
+            return _fused_mul_mat_gguf(x, qweight, qweight_type)
         return fused_mul_mat_gguf(x, qweight, qweight_type)
 
     if ENABLE_GGUF_LINEAR_PROFILE:
@@ -1753,7 +1776,7 @@ def try_gguf_silu_and_mul_down_mmvq(
     down_layer: torch.nn.Module,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    if not ENABLE_GGUF_SHARED_EXPERT_FUSED_ACT_DOWN:
+    if not ENABLE_GGUF_SHARED_EXPERT_FUSED_ACT_DOWN or ENABLE_GGUF_FORCE_DEQUANT_MATMUL:
         return None
     if gate_up.dim() != 2 or gate_up.shape[1] % 2 != 0:
         return None
@@ -1824,21 +1847,28 @@ def try_gguf_silu_and_mul_down_mmvq(
         return None
     if gate_up.shape[0] > _mmvq_safe_batch(qweight, qweight_type):
         return None
+    if not gate_up.is_contiguous():
+        return None
 
     if ENABLE_GGUF_LINEAR_PROFILE:
         _gguf_linear_profile_hit("silu_down_mmvq", gate_up, [qweight], [qweight_type])
-    quant_out = _silu_and_mul_quantize_row_q8_1_cached(
-        gate_up, down_layer, "_gguf_silu_down_quant_x"
-    )
-    out = _gguf_mmvq_from_q8_activation_cached_out(
-        qweight,
-        quant_out,
-        qweight_type,
-        qweight.shape[0],
-        col,
-        gate_up.dtype,
-        "_gguf_silu_down_output",
-    )
+    if ENABLE_GGUF_Q8_0_FAST_MMVQ and qweight_type == WeightType.Q8_0:
+        quant_out = _silu_and_mul_quantize_row_q8_1_cached(
+            gate_up, down_layer, "_gguf_silu_down_quant_x"
+        )
+        out = _gguf_mmvq_from_q8_activation_cached_out(
+            qweight,
+            quant_out,
+            qweight_type,
+            qweight.shape[0],
+            col,
+            gate_up.dtype,
+            "_gguf_silu_down_output",
+        )
+    else:
+        out = ops.ggml_silu_and_mul_mat_vec_a8(
+            qweight, gate_up, qweight_type, qweight.shape[0]
+        )
     if bias is not None:
         out.add_(bias)
     return out
@@ -2050,6 +2080,22 @@ def _fused_moe_gguf(
             if entry is not None:
                 num_tokens = x.shape[0]
                 top_k = topk_ids.shape[1]
+                if (
+                    x.is_contiguous()
+                    and 0 < num_tokens <= 4
+                    and topk_ids.is_contiguous()
+                    and topk_weights.is_contiguous()
+                ):
+                    return torch.ops._C.ggml_moe_decode_silu(
+                        x,
+                        w1,
+                        w2,
+                        topk_ids,
+                        topk_weights,
+                        qweight_type,
+                        qweight_type2,
+                        *entry.pointers,
+                    )
                 quant_x = _quantize_row_q8_1_cached(
                     x, None, ("_gguf_expert_cache_x", w1.data_ptr())
                 )
@@ -2184,8 +2230,8 @@ def _fused_moe_gguf_impl(
     w2_mmq = _gguf_moe_use_mmq(qweight_type2, x.shape[0])
     if (
         (w1_mmq or w2_mmq)
-        and qweight_type in MMVQ_QUANT_TYPES
-        and qweight_type2 in MMVQ_QUANT_TYPES
+        and qweight_type in MOE_MMVQ_QUANT_TYPES
+        and qweight_type2 in MOE_MMVQ_QUANT_TYPES
     ):
         # lazy import to avoid triggering triton import in CPU/backend decode paths
         from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
@@ -2293,10 +2339,37 @@ def _fused_moe_gguf_impl(
         out_hidden_states = torch.empty_like(x)
         timer.record("reduce", lambda: reduce_expert_outputs(out, out_hidden_states))
         timer.report()
-    elif qweight_type2 in MMVQ_QUANT_TYPES and qweight_type in MMVQ_QUANT_TYPES:
+    elif qweight_type2 in MOE_MMVQ_QUANT_TYPES and qweight_type in MOE_MMVQ_QUANT_TYPES:
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
+        if (
+            staging is None
+            and 0 < num_tokens <= min(4, fused_act_quant_max_tokens)
+            and use_weighted_sum
+            and use_fused_act_quant
+            and activation == "silu"
+            and x.is_contiguous()
+            and w1.is_contiguous()
+            and w2.is_contiguous()
+            and topk_ids.dtype == torch.int32
+            and topk_ids.is_contiguous()
+            and topk_weights.is_contiguous()
+            and not (
+                use_fused_w2_weighted_sum and top_k <= fused_w2_weighted_sum_max_topk
+            )
+        ):
+            return torch.ops._C.ggml_moe_decode_silu(
+                x,
+                w1,
+                w2,
+                topk_ids,
+                topk_weights,
+                qweight_type,
+                qweight_type2,
+                None,
+                None,
+            )
         (
             fused_act_quant_available,
             fused_w2_weighted_sum_available,
@@ -2390,7 +2463,7 @@ def _fused_moe_gguf_impl(
             if (
                 use_fused_w2_weighted_sum
                 and top_k <= fused_w2_weighted_sum_max_topk
-                and qweight_type2 in MMVQ_QUANT_TYPES
+                and qweight_type2 in MOE_MMVQ_QUANT_TYPES
                 and fused_w2_weighted_sum_available
             ):
                 _gguf_moe_profile_hit(
@@ -3026,7 +3099,16 @@ class GGUFLinearMethod(LinearMethodBase):
             layer.register_parameter("qweight", placeholder)
 
     def _cache_gguf_shard_metadata(self, layer: torch.nn.Module):
+        layer._gguf_eager_mmvq = None
         if not getattr(layer.qweight, "shard_id", []):
+            qweight_type = layer.qweight_type.weight_type
+            if qweight_type in MMVQ_QUANT_TYPES:
+                layer._gguf_eager_mmvq = (
+                    layer.qweight,
+                    qweight_type,
+                    _mmvq_safe_batch(layer.qweight, qweight_type),
+                    layer.qweight.shape[0],
+                )
             return
         collected = _collect_gguf_linear_shards(layer)
         if collected is None:
@@ -3044,6 +3126,7 @@ class GGUFLinearMethod(LinearMethodBase):
                 qweight_type,
                 _mmvq_safe_batch(qweight, qweight_type),
             )
+            layer._gguf_eager_mmvq = (*layer._gguf_full_shard_mmvq, qweight.shape[0])
             return
 
         coalesced = _coalesce_adjacent_same_type_mmvq_shards(qweights, qweight_types)
@@ -3248,7 +3331,8 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         assert activation is not None, (
             f"Unsupported MoE activation: {self.moe.activation}"
         )
-        return fused_moe_gguf(
+        execute = fused_moe_gguf if torch.compiler.is_compiling() else _fused_moe_gguf
+        return execute(
             x,
             layer.w13_qweight,
             layer.w2_qweight,

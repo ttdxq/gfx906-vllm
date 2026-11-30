@@ -36,25 +36,6 @@ def qsa_topk(op, logits, next_n, lengths, indices, rows, stride0, stride1, topk)
         recorder.plan.add_topk([slot for slot, _ in slots] + [topk])
 
 
-def _layout(tensors):
-    groups = {}
-    result = []
-    for tensor in tensors:
-        storage = tensor.untyped_storage().data_ptr()
-        group, base = groups.setdefault(storage, (len(groups), tensor.data_ptr()))
-        result.append(
-            (
-                tensor.shape,
-                tensor.stride(),
-                tensor.dtype,
-                tensor.device,
-                group,
-                tensor.data_ptr() - base,
-            )
-        )
-    return tuple(result)
-
-
 class _RecordedQSA:
     def __init__(self, anchors):
         self.plan = torch.classes._C.Qwen4ExpQSADecodePlan(anchors[0].device.index)
@@ -119,31 +100,31 @@ class _RecordedQSA:
         self.kernels.append(compiled)
 
     def finish(self):
+        self.plan.bind_inputs(self.anchors, self.static)
         self.anchors = []
 
-    def run(self, anchors):
-        self.plan.run(anchors + self.static)
+    def try_run(self, anchors):
+        return self.plan.try_run(anchors)
 
 
 class QSADecodePlans:
     """Bounded, per-attention eager workspaces with runtime tensor rebinding."""
 
     def __init__(self):
-        self.entries = {}
+        self.entries = []
         self.builds = 0
         self.replays = 0
 
     def run(self, anchors, selection_config, body):
-        key = (
-            torch.cuda.current_stream(anchors[0].device).cuda_stream,
-            _layout(anchors),
-            selection_config,
-        )
-        entry = self.entries.get(key)
-        if entry is not None:
-            entry.run(anchors)
-            self.replays += 1
-            return
+        stream = torch.cuda.current_stream(anchors[0].device).cuda_stream
+        for saved_stream, saved_config, entry in reversed(self.entries):
+            if (
+                stream == saved_stream
+                and selection_config == saved_config
+                and entry.try_run(anchors)
+            ):
+                self.replays += 1
+                return
         entry = _RecordedQSA(anchors)
         token = _RECORDER.set(entry)
         try:
@@ -152,8 +133,8 @@ class QSADecodePlans:
             _RECORDER.reset(token)
         entry.finish()
         if len(self.entries) >= 4:
-            self.entries.pop(next(iter(self.entries)))
-        self.entries[key] = entry
+            self.entries.pop(0)
+        self.entries.append((stream, selection_config, entry))
         self.builds += 1
 
 

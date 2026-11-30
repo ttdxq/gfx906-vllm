@@ -11,7 +11,24 @@
 The built-in loader requires the GGUF Python package:
 
 ```bash
-uv pip install 'gguf>=0.18.0'
+uv pip install 'gguf>=0.19.0'
+```
+
+The PyPI package works for ordinary Safetensors models and GGUF formats it
+supports. To load a checkpoint containing `Q2_0` tensors (GGML type 42), use a
+`gguf-py` wheel or source revision that supports that type. PyPI's
+`gguf 0.19.0` predates this support. In your vLLM environment, install the
+compatible wheel or install this pinned upstream revision:
+
+```bash
+uv pip install --reinstall \
+  'gguf @ git+https://github.com/ggml-org/llama.cpp.git@9a278b02b83d476d7c9758c8c91e32392f896e66#subdirectory=gguf-py'
+```
+
+Confirm the reader can recognize the format:
+
+```bash
+python -c 'import gguf; print(gguf.GGMLQuantizationType.Q2_0.name)'
 ```
 
 To run a GGUF model with vLLM, you can use the `repo_id:quant_type` format to load directly from HuggingFace. For example, to load a Q4_K_M quantized model from [unsloth/Qwen3-0.6B-GGUF](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF):

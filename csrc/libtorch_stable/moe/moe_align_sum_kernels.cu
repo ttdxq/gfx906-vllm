@@ -694,7 +694,8 @@ __global__ void moe_weighted_sum_dynamic_kernel(
     const weight_t* __restrict__ weights,
     const int d, const int topk) {
   const int64_t token_idx = blockIdx.x;
-  for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
+  for (int64_t idx = blockIdx.y * blockDim.x + threadIdx.x; idx < d;
+       idx += gridDim.y * blockDim.x) {
     scalar_t x = 0.0;
     for (int k = 0; k < topk; ++k) {
       const scalar_t value =
@@ -1275,6 +1276,10 @@ void moe_weighted_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidd
       VLLM_LAUNCH_WEIGHTED_SUM(8);
       break;
     default:
+      if (num_tokens <= 4) {
+        block = dim3(std::min(hidden_size, 256));
+        grid.y = CEILDIV(hidden_size, 256);
+      }
       VLLM_STABLE_DISPATCH_FLOATING_TYPES(
           input.scalar_type(), "moe_weighted_sum_dynamic_kernel", [&] {
             if (weights.scalar_type() ==

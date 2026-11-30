@@ -9,6 +9,22 @@
 
 namespace vllm {
 
+template <typename scalar_t>
+__global__ void scalar_sigmoid_mul_kernel(
+    scalar_t* __restrict__ out, const scalar_t* __restrict__ input,
+    const scalar_t* __restrict__ gate, int64_t width,
+    int64_t input_stride, int64_t gate_stride) {
+  const int64_t row = blockIdx.x;
+  const int64_t col = blockIdx.y * blockDim.x + threadIdx.x;
+  if (col < width) {
+    const float value = static_cast<float>(gate[row * gate_stride]);
+    const scalar_t scale = static_cast<scalar_t>(1.0f / (1.0f + expf(-value)));
+    out[row * width + col] = static_cast<scalar_t>(
+        static_cast<float>(input[row * input_stride + col]) *
+        static_cast<float>(scale));
+  }
+}
+
 template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&),
           bool act_first>
 __device__ __forceinline__ scalar_t compute(const scalar_t& x,
@@ -149,6 +165,31 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
 }
 
 }  // namespace vllm
+
+void scalar_sigmoid_mul(torch::Tensor& out, torch::Tensor& input,
+                        torch::Tensor& gate) {
+  TORCH_CHECK(input.is_cuda() && input.device() == gate.device() &&
+                  input.device() == out.device(),
+              "Scalar gate operands must use the same GPU");
+  TORCH_CHECK(input.dim() == 2 && gate.dim() == 2 &&
+                  gate.size(0) == input.size(0) && gate.size(1) == 1 &&
+                  out.sizes() == input.sizes() && input.stride(1) == 1 &&
+                  out.is_contiguous(),
+              "Scalar gating requires [tokens, hidden] and [tokens, 1]");
+  TORCH_CHECK(input.scalar_type() == gate.scalar_type() &&
+                  input.scalar_type() == out.scalar_type(),
+              "Scalar gate operands must have the same dtype");
+  if (input.numel() == 0) return;
+  const at::cuda::OptionalCUDAGuard guard(device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const auto width = input.size(1);
+  dim3 grid(input.size(0), (width + 255) / 256);
+  VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "scalar_sigmoid_mul", [&] {
+    vllm::scalar_sigmoid_mul_kernel<scalar_t><<<grid, 256, 0, stream>>>(
+        out.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(),
+        gate.data_ptr<scalar_t>(), width, input.stride(0), gate.stride(0));
+  });
+}
 
 // Launch activation and gating kernel.
 // Use ACT_FIRST (bool) indicating whether to apply the activation function

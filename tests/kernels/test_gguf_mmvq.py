@@ -44,6 +44,44 @@ _NATIVE_WEIGHT_TYPES = [
 _TEST_WEIGHT_STORAGE = []
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_native_moe_weighted_sum_preserves_sequential_rounding(dtype):
+    """Splitting hidden rows must retain expert order and each dtype boundary."""
+    torch.manual_seed(7319)
+    for tokens in (1, 4, 5):
+        for hidden in (1, 255, 257, 2560):
+            for topk in (1, 5, 10, 17):
+                for weight_dtype in (torch.float32, dtype):
+                    x = torch.randn(tokens, topk, hidden, device="cuda", dtype=dtype)
+                    weights = torch.randn(
+                        tokens, topk, device="cuda", dtype=weight_dtype
+                    )
+                    # Five tokens retain the original launch geometry. Compare
+                    # the same rows, including the native kernel's contraction
+                    # and dtype conversions, rather than a different reduction.
+                    reference_x = x.repeat(5, 1, 1)[:5].contiguous()
+                    reference_weights = weights.repeat(5, 1)[:5].contiguous()
+                    reference = torch.empty(5, hidden, device="cuda", dtype=dtype)
+                    ops.moe_weighted_sum(reference_x, reference_weights, reference)
+                    expected = reference[:tokens].clone()
+                    actual = torch.full_like(expected, float("nan"))
+                    ops.moe_weighted_sum(x, weights, actual)
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                    if tokens == 1 and hidden == 257 and topk == 10:
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            actual.fill_(float("nan"))
+                            ops.moe_weighted_sum(x, weights, actual)
+                        graph.replay()
+                        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                        x.zero_()
+                        graph.replay()
+                        torch.testing.assert_close(
+                            actual, torch.zeros_like(actual), atol=0, rtol=0
+                        )
+
+
 def _packed_moe_test_weights(qtype, experts, rows, cols):
     block, size = gguf.GGML_QUANT_SIZES[qtype]
     rng = np.random.default_rng(7319 + int(qtype))
@@ -53,7 +91,297 @@ def _packed_moe_test_weights(qtype, experts, rows, cols):
     scales = rng.uniform(0.001, 0.01, (*data.shape[:-1], 2)).astype(np.float16)
     data[..., :4] = scales.view(np.uint8)
     data[..., -4:] = scales.view(np.uint8)
+    if qtype == gguf.GGMLQuantizationType.IQ1_M:
+        words = data[..., -8:].copy().view(np.uint16)
+        bits = np.float16(0.003).view(np.uint16)
+        for index in range(4):
+            words[..., index] = (words[..., index] & 0x0FFF) | (
+                ((bits >> (4 * index)) & 0xF) << 12
+            )
+        data[..., -8:] = words.view(np.uint8)
     return torch.tensor(data.reshape(experts, rows, -1), device="cuda")
+
+
+@pytest.mark.parametrize("q1,q2", [(8, 8), (17, 20), (18, 6), (22, 42)])
+@pytest.mark.parametrize("with_shared", [False, True])
+@torch.inference_mode()
+def test_eager_gguf_moe_preserves_runner_and_compiled_dispatch(
+    default_vllm_config, dist_init, q1, q2, with_shared
+):
+    from vllm.config import get_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
+
+    torch.manual_seed(7319)
+    config = get_current_vllm_config()
+    shared = (
+        torch.nn.Linear(256, 256, bias=False, device="cuda", dtype=torch.float16)
+        if with_shared
+        else None
+    )
+    with torch.device("cuda"):
+        runner = FusedMoEFactory(
+            num_experts=8,
+            top_k=2,
+            hidden_size=256,
+            intermediate_size=256,
+            params_dtype=torch.float16,
+            quant_config=gguf_layer.GGUFConfig(),
+            prefix=f"eager_moe_{q1}_{q2}_{with_shared}",
+            shared_experts=shared,
+            reduce_results=False,
+            tp_size=1,
+            dp_size=1,
+            pcp_size=1,
+        )
+    layer = runner.routed_experts
+    for name, qtype, shard in (("w13", q1, "w1"), ("w13", q1, "w3"), ("w2", q2, "w2")):
+        weight = getattr(layer, name + "_qweight")
+        weight_type = getattr(layer, name + "_qweight_type")
+        weight_type.weight_loader(
+            weight_type, torch.tensor(qtype), name + "_qweight_type", shard, 0
+        )
+        weight.weight_loader(
+            weight,
+            _packed_moe_test_weights(qtype, 8, 256, 256),
+            name + "_qweight",
+            shard,
+            0,
+        )
+    _TEST_WEIGHT_STORAGE.append(runner)
+
+    def execute(x, weights, ids):
+        return layer.quant_method.apply(layer, x, weights, ids, None, None)
+
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    compiled = torch.compile(execute, backend=backend, dynamic=True, fullgraph=True)
+    runner_graphs = []
+
+    def runner_backend(graph, inputs):
+        runner_graphs.append(graph)
+        return graph.forward
+
+    compiled_runner = torch.compile(
+        runner, backend=runner_backend, dynamic=True, fullgraph=True
+    )
+    for tokens in (1, 4, 17):
+        x = torch.randn(tokens, 256, device="cuda", dtype=torch.float16) * 0.001
+        logits = torch.randn(tokens, 8, device="cuda", dtype=torch.float16)
+        with set_forward_context(None, config, num_tokens=tokens):
+            expected = runner._forward_entry(x, logits, x, None, runner.layer_name, 0)
+            if with_shared:
+                expected = expected[0] + expected[1]
+            torch.testing.assert_close(runner(x, logits), expected, atol=0, rtol=0)
+            torch.testing.assert_close(
+                compiled_runner(x, logits), expected, atol=0, rtol=0
+            )
+            weights, ids = runner.router.select_experts(
+                hidden_states=x, router_logits=logits, topk_indices_dtype=torch.int32
+            )
+            expected = gguf_layer.fused_moe_gguf(
+                x, layer.w13_qweight, layer.w2_qweight, weights, ids, q1, q2, "silu"
+            )
+            torch.testing.assert_close(
+                execute(x, weights, ids), expected, atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                compiled(x, weights, ids), expected, atol=0, rtol=0
+            )
+    assert graphs
+    assert all(
+        any("vllm._fused_moe_gguf" in str(n.target) for n in g.graph.nodes)
+        for g in graphs
+    )
+    assert runner_graphs
+    assert all(
+        any("vllm.moe_forward" in str(n.target) for n in g.graph.nodes)
+        for g in runner_graphs
+    )
+
+
+@pytest.mark.parametrize(
+    "q1,q2",
+    [(int(t), int(t)) for t in _NATIVE_WEIGHT_TYPES]
+    + [(42, 42), (23, 8), (17, 20), (18, 6), (22, 42)],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("hidden,intermediate", [(256, 256), (768, 768), (2560, 512)])
+@torch.inference_mode()
+def test_native_gguf_moe_decode_preserves_expert_order_and_graph(
+    monkeypatch, q1, q2, dtype, hidden, intermediate
+):
+    """Submitting the existing chain together must preserve every arithmetic step."""
+    torch.manual_seed(7319)
+    experts, top_k = 13, 10
+    w1 = _packed_moe_test_weights(q1, experts, 2 * intermediate, hidden)
+    w2 = _packed_moe_test_weights(q2, experts, hidden, intermediate)
+    _TEST_WEIGHT_STORAGE.extend((w1, w2))
+    for tokens in (1, 3):
+        # Random scale bytes can represent much larger weights than a model;
+        # keep both reference projections in the finite FP16 range.
+        x = torch.randn(tokens, hidden, device="cuda", dtype=dtype) * 0.001
+        ids = torch.randint(experts, (tokens, top_k), device="cuda", dtype=torch.int32)
+        weights = torch.softmax(torch.randn(tokens, top_k, device="cuda"), dim=-1)
+        monkeypatch.setenv("VLLM_GGUF_MOE_SMALL_K_SUBWARP", "0")
+        up = ops.ggml_moe_a8_vec(x, w1, ids, top_k, q1, 2 * intermediate, tokens)
+        quant_up = ops.ggml_silu_and_mul_quantize_row_q8_1(up)
+        down = ops.ggml_moe_q8_vec(
+            quant_up, w2, ids, 1, q2, hidden, tokens * top_k, intermediate, dtype
+        ).view(tokens, top_k, hidden)
+        expected = torch.empty_like(x)
+        ops.moe_weighted_sum(down, weights, expected)
+        assert torch.isfinite(expected).all()
+        monkeypatch.setenv("VLLM_GGUF_MOE_SMALL_K_SUBWARP", "1")
+        pointer_sets = [(None, None)]
+        if q1 in (6, 8, 18, 20, 21, 23) and q2 in (6, 8, 18, 20, 21, 23):
+            pointer_sets.append(
+                tuple(
+                    torch.arange(experts, device="cuda") * w.stride(0) + w.data_ptr()
+                    for w in (w1, w2)
+                )
+            )
+        for pointers in pointer_sets:
+            actual = torch.ops._C.ggml_moe_decode_silu(
+                x, w1, w2, ids, weights, q1, q2, *pointers
+            )
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = torch.ops._C.ggml_moe_decode_silu(
+                    x, w1, w2, ids, weights, q1, q2, *pointers
+                )
+                observed = output.clone()
+                output.fill_(float("nan"))
+            graph.replay()
+            torch.testing.assert_close(observed, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("qtype", [6, 8, 12, 13, 14, 17, 23])
+@pytest.mark.parametrize("with_gate", [False, True])
+@pytest.mark.parametrize("native_activation", [False, True])
+@torch.inference_mode()
+def test_shared_expert_gguf_activation_fusion_preserves_forward(
+    request, monkeypatch, qtype, with_gate, native_activation
+):
+    """The real MLP preserves packed weights, gating and prefill fallback."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    if with_gate:
+        request.getfixturevalue("dist_init")
+    vllm_config = VllmConfig()
+    vllm_config.compilation_config.custom_ops = ["all" if native_activation else "none"]
+    torch.manual_seed(7319)
+    hidden = intermediate = 256
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(torch.float16),
+        torch.device("cuda"),
+    ):
+        gate = (
+            ReplicatedLinear(hidden, 1, bias=False, disable_tp=True)
+            if with_gate
+            else None
+        )
+        layer = Qwen2MoeMLP(
+            hidden,
+            intermediate,
+            "silu",
+            quant_config=gguf_layer.GGUFConfig(),
+            reduce_results=False,
+            expert_gate=gate,
+            disable_tp=True,
+        )
+    if gate is not None:
+        gate.weight.normal_(std=0.01)
+    up = layer.gate_up_proj
+    for shard in (0, 1):
+        up.qweight_type.weight_loader(up.qweight_type, torch.tensor(qtype), shard)
+        data = _packed_moe_test_weights(qtype, 1, intermediate, hidden)[0]
+        up.qweight.weight_loader(up.qweight, data, shard)
+    up.quant_method.process_weights_after_loading(up)
+    down = layer.down_proj
+    down.qweight_type.weight_loader(down.qweight_type, torch.tensor(qtype))
+    down.qweight.weight_loader(
+        down.qweight, _packed_moe_test_weights(qtype, 1, hidden, intermediate)[0]
+    )
+    down.quant_method.process_weights_after_loading(down)
+    # Keep planar owners alive because their registry is pointer based.
+    _TEST_WEIGHT_STORAGE.append(layer)
+    for tokens in (1, 3, 5) if with_gate else (0, 1, 3, 5):
+        x = torch.randn(tokens, hidden, device="cuda", dtype=torch.float16) * 0.01
+        monkeypatch.setattr(
+            gguf_layer, "ENABLE_GGUF_SHARED_EXPERT_FUSED_ACT_DOWN", False
+        )
+        expected = layer(x).clone()
+        monkeypatch.setattr(
+            gguf_layer, "ENABLE_GGUF_SHARED_EXPERT_FUSED_ACT_DOWN", True
+        )
+        actual = layer(x).clone()
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        if tokens == 1:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = layer(x)
+            graph.replay()
+            torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+            x.zero_()
+            graph.replay()
+            torch.testing.assert_close(
+                captured, torch.zeros_like(captured), atol=0, rtol=0
+            )
+
+
+@pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES, ids=lambda t: t.name)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_eager_gguf_linear_preserves_runtime_dispatch(
+    default_vllm_config, monkeypatch, qtype, dtype
+):
+    """The eager linear must match the opaque op across decode and prefill."""
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    torch.manual_seed(7319)
+    with set_default_torch_dtype(dtype), torch.device("cuda"):
+        layer = ReplicatedLinear(
+            256, 17, bias=False, disable_tp=True, quant_config=gguf_layer.GGUFConfig()
+        )
+    layer.qweight_type.weight_loader(layer.qweight_type, torch.tensor(int(qtype)))
+    layer.qweight.weight_loader(
+        layer.qweight, _packed_moe_test_weights(qtype, 1, 17, 256)[0]
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+    _TEST_WEIGHT_STORAGE.append(layer)
+    for tokens in (0, 1, 4, 5, 17, 33):
+        x = torch.randn(tokens, 256, device="cuda", dtype=dtype) * 0.001
+        if tokens > 4:
+            # One nonzero per row makes the GEMM fallback exact regardless
+            # of its reduction schedule; decode keeps dense random inputs.
+            x = torch.eye(tokens, 256, device="cuda", dtype=dtype) * 0.125
+        expected = gguf_layer.fused_mul_mat_gguf(x, layer.qweight, int(qtype))
+        actual, _ = layer(x)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        if tokens == 1 and qtype == gguf.GGMLQuantizationType.Q8_0:
+            for flag in (
+                "ENABLE_GGUF_FORCE_DEQUANT_MATMUL",
+                "ENABLE_GGUF_Q8_0_FAST_MMVQ",
+            ):
+                with monkeypatch.context() as options:
+                    options.setattr(gguf_layer, flag, True)
+                    expected = gguf_layer.fused_mul_mat_gguf(
+                        x, layer.qweight, int(qtype)
+                    )
+                    actual, _ = layer(x)
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -1695,6 +2023,67 @@ def test_planar_k45_overwrites_poisoned_output_on_graph_replay(
                         rtol=0,
                     )
 
+
+@pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_mmvq_all_formats_overwrite_output(monkeypatch, qtype, dtype):
+    """Packed decode must overwrite poisoned outputs, including graph pool reuse."""
+    torch.manual_seed(7319 + int(qtype))
+    block, size = gguf.GGML_QUANT_SIZES[qtype]
+    rng = np.random.default_rng(7319 + int(qtype))
+    shapes = [(1, 256), (3, 768), (129, 2560), (2049, 2560)]
+    if block == 32:
+        shapes.extend(((3, 32), (5, 320)))
+    for rows, cols in shapes:
+        data = rng.integers(0, 256, (rows, cols // block, size), dtype=np.uint8)
+        scales = rng.uniform(0.001, 0.01, (*data.shape[:-1], 2)).astype(np.float16)
+        data[..., :4] = scales.view(np.uint8)
+        data[..., -4:] = scales.view(np.uint8)
+        if qtype == gguf.GGMLQuantizationType.IQ1_M:
+            # IQ1_M distributes its FP16 scale over the four high nibbles.
+            words = data[..., -8:].copy().view(np.uint16)
+            bits = np.float16(0.003).view(np.uint16)
+            for index in range(4):
+                words[..., index] = (words[..., index] & 0x0FFF) | (
+                    ((bits >> (4 * index)) & 0xF) << 12
+                )
+            data[..., -8:] = words.view(np.uint8)
+        weight = torch.tensor(data.reshape(rows, -1), device="cuda")
+        # Pointer-based planar registrations in other tests retain their owners.
+        _TEST_WEIGHT_STORAGE.append(weight)
+        for batch in (1, 3, 5):
+            x = torch.randn(batch, cols, device="cuda", dtype=dtype) * 0.1
+            quant_x = ops.ggml_quantize_row_q8_1(x)
+            monkeypatch.setenv("VLLM_GGUF_MMVQ_ZERO_OUTPUT", "1")
+            expected = ops.ggml_mul_mat_vec_q8(
+                weight, quant_x, int(qtype), rows, cols, dtype
+            )
+            assert torch.isfinite(expected).all()
+            monkeypatch.setenv("VLLM_GGUF_MMVQ_ZERO_OUTPUT", "0")
+            poisoned = torch.full_like(expected, float("nan"))
+            ops.ggml_mul_mat_vec_q8_out(
+                weight, quant_x, poisoned, int(qtype), rows, cols
+            )
+            torch.testing.assert_close(poisoned, expected, atol=0, rtol=0)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = ops.ggml_mul_mat_vec_q8(
+                    weight, quant_x, int(qtype), rows, cols, dtype
+                )
+                observed = output.clone()
+                output.fill_(float("nan"))
+            for zero_input in (False, True):
+                if zero_input:
+                    quant_x.copy_(ops.ggml_quantize_row_q8_1(torch.zeros_like(x)))
+                for _ in range(2):
+                    graph.replay()
+                    torch.testing.assert_close(
+                        observed,
+                        torch.zeros_like(expected) if zero_input else expected,
+                        atol=0,
+                        rtol=0,
+                    )
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])

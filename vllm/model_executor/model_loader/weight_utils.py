@@ -8,7 +8,6 @@ import asyncio
 import concurrent.futures
 import fnmatch
 import glob
-import gguf
 import hashlib
 import inspect
 import json
@@ -57,7 +56,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
 from vllm.model_executor.utils import copy_weight_
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
-from vllm.transformers_utils.gguf_utils import get_gguf_shard_files
+from vllm.transformers_utils.gguf_utils import get_gguf_shard_files, read_gguf
 from vllm.transformers_utils.repo_utils import hf_api, hf_fs
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.file_utils import atomic_writer as atomic_writer
@@ -2073,7 +2072,7 @@ def get_gguf_extra_tensor_names(
 ) -> list[str]:
     exact_gguf_keys = set()
     for shard in get_gguf_shard_files(gguf_file):
-        reader = gguf.GGUFReader(shard)
+        reader = read_gguf(shard)
         exact_gguf_keys |= {tensor.name for tensor in reader.tensors}
     expected_gguf_keys = set(gguf_to_hf_name_map.keys())
     extra_keys = expected_gguf_keys - exact_gguf_keys
@@ -2088,7 +2087,7 @@ def get_gguf_weight_type_map(
     """
     weight_type_map: dict[str, str] = {}
     for shard in get_gguf_shard_files(gguf_file):
-        reader = gguf.GGUFReader(shard)
+        reader = read_gguf(shard)
         weight_type_map.update(
             {
                 gguf_to_hf_name_map[tensor.name]: tensor.tensor_type.name
@@ -2114,7 +2113,7 @@ def gguf_quant_weights_iterator(
     # Copy-on-write mappings keep loader transforms safe while avoiding a
     # full host copy of large tensors such as the Qwen4Exp PLE table.
     readers = [
-        gguf.GGUFReader(shard, mode="c") for shard in get_gguf_shard_files(gguf_file)
+        read_gguf(shard, mode="c") for shard in get_gguf_shard_files(gguf_file)
     ]
 
     for reader in readers:

@@ -184,16 +184,17 @@ def is_remote_gguf(model: str | Path) -> bool:
 
 def is_valid_gguf_quant_type(gguf_quant_type: str) -> bool:
     """Check if the quant type is a valid GGUF quant type."""
-    if getattr(GGMLQuantizationType, gguf_quant_type, None) is not None:
-        return True
-
     # GGUF repositories commonly append a size suffix to the base type.
-    for suffix in ("_M", "_S", "_L", "_XL", "_XS", "_XXS"):
-        if gguf_quant_type.endswith(suffix):
-            base_type = gguf_quant_type[: -len(suffix)]
-            if getattr(GGMLQuantizationType, base_type, None) is not None:
-                return True
-    return False
+    base_type, _, suffix = gguf_quant_type.rpartition("_")
+    if suffix not in {"M", "S", "L", "XL", "XS", "XXS"}:
+        base_type = gguf_quant_type
+    # Recognize Q2_0 references even when the installed reader is too old to
+    # open them, so they reach the GGUF loader and its dependency diagnostic.
+    return (
+        base_type == "Q2_0"
+        or getattr(GGMLQuantizationType, gguf_quant_type, None) is not None
+        or getattr(GGMLQuantizationType, base_type, None) is not None
+    )
 
 
 def is_nonstandard_gguf_quant_type(quant_type: str) -> bool:

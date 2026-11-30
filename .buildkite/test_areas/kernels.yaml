@@ -40,6 +40,7 @@ steps:
   source_file_dependencies:
   - csrc/
   - tests/kernels/core
+  - vllm/model_executor/layers/activation.py
   - vllm/kernels/triton/
   - tests/kernels/test_concat_mla_q.py
   - tests/kernels/test_fused_qk_norm_rope_gate.py
@@ -64,6 +65,7 @@ steps:
       source_file_dependencies:
       - csrc/
       - tests/kernels/core
+      - vllm/model_executor/layers/activation.py
       - vllm/kernels/triton/
       - tests/kernels/test_top_k_per_row.py
       - vllm/model_executor/layers/indexer_topk.py
@@ -626,10 +628,14 @@ steps:
   timeout_in_minutes: 30
   source_file_dependencies:
   - csrc/quantization/
+  - csrc/libtorch_stable/moe/moe_align_sum_kernels.cu
+  - vllm/model_executor/layers/fused_moe/runner/moe_runner.py
   - vllm/model_executor/layers/quantization
   - vllm/model_executor/kernels/linear/
   - tests/kernels/quantization
   - tests/models/quantization/test_mxfp8.py
+  - tests/kernels/test_gguf_mmvq.py
+  - vllm/model_executor/models/qwen2_moe.py
   commands:
     # test_cutlass_scaled_mm.py and test_fp8_quant.py each run in their own
     # pytest: test_fp8_quant.py ran 2.4x slower after test_cutlass_scaled_mm.py
@@ -638,6 +644,7 @@ steps:
     - pytest -v -s kernels/quantization/test_cutlass_scaled_mm.py
     - pytest -v -s kernels/quantization/test_fp8_quant.py
     - pytest -v -s models/quantization/test_mxfp8.py::test_quark_mxfp8_weight_only_checkpoint
+    - pytest -v -s kernels/test_gguf_mmvq.py -k 'mmvq_all_formats_overwrite_output or native_gguf_moe_decode or shared_expert_gguf_activation_fusion or eager_gguf_linear or eager_gguf_moe or native_moe_weighted_sum'
   mirror:
     amd:
       automatic_shard: true
@@ -647,11 +654,16 @@ steps:
       timeout_in_minutes: 120
       source_file_dependencies:
       - csrc/quantization/
+      - csrc/libtorch_stable/moe/moe_align_sum_kernels.cu
+      - vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+      - vllm/model_executor/layers/utils.py
+      - tests/model_executor/layers/test_rocm_unquantized_gemm.py
       - vllm/model_executor/layers/quantization
       - vllm/config/
       - tests/kernels/quantization
       - tests/kernels/quantization/test_rocm_skinny_gemms.py
       - tests/kernels/test_gguf_mmvq.py
+      - vllm/model_executor/models/qwen2_moe.py
       - tests/kernels/test_gguf_expert_cache.py
       - tests/basic_correctness/cpu_offload/test_cpu_offload.py
       - vllm/model_executor/offloader/
@@ -670,6 +682,8 @@ steps:
       commands:
       - pytest -v -s kernels/quantization -k "not test_nvfp4_dense_emulation"
       - pytest -v -s kernels/test_gguf_mmvq.py -k grouped_moe_prefill
+      - pytest -v -s model_executor/layers/test_rocm_unquantized_gemm.py -k eager_rocm_gemm
+      - pytest -v -s kernels/test_gguf_mmvq.py -k 'mmvq_all_formats_overwrite_output or native_gguf_moe_decode or shared_expert_gguf_activation_fusion or eager_gguf_linear or eager_gguf_moe or native_moe_weighted_sum'
       - >-
         pytest -v -s
         kernels/test_gguf_expert_cache.py

@@ -8,10 +8,60 @@ from vllm.models.qwen4_exp.amd.ops.qsa_decode import run_qsa_decode
 from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
 from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="HIP native QSA submission"
 )
+
+
+@triton.jit
+def _add_views(x, y, output, stride: tl.constexpr, N: tl.constexpr):
+    offsets = tl.arange(0, N)
+    tl.store(
+        output + offsets, tl.load(x + offsets * stride) + tl.load(y + offsets * stride)
+    )
+
+
+@torch.inference_mode()
+def test_native_qsa_replay_revalidates_aliases_offsets_strides_and_dtype():
+    """A recorded view must follow its new owner or rebuild before writing."""
+    from vllm.models.qwen4_exp.amd.ops.qsa_decode import QSADecodePlans, launch_qsa
+
+    plans = QSADecodePlans()
+    stream = torch.cuda.Stream()
+    for active_stream in (torch.cuda.current_stream(), stream):
+        with torch.cuda.stream(active_stream):
+            for dtype in (torch.float16, torch.float32):
+                for stride in (1, 2):
+                    for alias_offset in (16, 16, None, 32, None, 16):
+                        base = torch.arange(96, device="cuda", dtype=dtype)
+                        x = base[: 16 * stride : stride]
+                        y = (
+                            base[alias_offset : alias_offset + 16 * stride : stride]
+                            if alias_offset is not None
+                            else (base + 100)[: 16 * stride : stride]
+                        )
+                        output = torch.full(
+                            (16,), float("nan"), device="cuda", dtype=dtype
+                        )
+
+                        def body(x=x, y=y, output=output, stride=stride):
+                            # New views force the recorder to resolve storage
+                            # aliasing rather than Python object identity.
+                            launch_qsa(
+                                _add_views,
+                                (1,),
+                                x[:],
+                                y[:],
+                                output,
+                                stride=stride,
+                                N=16,
+                            )
+
+                        plans.run([x, y, output], (16,), body)
+                        torch.testing.assert_close(output, x + y, atol=0, rtol=0)
+    stream.synchronize()
 
 
 def _attention(tmp_path, mrope, token_topk, context_length):

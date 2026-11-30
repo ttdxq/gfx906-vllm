@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <torch/all.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/core/dispatch/Dispatcher.h>
 #include <c10/cuda/CUDAGuard.h>
 
 #include "../../cuda_compat.h"
@@ -356,6 +357,35 @@ torch::Tensor ggml_rms_norm_gated_quantize_row_q8_1(
 void ggml_rms_norm_gated_quantize_row_q8_1_out(
     torch::Tensor X, torch::Tensor weight, torch::Tensor gate,
     torch::Tensor quant_X, double epsilon, bool norm_before_gate);
+static bool gguf_mmvq_overwrites_output(int64_t type, int64_t col) {
+  if (col <= 0) return false;
+  switch (type) {
+    case 2:   // Q4_0
+    case 3:   // Q4_1
+    case 6:   // Q5_0
+    case 7:   // Q5_1
+    case 8:   // Q8_0
+    case 20:  // IQ4_NL
+      return col % 32 == 0;
+    case 10:  // Q2_K
+    case 11:  // Q3_K
+    case 12:  // Q4_K
+    case 13:  // Q5_K
+    case 14:  // Q6_K
+    case 16:  // IQ2_XXS
+    case 17:  // IQ2_XS
+    case 18:  // IQ3_XXS
+    case 19:  // IQ1_S
+    case 21:  // IQ3_S
+    case 22:  // IQ2_S
+    case 23:  // IQ4_XS
+    case 29:  // IQ1_M
+      return col % 256 == 0;
+    default:
+      return false;
+  }
+}
+
 torch::Tensor ggml_mul_mat_vec_q8(torch::Tensor W, torch::Tensor quant_X,
                                   int64_t type, int64_t row, int64_t col,
                                   at::ScalarType dtype);
@@ -701,6 +731,17 @@ torch::Tensor ggml_silu_and_mul_quantize_row_q8_1(torch::Tensor X) {
   at::Tensor quant_X = torch::empty({vecs, padded / 32 * 9}, options);
   ggml_silu_and_mul_quantize_row_q8_1_out(X, quant_X);
   return quant_X;
+}
+
+torch::Tensor ggml_silu_and_mul_mat_vec_a8(
+    torch::Tensor W, torch::Tensor X, int64_t type, int64_t row) {
+  TORCH_CHECK(X.is_cuda() && W.device() == X.device(),
+              "GGUF activation and weight must use the same GPU");
+  TORCH_CHECK(X.dim() == 2 && X.size(1) % 2 == 0 && X.is_contiguous(),
+              "GGUF SiLU projection requires contiguous [tokens, 2 * cols]");
+  auto quant_X = ggml_silu_and_mul_quantize_row_q8_1(X);
+  return ggml_mul_mat_vec_q8(W, quant_X, type, row, X.size(1) / 2,
+                            X.scalar_type());
 }
 
 void ggml_silu_and_mul_quantize_row_q8_1_out(torch::Tensor X,
@@ -2564,14 +2605,12 @@ torch::Tensor ggml_mul_mat_vec_q8(torch::Tensor W, torch::Tensor quant_X,
   VLLM_DISPATCH_FLOATING_TYPES(dtype, "ggml_mul_mat_vec_q8", [&] {
     const char* zero_env = std::getenv("VLLM_GGUF_MMVQ_ZERO_OUTPUT");
     const bool force_zero = zero_env != nullptr && zero_env[0] == '1';
-    // Wide planar k45 writes every [vec, row] without reading dst. Other
-    // paths retain clearing for potentially unwritten graph-pool slots.
-    if (!force_zero && col > 0 && try_mul_mat_vec_k45_planar_wide(
-            W.data_ptr(), quant_X.data_ptr(), (scalar_t*)Y.data_ptr(),
-            col, row, vecs, type, stream, row)) {
-      return;
+    // These vector kernels store every valid [vec, row] without reading dst,
+    // including row tails and graph replays. Keep initialization for unknown
+    // formats or incomplete blocks, and retain the explicit diagnostic opt-out.
+    if (force_zero || !gguf_mmvq_overwrites_output(type, col)) {
+      Y.zero_();
     }
-    Y.zero_();
     ggml_mul_mat_vec_q8_dispatch<scalar_t>(
         (void*)W.data_ptr(), (void*)quant_X.data_ptr(), (scalar_t*)Y.data_ptr(),
         col, row, vecs, type, stream, row);
@@ -3450,7 +3489,7 @@ static void moe_vec_indirect_cuda(
 #ifdef USE_ROCM
   const char* enabled = std::getenv("VLLM_GGUF_MOE_SMALL_K_SUBWARP");
   const int active = cols / qk * (qi / vdr);
-  if (qk == 32 && (!enabled || enabled[0] == '1') && active <= 32 &&
+  if ((!enabled || enabled[0] == '1') && active <= 32 &&
       std::string(at::cuda::getCurrentDeviceProperties()->gcnArchName)
               .find("gfx906") == 0) {
     if (active <= 16) {
@@ -4020,6 +4059,55 @@ void ggml_moe_a8_vec_silu_q8_weighted_sum_out(
   ggml_moe_q8_vec_weighted_sum_out(quant_w1_output, W2, topk_ids,
                                    topk_weights, output, top_k, w2_type,
                                    w2_row, tokens, w1_row / 2);
+}
+
+torch::Tensor ggml_moe_decode_silu(
+    torch::Tensor X, torch::Tensor W1, torch::Tensor W2,
+    torch::Tensor topk_ids, torch::Tensor topk_weights, int64_t w1_type,
+    int64_t w2_type, std::optional<torch::Tensor> pointers1,
+    std::optional<torch::Tensor> pointers2) {
+  TORCH_CHECK(X.is_cuda() && X.dim() == 2 && X.is_contiguous() &&
+                  X.size(0) > 0 && X.size(0) <= 4,
+              "GGUF native decode requires contiguous [1..4, hidden] input");
+  TORCH_CHECK(W1.dim() == 3 && W2.dim() == 3 &&
+                  W1.is_contiguous() && W2.is_contiguous() &&
+                  W1.size(0) == W2.size(0) && W1.size(1) % 2 == 0 &&
+                  W2.size(1) == X.size(1) && W1.device() == X.device() &&
+                  W2.device() == X.device(),
+              "GGUF native decode requires compatible expert weights");
+  TORCH_CHECK(topk_ids.dim() == 2 && topk_ids.size(0) == X.size(0) &&
+                  topk_ids.size(1) > 0 && topk_ids.scalar_type() == at::kInt &&
+                  topk_ids.is_contiguous() && topk_ids.device() == X.device() &&
+                  topk_weights.sizes() == topk_ids.sizes() &&
+                  topk_weights.device() == X.device() &&
+                  topk_weights.is_contiguous(),
+              "GGUF native decode requires compatible routing tensors");
+  TORCH_CHECK(pointers1.has_value() == pointers2.has_value(),
+              "GGUF indirect decode requires both expert pointer tables");
+  const at::cuda::OptionalCUDAGuard guard(device_of(X));
+  const auto tokens = X.size(0), topk = topk_ids.size(1);
+  auto quant_x = ggml_quantize_row_q8_1(X);
+  auto up = pointers1.has_value()
+                ? ggml_moe_q8_vec_indirect(quant_x, *pointers1, topk_ids,
+                                           w1_type, W1.size(1), tokens,
+                                           X.size(1), X.scalar_type())
+                : ggml_moe_q8_vec(quant_x, W1, topk_ids, topk, w1_type,
+                                   W1.size(1), tokens, X.size(1), X.scalar_type());
+  auto quant_up = ggml_silu_and_mul_quantize_row_q8_1(up);
+  auto down = pointers2.has_value()
+                  ? ggml_moe_q8_vec_indirect(
+                        quant_up, *pointers2, topk_ids.reshape({-1, 1}),
+                        w2_type, W2.size(1), tokens * topk, W1.size(1) / 2,
+                        X.scalar_type())
+                  : ggml_moe_q8_vec(quant_up, W2, topk_ids, 1, w2_type,
+                                     W2.size(1), tokens * topk, W1.size(1) / 2,
+                                     X.scalar_type());
+  auto output = torch::empty_like(X);
+  static auto reduce = c10::Dispatcher::singleton().findSchemaOrThrow(
+      "_moe_C::moe_weighted_sum", "");
+  c10::Stack stack{down.view({tokens, topk, W2.size(1)}), topk_weights, output};
+  reduce.callBoxed(&stack);
+  return output;
 }
 
 int64_t ggml_moe_get_block_size(int64_t type) {

@@ -398,6 +398,15 @@ def shared_expert_gate_add(
     torch.ops._C.shared_expert_gate_add(routed_out, shared_out, input, weight)
 
 
+if hasattr(torch.ops._C, "scalar_sigmoid_mul"):
+
+    @register_fake("_C::scalar_sigmoid_mul")
+    def _scalar_sigmoid_mul_fake(
+        out: torch.Tensor, input: torch.Tensor, gate: torch.Tensor
+    ) -> None:
+        pass
+
+
 if hasattr(torch.ops._C, "shared_expert_gate_mul"):
 
     @register_fake("_C::shared_expert_gate_mul")
@@ -898,6 +907,17 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna3
         row: torch.SymInt,
     ) -> torch.Tensor:
         return torch.empty((X.shape[0], row), dtype=X.dtype, device=W.device)
+
+    if hasattr(torch.ops._C, "ggml_silu_and_mul_mat_vec_a8"):
+        register_fake("_C::ggml_silu_and_mul_mat_vec_a8")(_ggml_mul_mat_vec_a8_fake)
+
+    if hasattr(torch.ops._C, "ggml_moe_decode_silu"):
+
+        @register_fake("_C::ggml_moe_decode_silu")
+        def _ggml_moe_decode_silu_fake(
+            X, W1, W2, ids, weights, w1_type, w2_type, pointers1, pointers2
+        ):
+            return torch.empty_like(X)
 
     if hasattr(torch.ops._C, "ggml_planar_pack_q6_k"):
 
@@ -2552,6 +2572,15 @@ def ggml_mul_mat_vec_a8(
     row: int,
 ) -> torch.Tensor:
     return torch.ops._C.ggml_mul_mat_vec_a8(W, X, quant_type, row)
+
+
+def ggml_silu_and_mul_mat_vec_a8(
+    W: torch.Tensor,
+    X: torch.Tensor,
+    quant_type: int,
+    row: int,
+) -> torch.Tensor:
+    return torch.ops._C.ggml_silu_and_mul_mat_vec_a8(W, X, quant_type, row)
 
 
 def ggml_quantize_row_q8_1(X: torch.Tensor) -> torch.Tensor:

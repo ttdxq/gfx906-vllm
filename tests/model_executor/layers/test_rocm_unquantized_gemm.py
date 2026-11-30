@@ -66,6 +66,41 @@ def test_rocm_unquantized_gemm_single_output_real_kernel(dtype, n):
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("bias", [False, True])
+@torch.inference_mode()
+def test_eager_rocm_gemm_preserves_compiled_dispatch(dtype, bias):
+    """Eager dispatch and a full graph use the same kernels and output shapes."""
+    torch.manual_seed(7319)
+    layer = torch.nn.Linear(256, 32, bias=bias, device="cuda", dtype=dtype)
+
+    def run(x):
+        return utils.rocm_unquantized_gemm(layer, x, layer.weight, layer.bias)
+
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    compiled = torch.compile(run, backend=backend, dynamic=True, fullgraph=True)
+    for tokens in (1, 4, 17):
+        x = torch.randn(tokens, 512, device="cuda", dtype=dtype)[:, ::2]
+        if dtype == torch.float32 and tokens > 4:
+            # The rocBLAS GEMM fallback can change its reduction schedule.
+            # A single nonzero per row makes this dispatch check exact.
+            x.zero_()
+            x[:, 0] = 0.125
+        expected = torch.ops.vllm.rocm_unquantized_gemm(x, layer.weight, layer.bias)
+        torch.testing.assert_close(run(x), expected, atol=0, rtol=0)
+        torch.testing.assert_close(compiled(x), expected, atol=0, rtol=0)
+    assert graphs
+    assert all(
+        any("vllm.rocm_unquantized_gemm" in str(n.target) for n in g.graph.nodes)
+        for g in graphs
+    )
+
+
 def test_rocm_unquantized_gemm_makes_skinny_activation_contiguous(monkeypatch):
     x = torch.randn(64, 4, dtype=torch.float16).t()
     weight = torch.randn(128, 64, dtype=torch.float16)

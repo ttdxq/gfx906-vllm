@@ -144,6 +144,8 @@ void rotary_embedding(torch::Tensor& positions, torch::Tensor& query,
                       torch::Tensor& cos_sin_cache, bool is_neox);
 
 void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
+void scalar_sigmoid_mul(torch::Tensor& out, torch::Tensor& input,
+                        torch::Tensor& gate);
 
 void shared_expert_gate_mul(torch::Tensor& out, torch::Tensor& input,
                             torch::Tensor& weight);
@@ -316,6 +318,13 @@ torch::Tensor ggml_moe_a8(torch::Tensor X, torch::Tensor W,
 torch::Tensor ggml_moe_a8_vec(torch::Tensor X, torch::Tensor W,
                               torch::Tensor topk_ids, int64_t top_k,
                               int64_t type, int64_t row, int64_t tokens);
+torch::Tensor ggml_silu_and_mul_mat_vec_a8(
+    torch::Tensor W, torch::Tensor X, int64_t type, int64_t row);
+torch::Tensor ggml_moe_decode_silu(
+    torch::Tensor X, torch::Tensor W1, torch::Tensor W2,
+    torch::Tensor topk_ids, torch::Tensor topk_weights, int64_t w1_type,
+    int64_t w2_type, std::optional<torch::Tensor> pointers1,
+    std::optional<torch::Tensor> pointers2);
 void ggml_moe_a8_vec_out(torch::Tensor X, torch::Tensor W,
                          torch::Tensor topk_ids, torch::Tensor output,
                          torch::Tensor quant_X, int64_t top_k, int64_t type,

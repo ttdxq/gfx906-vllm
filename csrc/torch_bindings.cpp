@@ -25,6 +25,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       .def(torch::init<int64_t>())
       .def("add_kernel", &Qwen4ExpQSADecodePlan::add_kernel)
       .def("add_topk", &Qwen4ExpQSADecodePlan::add_topk)
+      .def("bind_inputs", &Qwen4ExpQSADecodePlan::bind_inputs)
+      .def("try_run", &Qwen4ExpQSADecodePlan::try_run)
       .def("run", &Qwen4ExpQSADecodePlan::run);
 #endif
   // vLLM custom ops
@@ -85,6 +87,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 #endif
 
   // Activation ops
+  ops.def("scalar_sigmoid_mul(Tensor! out, Tensor input, Tensor gate) -> ()");
+  ops.impl("scalar_sigmoid_mul", torch::kCUDA, &scalar_sigmoid_mul);
   // Activation function used in SwiGLU.
 #ifndef USE_ROCM
 #endif
@@ -174,6 +178,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "ggml_mul_mat_vec_a8(Tensor W, Tensor X, int type, SymInt row) "
       "-> Tensor");
   ops.impl("ggml_mul_mat_vec_a8", torch::kCUDA, &ggml_mul_mat_vec_a8);
+
+  ops.def("ggml_silu_and_mul_mat_vec_a8(Tensor W, Tensor X, int type, "
+          "SymInt row) -> Tensor");
+  ops.impl("ggml_silu_and_mul_mat_vec_a8", torch::kCUDA,
+           &ggml_silu_and_mul_mat_vec_a8);
+  ops.def("ggml_moe_decode_silu(Tensor X, Tensor W1, Tensor W2, Tensor ids, "
+          "Tensor weights, int w1_type, int w2_type, Tensor? pointers1, "
+          "Tensor? pointers2) -> Tensor");
+  ops.impl("ggml_moe_decode_silu", torch::kCUDA, &ggml_moe_decode_silu);
 
   ops.def("ggml_quantize_row_q8_1(Tensor X) -> Tensor");
   ops.impl("ggml_quantize_row_q8_1", torch::kCUDA, &ggml_quantize_row_q8_1);
