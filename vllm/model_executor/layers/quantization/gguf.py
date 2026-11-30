@@ -1033,6 +1033,14 @@ def _gguf_moe_prefill_token_tile(
     # Q8_0 also retains it until a wider shape has a measured advantage.
     if quant_type in (8, 12):
         return 0
+    # The shared Q8 value/scale load makes the 32-token IQ4_NL tile
+    # faster on short projections even with fewer routes per expert.
+    if (
+        quant_type == WeightType.IQ4_NL
+        and x.shape[1] <= 512
+        and routed_tokens >= 32 * experts
+    ):
+        return 32
     if quant_type in (2, 3, 10, 13, 14, 20, 23) and routed_tokens < 48 * experts:
         return 0
     # Q4/Q5 reuse packed blocks efficiently across 64 tokens. IQ/K loaders
