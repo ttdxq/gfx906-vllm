@@ -23,10 +23,15 @@ static __global__ __launch_bounds__(256, 1) void ggml_moe_prefill_kernel(
   constexpr bool load_q8_with_scales =
       TOKEN_TILE == 32 && (TYPE == 17 || TYPE == 18 || TYPE == 20 ||
                            TYPE == 21 || TYPE == 22 || TYPE == 23);
+  // These two IQ loaders retain route offsets across a long dot-product loop.
+  // Cache only Q8 input columns and reload output offsets after the loop.
+  constexpr bool cache_q8_route_columns =
+      TOKEN_TILE == 32 && (TYPE == 18 || TYPE == 22);
   // Bind device loaders in device code; the host dispatch only selects TYPE.
 #define COMPUTE(QK, QR, QI, SUM, WEIGHT, ROWS, ALLOC, LOAD, VDR, DOT, STORAGE) \
   moe_q<c10::Half, QK, QR, QI, SUM, WEIGHT, TOKEN_TILE, ROWS, 8, ALLOC, LOAD,  \
-        VDR, DOT, STORAGE, load_q8_with_scales>(                                \
+        VDR, DOT, STORAGE, load_q8_with_scales,                                 \
+        cache_q8_route_columns>(                                                \
       args.weights, args.quant_x, static_cast<c10::Half*>(args.output),        \
       args.sorted_token_ids, args.expert_ids, args.num_tokens_post_padded,     \
       args.expert_stride, args.cols, args.rows, args.tokens, args.padded_cols, \
