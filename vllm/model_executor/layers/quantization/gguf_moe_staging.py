@@ -102,15 +102,6 @@ class GGUFMoEStaging:
             stream = torch.cuda.current_stream(self.device)
             if self.done is not None:
                 stream.wait_event(self.done)
-            sources = (
-                cache.prepare_staging(scratch_bytes)
-                if cache is not None and cache.pool is self
-                else None
-            )
-            if sources is None:
-                self.generation += 1
-            self._resident_sources = sources or {}
-            self._scratch_bytes = scratch_bytes if sources is not None else 0
             self._route_ids = None
             self._route_index = None
             self._route_count = 0
@@ -124,6 +115,17 @@ class GGUFMoEStaging:
                     self._route_ids = route_ids
                     self._route_index = route_index.to(topk_ids.dtype).view_as(topk_ids)
                     self._route_count = route_ids.numel()
+                    # Both compact projections have one packed row per expert.
+                    scratch_bytes = (scratch_bytes // expert_count) * self._route_count
+            sources = (
+                cache.prepare_staging(scratch_bytes)
+                if cache is not None and cache.pool is self
+                else None
+            )
+            if sources is None:
+                self.generation += 1
+            self._resident_sources = sources or {}
+            self._scratch_bytes = scratch_bytes if sources is not None else 0
             try:
                 yield self
             finally:
@@ -176,12 +178,6 @@ class GGUFMoEStaging:
                     "VLLM_GGUF_MOE_PREFILL_STAGING_MB."
                 )
                 return weight
-        if self._scratch_bytes and size > self._scratch_bytes:
-            # A caller exceeding its declared prefix loses residency before
-            # any copy can overwrite a protected source.
-            self.generation += 1
-            self._resident_sources = {}
-            self._scratch_bytes = 0
         if self._route_ids is not None:
             row_shape = weight.shape[1:]
             size = self._route_count * weight[0].numel() * weight.element_size()
@@ -194,6 +190,11 @@ class GGUFMoEStaging:
             )
         else:
             staged = self.buffer[:size].view(weight.dtype).view(weight.shape)
+        if self._scratch_bytes and size > self._scratch_bytes:
+            # Discard protected pointers before writing past the declared prefix.
+            self.generation += 1
+            self._resident_sources = {}
+            self._scratch_bytes = 0
         source = self._resident_sources.get(weight.data_ptr())
         if source is not None:
             pointers, alignment = source

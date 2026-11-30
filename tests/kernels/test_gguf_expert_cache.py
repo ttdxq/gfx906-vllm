@@ -318,9 +318,11 @@ def test_prefill_reuses_uncovered_residents_and_refills_overwritten_slots(
                     staged = pool.stage(weight, True)
                     expected = weight[torch.unique(routes)] if compact else weight
                     torch.testing.assert_close(staged, expected, rtol=0, atol=0)
-    # The first layer is covered completely, two slots in the second survive.
-    assert entries[0].resident.sum().item() == 0
-    assert entries[1].resident.sum().item() == 2
+    # A three-row compact write only touches the first three W1 slots.
+    # A full write reaches the second layer's W1 slots as well.
+    assert [entry.resident.sum().item() for entry in entries] == (
+        [1, 4] if compact else [0, 2]
+    )
     retained = [entry.resident.clone() for entry in entries]
     pointers = [tuple(p.clone() for p in entry.pointers) for entry in entries]
     for layer, entry, keep, old_pointers in zip(layers, entries, retained, pointers):
