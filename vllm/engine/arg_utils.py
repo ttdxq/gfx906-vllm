@@ -3283,6 +3283,14 @@ class EngineArgs:
         if orig_max_num_batched_tokens is None:
             if auto_prefill_chunk_size:
                 self.max_num_batched_tokens = SchedulerConfig.MAX_AUTO_PREFILL_TOKENS
+                # Larger batches also enlarge runner allocations before the
+                # probe. Offloaded weights need this headroom for expert staging.
+                if (
+                    self.max_num_seqs == 1
+                    and self.cpu_offload_gb == 0
+                    and self.offload_group_size == 0
+                ):
+                    self.max_num_batched_tokens = 8192
 
             assert model_config.max_model_len is not None, (
                 "max_model_len must be set by this point"

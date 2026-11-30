@@ -19,6 +19,8 @@ def prefill_probe_sizes(
     """Try faster chunks first, with enough slots for a full decode batch."""
     minimum = min(max_num_batched_tokens, max(max_num_seqs, 256))
     candidates = {max_num_batched_tokens, 2048, 768, minimum}
+    if max_num_batched_tokens > 4096:
+        candidates.add(4096)
     return [
         tokens
         for tokens in sorted(candidates, reverse=True)
