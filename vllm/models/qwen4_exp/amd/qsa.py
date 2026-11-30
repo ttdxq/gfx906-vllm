@@ -311,6 +311,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         output: torch.Tensor,
         *,
         token_to_req: torch.Tensor,
+        query_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run sparse attention over the owner's indexer-selected K/V rows."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -380,6 +381,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             attn_metadata.block_table,
             token_to_req,
             output[:num_tokens],
+            query_positions=query_positions,
         )
         return output
 
@@ -653,6 +655,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             assert gate is not None
             gate[num_tokens:].zero_()
         assert query is not None
+        query_positions = None
+        if indexer_metadata.num_prefills and not self.indexer.skip_topk:
+            from vllm.platforms.rocm import on_gfx906
+
+            if on_gfx906():
+                compressed_metadata = metadata[self.indexer.compressed_key_cache.prefix]
+                query_positions = compressed_metadata.logical_positions[:num_tokens]
         impl.forward(
             self,
             query,
@@ -660,6 +669,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             main_metadata,
             output,
             token_to_req=indexer_metadata.token_to_req,
+            query_positions=query_positions,
         )
 
     def forward(

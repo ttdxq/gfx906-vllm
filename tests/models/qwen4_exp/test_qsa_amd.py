@@ -784,6 +784,16 @@ def test_qsa_sparse_paged_attention_matches_reference(
         block_table,
         token_to_req,
     )
+    bounded = qsa_ops.qsa_sparse_paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        query_positions=query_positions,
+    )
+    torch.testing.assert_close(bounded, actual, rtol=0, atol=0)
     expected = _qsa_sparse_paged_attention_reference(
         q,
         ref_k,

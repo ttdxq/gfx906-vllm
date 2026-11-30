@@ -355,6 +355,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
+    query_positions_ptr=None,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -383,6 +384,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # Dynamic bounds avoid padded main-loop iterations for uneven splits.
     split_tile_start = split_id * NUM_TILES // NUM_SPLITS
     split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
+    if query_positions_ptr is not None:
+        # The indexer packs complete causal groups and then the current tail.
+        # No selected column can be at or beyond the visible prefix length.
+        visible = tl.load(query_positions_ptr + row) + 1
+        num_visible_tiles = tl.cdiv(tl.minimum(tl.maximum(visible, 0), TOPK), BLOCK_N)
+        split_tile_end = tl.minimum(split_tile_end, num_visible_tiles.to(tl.int32))
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
         logical_token = tl.load(
@@ -1039,8 +1046,14 @@ def qsa_sparse_paged_attention(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
+    *,
+    query_positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run sparse GQA over paged FP16, BF16, or FP8 K/V caches."""
+    """Run sparse GQA over paged K/V caches.
+
+    With query positions, columns beyond each row's causal prefix must be
+    padding, as produced by the QSA indexer.
+    """
     if not q.is_cuda or not HAS_TRITON:
         raise RuntimeError("paged QSA sparse attention requires a GPU and Triton")
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
@@ -1068,6 +1081,10 @@ def qsa_sparse_paged_attention(
     assert q.device == k_cache.device == v_cache.device
     assert q.device == logical_indices.device == block_table.device
     assert q.device == token_to_req.device
+    if query_positions is not None:
+        assert query_positions.shape == token_to_req.shape
+        assert query_positions.device == q.device
+        assert query_positions.is_contiguous()
     assert q.stride(2) == k_cache.stride(3) == v_cache.stride(3) == 1
     assert logical_indices.stride(1) == block_table.stride(1) == 1
     assert token_to_req.stride(0) == 1
@@ -1191,6 +1208,7 @@ def qsa_sparse_paged_attention(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
+        query_positions_ptr=query_positions,
         num_warps=partial_warps,
         num_stages=partial_stages,
     )
