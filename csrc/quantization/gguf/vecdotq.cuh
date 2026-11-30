@@ -2706,7 +2706,8 @@ static __device__ __forceinline__ float vec_dot_iq_v4_mul_mat(
 #pragma unroll
     for (int l = 0; l < 8; ++l) {
         const int w = w0 + 2*l;
-        sumi[l >> 2] += __dp4a(ql[w+1], yq[w+1], __dp4a(ql[w], yq[w], 0));
+        int & sum = sumi[l >> 2];
+        sum = __dp4a(ql[w+1], yq[w+1], __dp4a(ql[w], yq[w], sum));
     }
 
     return y_df[j*(WARP_SIZE_GGUF/QI8_1) + b0 + 0] * (scf[i*8 + (k>>4)*4 + b0 + 0] * (float)sumi[0])
@@ -2731,7 +2732,8 @@ static __device__ __forceinline__ float vec_dot_iq_v8_mul_mat(
 #pragma unroll
     for (int l = 0; l < 8; ++l) {
         const int w = w0 + 2*l;
-        sumi[2*(l >> 2) + ((l >> 1) & 1)] += __dp4a(ql[w+1], yq[w+1], __dp4a(ql[w], yq[w], 0));
+        int & sum = sumi[2*(l >> 2) + ((l >> 1) & 1)];
+        sum = __dp4a(ql[w+1], yq[w+1], __dp4a(ql[w], yq[w], sum));
     }
 
     const float * row = scf + i*16 + (k >> 4)*8;
