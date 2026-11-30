@@ -973,17 +973,15 @@ IQ_MMQ_QUANT_TYPES = {
     WeightType.IQ3_S,
     WeightType.IQ4_NL,
 }
-# Q2_0 (GGML type 42): 2-bit single-scale blocks. The dequant, MoE vec
-# (MMVQ) and grouped MoE MMQ kernels all exist; dense MMQ does not, so Q2_0
-# stays out of MMQ_QUANT_TYPES but MoE layers take the grouped MMQ path for
-# prefill batches.
-Q2_0_QUANT_TYPES = {WeightType.Q2_0}
+# Q2_0 (GGML type 42) has dequantization and MoE kernels. Dense linear layers
+# fall back to dequantization because their MMVQ and MMQ kernels lack type 42.
+_Q2_0 = getattr(WeightType, "Q2_0", None)
+Q2_0_QUANT_TYPES = {_Q2_0} if _Q2_0 is not None else set()
 DEQUANT_TYPES = (
     STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES | Q2_0_QUANT_TYPES
 )
-MMVQ_QUANT_TYPES = (
-    STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES | Q2_0_QUANT_TYPES
-)
+MMVQ_QUANT_TYPES = STANDARD_QUANT_TYPES | KQUANT_TYPES | IMATRIX_QUANT_TYPES
+MOE_MMVQ_QUANT_TYPES = MMVQ_QUANT_TYPES | Q2_0_QUANT_TYPES
 # Q8_1 is an activation format here; native weight kernels do not support it.
 MMQ_QUANT_TYPES = (
     STANDARD_QUANT_TYPES | KQUANT_TYPES | {WeightType.IQ4_XS} | IQ_MMQ_QUANT_TYPES
@@ -2232,8 +2230,8 @@ def _fused_moe_gguf_impl(
     w2_mmq = _gguf_moe_use_mmq(qweight_type2, x.shape[0])
     if (
         (w1_mmq or w2_mmq)
-        and qweight_type in MMVQ_QUANT_TYPES
-        and qweight_type2 in MMVQ_QUANT_TYPES
+        and qweight_type in MOE_MMVQ_QUANT_TYPES
+        and qweight_type2 in MOE_MMVQ_QUANT_TYPES
     ):
         # lazy import to avoid triggering triton import in CPU/backend decode paths
         from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
@@ -2341,7 +2339,7 @@ def _fused_moe_gguf_impl(
         out_hidden_states = torch.empty_like(x)
         timer.record("reduce", lambda: reduce_expert_outputs(out, out_hidden_states))
         timer.report()
-    elif qweight_type2 in MMVQ_QUANT_TYPES and qweight_type in MMVQ_QUANT_TYPES:
+    elif qweight_type2 in MOE_MMVQ_QUANT_TYPES and qweight_type in MOE_MMVQ_QUANT_TYPES:
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
@@ -2465,7 +2463,7 @@ def _fused_moe_gguf_impl(
             if (
                 use_fused_w2_weighted_sum
                 and top_k <= fused_w2_weighted_sum_max_topk
-                and qweight_type2 in MMVQ_QUANT_TYPES
+                and qweight_type2 in MOE_MMVQ_QUANT_TYPES
                 and fused_w2_weighted_sum_available
             ):
                 _gguf_moe_profile_hit(

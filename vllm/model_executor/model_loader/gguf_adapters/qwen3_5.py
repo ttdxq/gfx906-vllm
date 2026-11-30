@@ -7,8 +7,9 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-import gguf
 import torch
+
+from vllm.transformers_utils.gguf_utils import read_gguf
 
 from .base import BaseGGUFWeightsAdapter, build_name_map_via_gguf_py
 
@@ -283,7 +284,7 @@ class Qwen35GGUFAdapter(BaseGGUFWeightsAdapter):
         del model_config
         # The temporal half of the patch embedding ships as a separate
         # 'v.patch_embd.weight.1' tensor; stack it with the spatial kernel.
-        reader = gguf.GGUFReader(str(mmproj_file))
+        reader = read_gguf(mmproj_file)
         temporal_patch = next(
             (
                 torch.tensor(tensor.data)

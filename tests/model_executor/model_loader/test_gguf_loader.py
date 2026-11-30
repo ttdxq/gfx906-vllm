@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +24,39 @@ from vllm.models.qwen4_exp.amd.mtp import (
     _inherit_gguf_unquantized_modules,
     _remap_mtp_weight_name,
 )
+from vllm.transformers_utils.gguf_utils import (
+    GGUFQ2_0UnsupportedError,
+    qwen35_gguf_config_dict,
+)
+from vllm.transformers_utils.utils import is_remote_gguf
+
+
+def test_q2_0_dependency_is_checked_when_loading(tmp_path):
+    from vllm.model_executor.model_loader.weight_utils import (
+        gguf_quant_weights_iterator,
+    )
+
+    # One Q2_0 block: 64 weights packed as 16 bytes plus an FP16 scale.
+    path = tmp_path / "tiny.gguf"
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
+    name = b"weight"
+    tensor_info = (
+        struct.pack("<Q", len(name)) + name + struct.pack("<IQQIQ", 2, 64, 1, 42, 0)
+    )
+    metadata = header + tensor_info
+    path.write_bytes(metadata + bytes(-len(metadata) % 32) + bytes(18))
+    assert is_remote_gguf("org/repo:Q2_0")
+
+    names = {"weight": "model.weight"}
+    if not hasattr(gguf.GGMLQuantizationType, "Q2_0"):
+        with pytest.raises(GGUFQ2_0UnsupportedError, match="Install a gguf-py build"):
+            qwen35_gguf_config_dict(str(path))
+        with pytest.raises(GGUFQ2_0UnsupportedError, match="Install a gguf-py build"):
+            list(gguf_quant_weights_iterator(str(path), names))
+    else:
+        weights = dict(gguf_quant_weights_iterator(str(path), names))
+        assert weights["model.qweight_type"].item() == 42
+        assert weights["model.qweight"].shape == (1, 18)
 
 
 @pytest.fixture

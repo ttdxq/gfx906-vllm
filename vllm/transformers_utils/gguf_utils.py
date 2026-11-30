@@ -7,6 +7,7 @@ import json
 import re
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 import gguf
 from gguf.constants import Keys, VisionProjectorType
@@ -33,6 +34,25 @@ from vllm.logger import init_logger
 from .repo_utils import list_filtered_repo_files
 
 logger = init_logger(__name__)
+
+
+class GGUFQ2_0UnsupportedError(ValueError):
+    """The installed gguf package cannot read Q2_0 tensor metadata."""
+
+
+def read_gguf(path: str | Path, mode: Literal["r", "r+", "c"] = "r") -> gguf.GGUFReader:
+    try:
+        return gguf.GGUFReader(path, mode=mode)
+    except ValueError as exc:
+        if not hasattr(gguf.GGMLQuantizationType, "Q2_0") and str(exc) in (
+            "42 is not a valid GGMLQuantizationType",
+            "np.uint32(42) is not a valid GGMLQuantizationType",
+        ):
+            raise GGUFQ2_0UnsupportedError(
+                f"{path} contains Q2_0 (GGML type 42). Install a gguf-py build "
+                "that supports Q2_0. See the GGUF installation guide."
+            ) from exc
+        raise
 
 
 def _gguf_special_token_kwargs(
@@ -164,7 +184,7 @@ def extract_vision_config_from_gguf(mmproj_path: str) -> "SiglipVisionConfig | N
             file, etc.) propagate directly from gguf.GGUFReader
 
     """
-    reader = gguf.GGUFReader(str(mmproj_path))
+    reader = read_gguf(str(mmproj_path))
 
     # Detect projector type to apply model-specific parameters
     projector_type = None
@@ -238,7 +258,7 @@ def extract_gemma4_vision_config_from_gguf(
     mmproj_path: str,
 ) -> "Gemma4VisionConfig | None":
     """Extract the Gemma4 vision tower config from a ``gemma4v`` projector."""
-    reader = gguf.GGUFReader(str(mmproj_path))
+    reader = read_gguf(str(mmproj_path))
     projector_type = _read_gguf_scalar(reader, "clip.vision.projector_type")
     if projector_type != "gemma4v":
         return None
@@ -299,7 +319,9 @@ def _read_gguf_scalar(
 def qwen35_gguf_config_dict(model: str) -> dict | None:
     """Build a Qwen3.5 config dict from qwen35/qwen35moe GGUF metadata."""
     try:
-        reader = gguf.GGUFReader(str(model))
+        reader = read_gguf(str(model))
+    except GGUFQ2_0UnsupportedError:
+        raise
     except Exception:
         return None
 
@@ -455,7 +477,9 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
     by default.
     """
     try:
-        reader = gguf.GGUFReader(str(model))
+        reader = read_gguf(str(model))
+    except GGUFQ2_0UnsupportedError:
+        raise
     except Exception:
         return None
 
@@ -470,7 +494,7 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
     # must see every shard's tensors.
     tensor_names = {tensor.name for tensor in reader.tensors}
     for shard in get_gguf_shard_files(model)[1:]:
-        tensor_names |= {tensor.name for tensor in gguf.GGUFReader(shard).tensors}
+        tensor_names |= {tensor.name for tensor in read_gguf(shard).tensors}
     # Full-attention blocks carry attn_q; the GDN blocks use the fused
     # attn_qkv projection instead.
     layer_types = [
@@ -612,7 +636,7 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
 
 
 def _qwen4exp_gguf_vision_config(mmproj_path: str) -> Qwen4ExpVisionConfig:
-    reader = gguf.GGUFReader(mmproj_path)
+    reader = read_gguf(mmproj_path)
     projector = _read_gguf_scalar(reader, "clip.projector_type")
     if projector != "qwen3vl_merger":
         raise ValueError(f"Unsupported Qwen4Exp GGUF projector: {projector!r}")
@@ -655,7 +679,7 @@ def _write_qwen4exp_gguf_processor(model: str, tokenizer_dir: Path) -> None:
     if mmproj is None:
         return
     vision = _qwen4exp_gguf_vision_config(str(mmproj))
-    reader = gguf.GGUFReader(str(mmproj))
+    reader = read_gguf(str(mmproj))
     config = {
         "processor_class": "Qwen3VLProcessor",
         "patch_size": vision.patch_size,
@@ -688,7 +712,9 @@ def _write_qwen4exp_gguf_processor(model: str, tokenizer_dir: Path) -> None:
 def gemma4_gguf_config_dict(model: str) -> dict | None:
     """Build a Gemma4 config from the model GGUF metadata."""
     try:
-        reader = gguf.GGUFReader(str(model))
+        reader = read_gguf(str(model))
+    except GGUFQ2_0UnsupportedError:
+        raise
     except Exception:
         return None
 
@@ -787,7 +813,9 @@ def gemma4_gguf_config_dict(model: str) -> dict | None:
 def gemma4_mtp_gguf_config_dict(model: str) -> dict | None:
     """Build the Gemma4 assistant config from an MTP GGUF."""
     try:
-        reader = gguf.GGUFReader(str(model))
+        reader = read_gguf(str(model))
+    except GGUFQ2_0UnsupportedError:
+        raise
     except Exception:
         return None
 
@@ -880,7 +908,9 @@ def gemma4_gguf_tokenizer_path(model: str) -> str | None:
     """Materialize a Transformers tokenizer from Gemma4 GGUF metadata."""
     try:
         model_path = Path(model)
-        reader = gguf.GGUFReader(str(model_path))
+        reader = read_gguf(str(model_path))
+    except GGUFQ2_0UnsupportedError:
+        raise
     except Exception:
         return None
 
@@ -1023,7 +1053,9 @@ def _materialize_gguf_tokenizer(
     """Materialize a HF tokenizer directory from GGUF metadata."""
     try:
         model_path = Path(model)
-        reader = gguf.GGUFReader(str(model_path))
+        reader = read_gguf(str(model_path))
+    except GGUFQ2_0UnsupportedError:
+        raise
     except Exception:
         return None
 
@@ -1099,7 +1131,9 @@ def gguf_multimodal_processor_repo(model: str) -> str | None:
         return None
 
     try:
-        reader = gguf.GGUFReader(str(model))
+        reader = read_gguf(str(model))
+    except GGUFQ2_0UnsupportedError:
+        raise
     except Exception:
         return None
 
