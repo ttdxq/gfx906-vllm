@@ -1024,7 +1024,7 @@ def test_iq_moe_prefill_crossover_matches_vector(num_tokens):
 )
 @torch.inference_mode()
 def test_grouped_moe_matches_mmvq_with_512_experts_mixed_formats(
-    w1_type, w2_type, grouped_w1, grouped_w2
+    monkeypatch, w1_type, w2_type, grouped_w1, grouped_w2
 ):
     """Each supported projection uses MMQ even if its partner needs MMVQ."""
     from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
@@ -1043,6 +1043,9 @@ def test_grouped_moe_matches_mmvq_with_512_experts_mixed_formats(
         ),
         device="cuda",
     )
+    # Different output rows across experts expose a lost expert stride when
+    # the down projection is sliced into column bands.
+    w2[1::2] = w2[1::2].flip(1)
     torch.manual_seed(7319)
     x = torch.randn(tokens, hidden, device="cuda", dtype=torch.float16) * 0.1
     ids = torch.topk(torch.randn(tokens, experts, device="cuda"), top_k).indices.int()
@@ -1084,6 +1087,11 @@ def test_grouped_moe_matches_mmvq_with_512_experts_mixed_formats(
     assert sum(e.count for e in p.key_averages() if e.key == "_C::ggml_moe_a8") == (
         int(grouped_w1) + int(grouped_w2)
     )
+    monkeypatch.setattr(gguf_layer, "_gguf_moe_down_rows", lambda *_: 192)
+    banded = gguf_layer.fused_moe_gguf(
+        x, w1, w2, weights, ids, w1_type, w2_type, "silu"
+    )
+    torch.testing.assert_close(banded, expected, atol=0, rtol=0)
 
 
 

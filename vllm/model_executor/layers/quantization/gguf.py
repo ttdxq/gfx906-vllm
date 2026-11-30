@@ -2180,6 +2180,21 @@ def _fused_moe_gguf(
         )
 
 
+def _gguf_moe_down_rows(x: torch.Tensor, rows: int, top_k: int) -> int:
+    # A long prompt can need hundreds of MiB for [tokens, top_k, hidden].
+    # Bound the live routed output when UVA weights compete for staging space.
+    bytes_per_row = x.shape[0] * top_k * x.element_size()
+    if bytes_per_row * rows <= 256 * (1 << 20) or not current_platform.is_rocm():
+        return rows
+    from vllm.model_executor.offloader import UVAOffloader, get_offloader
+    from vllm.platforms.rocm import on_gfx906
+
+    offloader = get_offloader()
+    if not isinstance(offloader, UVAOffloader) or not on_gfx906():
+        return rows
+    return min(rows, 1024, max(64, (256 * (1 << 20) // bytes_per_row // 64) * 64))
+
+
 def _fused_moe_gguf_impl(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -2311,6 +2326,29 @@ def _fused_moe_gguf_impl(
         )
         if not fused_silu:
             out = timer.record("act", lambda: act(out))
+        down_rows = w2.shape[1]
+        band_rows = _gguf_moe_down_rows(x, down_rows, top_k) if w2_mmq else down_rows
+        if band_rows < down_rows:
+            staged = staging.stage(w2, w2_offloaded) if staging is not None else w2
+            result = torch.empty_like(x)
+            for start in range(0, down_rows, band_rows):
+                weight = staged[:, start : start + band_rows]
+                width = weight.shape[1]
+                routed = mmq(
+                    out,
+                    weight,
+                    qweight_type2,
+                    False,
+                    1,
+                    num_tokens * top_k,
+                    fused_silu=fused_silu,
+                )
+                reduced = x.new_empty((num_tokens, width))
+                reduce_expert_outputs(routed.view(num_tokens, top_k, width), reduced)
+                result[:, start : start + width].copy_(reduced)
+                del routed, reduced
+            timer.report()
+            return result
         out = timer.record(
             "w2",
             lambda: (
