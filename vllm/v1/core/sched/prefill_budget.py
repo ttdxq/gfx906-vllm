@@ -14,9 +14,14 @@ _PROFILE_BYTES_PER_TOKEN = 512 * 1024
 
 
 def prefill_probe_sizes(
-    max_num_batched_tokens: int, max_num_seqs: int, free_memory: int
+    max_num_batched_tokens: int,
+    max_num_seqs: int,
+    free_memory: int,
+    *,
+    reserved_memory: int = 0,
 ) -> list[int]:
     """Try faster chunks first, with enough slots for a full decode batch."""
+    free_memory -= reserved_memory
     minimum = min(max_num_batched_tokens, max(max_num_seqs, 256))
     candidates = {max_num_batched_tokens, 2048, 768, minimum}
     if max_num_batched_tokens > 4096:

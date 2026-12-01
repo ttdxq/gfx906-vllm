@@ -9975,6 +9975,27 @@ def test_prefill_probe_sizes(capacity, max_seqs, free_mib, expected):
 
 
 @pytest.mark.parametrize(
+    ("free_mib", "reserved_mib", "expected"),
+    [
+        (4096, 1536, [4096, 2048, 768, 256]),
+        (4095, 1536, [2048, 768, 256]),
+        (2175, 1536, []),
+        (1024, 1536, []),
+    ],
+)
+def test_prefill_probe_sizes_reserves_live_cache(free_mib, reserved_mib, expected):
+    assert (
+        prefill_probe_sizes(
+            4096,
+            1,
+            free_mib * MiB_bytes,
+            reserved_memory=reserved_mib * MiB_bytes,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
     "drafts,expected",
     [
         ([-1, -1], []),

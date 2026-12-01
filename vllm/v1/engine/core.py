@@ -78,7 +78,10 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.prefill_budget import prefill_probe_sizes
+from vllm.v1.core.sched.prefill_budget import (
+    PREFILL_RUNTIME_HEADROOM,
+    prefill_probe_sizes,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     get_kv_cache_kind,
@@ -475,17 +478,6 @@ class EngineCore:
     ) -> list[int]:
         config = self.vllm_config
         scheduler = config.scheduler_config
-        free_memory = min(self.collective_rpc("get_prefill_profile_free_memory"))
-        candidates = prefill_probe_sizes(
-            scheduler.max_num_batched_tokens, scheduler.max_num_seqs, free_memory
-        )
-        if not candidates:
-            raise ValueError(
-                f"Auto prefill has only {format_gib(free_memory)} GiB free on its "
-                "most memory-constrained GPU after loading weights. Increase "
-                "expert offload or set --max-num-batched-tokens explicitly."
-            )
-
         fixed_kv_bytes = config.cache_config.kv_cache_memory_bytes or None
         required = (
             [fixed_kv_bytes] * len(layer_configs)
@@ -494,6 +486,24 @@ class EngineCore:
                 config, layer_configs, kv_cache_groups
             )
         )
+        free_memory = self.collective_rpc("get_prefill_profile_free_memory")
+        workspace_memory = min(
+            free - need for free, need in zip(free_memory, required, strict=True)
+        )
+        candidates = prefill_probe_sizes(
+            scheduler.max_num_batched_tokens,
+            scheduler.max_num_seqs,
+            workspace_memory,
+            reserved_memory=PREFILL_RUNTIME_HEADROOM,
+        )
+        if not candidates:
+            raise ValueError(
+                "Auto prefill has only "
+                f"{format_gib(workspace_memory - PREFILL_RUNTIME_HEADROOM)} GiB "
+                "for profiling after reserving KV cache and runtime headroom "
+                "on its most memory-constrained GPU. Increase expert offload, "
+                "reduce --max-model-len or reduce --kv-cache-memory-bytes."
+            )
 
         # Use one size for every rank before any forward using collectives.
         for tokens in candidates:

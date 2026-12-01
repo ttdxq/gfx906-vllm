@@ -807,35 +807,60 @@ class Worker(WorkerBase):
 
         kv_cache_memory_bytes = self.cache_config.kv_cache_memory_bytes
         if kv_cache_memory_bytes and prefill_tokens is None:
-            # still need a profile run which compiles the model for
-            # max_num_batched_tokens
-            auto_expert_cache = self._uses_auto_gguf_expert_cache()
-            if auto_expert_cache:
-                torch.cuda.reset_peak_memory_stats(self.device)
-            with set_current_vllm_config(self.vllm_config):
+            # All ranks must reject an impossible reservation before any rank
+            # enters a forward with device collectives. Do not estimate a
+            # manually sized batch from a fixed per-token heuristic.
+            free_memory = _min_across_ranks(self.get_prefill_profile_free_memory())
+            required = kv_cache_memory_bytes + PREFILL_RUNTIME_HEADROOM
+            if free_memory < required:
+                raise ValueError(
+                    "Fixed KV cache requires "
+                    f"{format_gib(kv_cache_memory_bytes)} GiB plus "
+                    f"{format_gib(PREFILL_RUNTIME_HEADROOM)} GiB runtime headroom, "
+                    f"but only {format_gib(free_memory)} GiB is free on the most "
+                    "memory-constrained GPU after loading weights. Reduce "
+                    "--kv-cache-memory-bytes or increase expert offload."
+                )
+            with (
+                memory_profiling(
+                    self.init_snapshot,
+                    weights_memory=int(self.model_runner.model_memory_usage),
+                ) as profile_result,
+                self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
+                set_current_vllm_config(self.vllm_config),
+            ):
                 self.model_runner.profile_run(
                     randomize_inputs=self.randomize_dummy_inputs
                 )
-            if auto_expert_cache:
-                self._gguf_cache_profile_headroom = max(
-                    0,
-                    torch.cuda.max_memory_allocated(self.device)
-                    - torch.cuda.memory_allocated(self.device),
-                )
-
-            msg = (
-                f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
-                f"GiB, reserved {format_gib(kv_cache_memory_bytes)} GiB memory for "
-                "KV Cache as specified by kv_cache_memory_bytes config and "
-                "skipped memory profiling. This does not respect the "
-                "gpu_memory_utilization config. Only use kv_cache_memory_bytes "
-                "config when you want manual control of KV cache memory "
-                "size. If OOM'ed, check the difference of initial free "
-                "memory between the current run and the previous run "
-                "where kv_cache_memory_bytes is suggested and update it "
-                "correspondingly."
+            self._gguf_cache_profile_headroom = max(
+                0, profile_result.transient_peak_headroom
             )
-            logger.info(msg)
+            # The cache is not allocated during the dummy forward, and dummy
+            # attention omits long-context workspace. Both must fit alongside
+            # the measured transient peak, including persistent workspace
+            # growth during profiling.
+            available = _min_across_ranks(
+                profile_result.after_profile.free_memory
+                - self._gguf_cache_profile_headroom
+                - PREFILL_RUNTIME_HEADROOM
+            )
+            if available < kv_cache_memory_bytes:
+                raise ValueError(
+                    "Startup profiling leaves only "
+                    f"{format_gib(available)} GiB for the fixed KV cache on the "
+                    "most memory-constrained GPU after preserving the measured "
+                    "transient peak and runtime headroom; "
+                    f"{format_gib(kv_cache_memory_bytes)} GiB was requested. "
+                    "Reduce --max-num-batched-tokens or --kv-cache-memory-bytes, "
+                    "or increase expert offload."
+                )
+            logger.info(
+                "Reserved %s GiB for fixed KV cache; startup profiling leaves "
+                "%s GiB after preserving transient peak and runtime headroom. "
+                "The fixed reservation does not use gpu_memory_utilization.",
+                format_gib(kv_cache_memory_bytes),
+                format_gib(available),
+            )
             return reserve_mm_ipc_gpu_memory(
                 kv_cache_memory_bytes,
                 self.model_config.multimodal_config,
