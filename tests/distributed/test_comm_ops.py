@@ -29,13 +29,56 @@ from vllm.distributed.parallel_state import (
     single_pp_stage,
 )
 from vllm.platforms import current_platform
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
 from ..utils import (
+    create_new_process_for_each_test,
     init_test_distributed_environment,
     multi_gpu_test,
     multi_process_parallel,
 )
+
+
+@pytest.mark.parametrize("use_collective", [False, True])
+@create_new_process_for_each_test("spawn")
+def test_single_rank_device_groups_delay_nccl_initialization(use_collective):
+    """Unused singleton groups need no communicator; direct GPU use still works."""
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    torch.distributed.init_process_group(
+        "nccl",
+        init_method=f"tcp://127.0.0.1:{get_open_port()}",
+        rank=0,
+        world_size=1,
+        device_id=device,
+    )
+    group = None
+    sibling = None
+    try:
+        group = GroupCoordinator([[0]], 0, "nccl", use_device_communicator=True)
+        sibling = group.make_sibling_device_group()
+        assert torch.distributed.get_backend(group.cpu_group) == "gloo"
+        for pg in (group.device_group, sibling):
+            assert torch.distributed.get_backend(pg) == "nccl"
+            backend = pg._get_backend(device)
+            if hasattr(backend.options, "lazy_init"):
+                assert backend.options.lazy_init
+            if use_collective:
+                tensor = torch.arange(8, device=device, dtype=torch.float32)
+                expected = tensor.clone()
+                torch.distributed.all_reduce(tensor, group=pg)
+                torch.testing.assert_close(tensor, expected, atol=0, rtol=0)
+        cpu_tensor = torch.arange(8, dtype=torch.int64)
+        expected_cpu = cpu_tensor.clone()
+        torch.distributed.all_reduce(cpu_tensor, group=group.cpu_group)
+        torch.testing.assert_close(cpu_tensor, expected_cpu, atol=0, rtol=0)
+    finally:
+        if sibling is not None:
+            torch.distributed.destroy_process_group(sibling)
+        if group is not None:
+            group.destroy()
+        torch.distributed.destroy_process_group()
 
 
 @ray.remote(num_gpus=1, max_calls=1)

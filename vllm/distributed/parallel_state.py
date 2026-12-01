@@ -424,6 +424,18 @@ direct_register_custom_op(
 )
 
 
+def _singleton_nccl_options(backend: str | Backend, world_size: int):
+    if backend != "nccl" or world_size != 1:
+        return None
+    options = torch.distributed.ProcessGroupNCCL.Options()
+    if not hasattr(options, "lazy_init"):
+        return None
+    # Keep a real GPU group for direct users without allocating an unused
+    # singleton communicator. Older PyTorch versions retain their defaults.
+    options.lazy_init = True
+    return options
+
+
 class GroupCoordinator:
     """PyTorch ProcessGroup wrapper for a group of processes.
     PyTorch ProcessGroup is bound to one specific communication backend,
@@ -504,6 +516,9 @@ class GroupCoordinator:
                     ranks,
                     backend=torch_distributed_backend,
                     timeout=device_timeout,
+                    pg_options=_singleton_nccl_options(
+                        torch_distributed_backend, len(ranks)
+                    ),
                 )
                 # a group with `gloo` backend, to allow direct coordination between
                 # processes through the CPU.
@@ -608,6 +623,9 @@ class GroupCoordinator:
                 backend=self.torch_distributed_backend,
                 group_desc=group_desc,
                 timeout=device_timeout,
+                pg_options=_singleton_nccl_options(
+                    self.torch_distributed_backend, len(ranks)
+                ),
             )
             if self.rank in ranks:
                 sibling = pg
