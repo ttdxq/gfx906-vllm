@@ -498,6 +498,29 @@ def test_grouped_moe_prefill_fused_activation_matches_separate(qtype, block_size
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@torch.inference_mode()
+def test_grouped_moe_prefill_fake_kernels_follow_gguf_capability(dtype):
+    """GGUF compilation support must not depend on unrelated RDNA3 operators."""
+    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
+    x = torch.zeros(3, 320, device="cuda", dtype=dtype)
+    weight = _packed_moe_test_weights(gguf.GGMLQuantizationType.Q4_0, 2, 129, 320)
+    ids = torch.tensor([[0], [1], [0]], device="cuda", dtype=torch.int32)
+    aligned = moe_align_block_size(ids, ops.ggml_moe_get_block_size(2), 2)
+    torch.library.opcheck(
+        torch.ops._C.ggml_quantize_row_q8_1.default,
+        (x,),
+        test_utils=("test_faketensor",),
+    )
+    torch.library.opcheck(
+        torch.ops._C.ggml_moe_a8.default,
+        (x, weight, *aligned, 2, 129, 1, 3),
+        test_utils=("test_faketensor",),
+    )
+
+
+
 @pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES[:5])
 @pytest.mark.parametrize("cols", [64, 256, 320])
 @pytest.mark.parametrize("rows", [128, 129])
