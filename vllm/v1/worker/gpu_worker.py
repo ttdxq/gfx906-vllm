@@ -1450,7 +1450,8 @@ class Worker(WorkerBase):
         )
 
     def _reserve_gguf_expert_cache(self) -> None:
-        if not self._uses_auto_gguf_expert_cache():
+        auto_capacity = self._uses_auto_gguf_expert_cache()
+        if not auto_capacity and "VLLM_GGUF_MOE_PREFILL_STAGING_MB" not in os.environ:
             return
         from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
             _CACHES,
@@ -1468,7 +1469,9 @@ class Worker(WorkerBase):
         # The dummy profile skips attention. Preserve the same additional
         # live-cache workspace allowance as automatic prefill admission.
         extra = max(0, free - headroom - PREFILL_RUNTIME_HEADROOM)
-        cache.reserve_extra_memory(extra)
+        cache.reserve_extra_memory(
+            extra, capacity_limit=None if auto_capacity else cache.pool.max_bytes
+        )
 
     def _maybe_activate_jit_monitor(self) -> None:
         # When JIT warmup is disabled (e.g. enforce_eager), runtime JIT

@@ -4,7 +4,7 @@
 
 Enabled by default for single-request eager FP16 qwen4_exp GGUF on gfx906
 without DBO. Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. An explicit
-VLLM_GGUF_MOE_PREFILL_STAGING_MB fixes residency capacity; otherwise eligible
+VLLM_GGUF_MOE_PREFILL_STAGING_MB caps residency capacity; otherwise eligible
 workers can grow the shared allocation within profiled memory headroom.
 VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH controls
 the maximum refresh interval (256 decode steps by default). Early decode
@@ -28,6 +28,22 @@ from vllm.model_executor.layers.quantization.gguf_moe_staging import (
 )
 
 logger = init_logger(__name__)
+
+
+def _cache_growth_target(
+    current: int,
+    total_weights: int,
+    available_bytes: int,
+    free_bytes: int,
+    *,
+    capacity_limit: int | None = None,
+) -> int:
+    # The entire new buffer must fit while the old allocation is still live.
+    target = min(total_weights, current + max(0, available_bytes), max(0, free_bytes))
+    if capacity_limit is not None:
+        target = min(target, capacity_limit)
+    alignment = 64 << 20
+    return max(current, target // alignment * alignment)
 
 
 def _allocate_slots(
@@ -352,7 +368,9 @@ class GGUFMoEExpertCache:
         self.staging_sources = sources
         return sources
 
-    def reserve_extra_memory(self, available_bytes: int) -> int:
+    def reserve_extra_memory(
+        self, available_bytes: int, *, capacity_limit: int | None = None
+    ) -> int:
         """Grow the shared allocation within measured spare memory at startup."""
         with self.pool.lock:
             if not self.entries or self.pool.max_bytes <= 0:
@@ -362,8 +380,14 @@ class GGUFMoEExpertCache:
                 entry.counts.numel() * entry.pair_bytes
                 for entry in self.entries.values()
             )
-            target = min(total_weights, current + max(0, available_bytes))
-            target = target // (64 << 20) * (64 << 20)
+            free, _ = torch.cuda.mem_get_info(self.device)
+            target = _cache_growth_target(
+                current,
+                total_weights,
+                available_bytes,
+                free,
+                capacity_limit=capacity_limit,
+            )
             if target <= current:
                 return 0
             try:

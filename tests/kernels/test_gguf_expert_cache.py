@@ -381,6 +381,39 @@ def test_expert_cache_allocates_bytes_to_hot_layers(
     assert sum(e.slots * e.pair_bytes for e in entries) <= pool.buffer.numel()
 
 
+@pytest.mark.parametrize(
+    ("current", "spare", "free", "limit", "expected"),
+    [
+        (64, 64, 96, None, 64),
+        (64, 64, 128, None, 128),
+        (128, 64, 64, None, 128),
+        (64, 0, 512, None, 64),
+        (64, -64, 512, None, 64),
+        (64, 512, 512, 128, 128),
+        (64, 512, 1024, None, 512),
+    ],
+)
+def test_expert_cache_growth_accounts_for_old_and_new_storage(
+    current, spare, free, limit, expected
+):
+    from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+        _cache_growth_target,
+    )
+
+    mib = 1 << 20
+    target = _cache_growth_target(
+        current * mib,
+        512 * mib,
+        spare * mib,
+        free * mib,
+        capacity_limit=None if limit is None else limit * mib,
+    )
+    assert target == expected * mib
+    if target > current * mib:
+        assert target <= free * mib
+        assert target - current * mib <= spare * mib
+
+
 @torch.inference_mode()
 def test_expert_cache_growth_respects_spare_bytes_and_rebuilds():
     device = torch.device("cuda", torch.cuda.current_device())
@@ -396,6 +429,7 @@ def test_expert_cache_growth_respects_spare_bytes_and_rebuilds():
     old_storage = pool.buffer.data_ptr()
     assert cache.reserve_extra_memory(0) == 0
     assert cache.reserve_extra_memory(16 << 20) == 0
+    assert cache.reserve_extra_memory(1 << 30, capacity_limit=64 << 20) == 0
     assert pool.buffer.data_ptr() == old_storage
     assert cache.reserve_extra_memory(64 << 20) == 64 << 20
     assert pool.buffer.numel() == 128 << 20

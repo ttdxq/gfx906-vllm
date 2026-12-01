@@ -117,6 +117,13 @@ class GGUFMoEStaging:
                     self._route_count = route_ids.numel()
                     # Both compact projections have one packed row per expert.
                     scratch_bytes = (scratch_bytes // expert_count) * self._route_count
+            if scratch_bytes and not self._ensure_capacity(scratch_bytes):
+                # UVA fallback must use original expert IDs, not compact IDs
+                # indexing a matrix we could not stage.
+                self._route_ids = None
+                self._route_index = None
+                self._route_count = 0
+                scratch_bytes = 0
             sources = (
                 cache.prepare_staging(scratch_bytes)
                 if cache is not None and cache.pool is self
@@ -161,28 +168,44 @@ class GGUFMoEStaging:
     def effective_expert_count(self, default: int) -> int:
         return self._route_count or default
 
+    def _ensure_capacity(self, size: int) -> bool:
+        """Allocate only the current lease's matrix capacity, within the limit."""
+        if not 0 < size <= self.max_bytes:
+            return False
+        current = self.buffer.numel() if self.buffer is not None else 0
+        if size <= current:
+            return True
+        alignment = 64 << 20
+        target = min(self.max_bytes, (size + alignment - 1) // alignment * alignment)
+        try:
+            buffer = torch.empty(target, dtype=torch.uint8, device=self.device)
+        except torch.cuda.OutOfMemoryError:
+            self.max_bytes = current
+            logger.warning_once(
+                "Insufficient memory to grow GGUF MoE prefill staging; "
+                "retaining its current capacity and using UVA for larger matrices."
+            )
+            return False
+        if self.buffer is not None:
+            # The lease waited on the last consumer. Keep the old allocation
+            # alive until that wait has completed even when streams differ.
+            self.buffer.record_stream(torch.cuda.current_stream(self.device))
+        self.buffer = buffer
+        self.generation += 1
+        self._resident_sources = {}
+        self._scratch_bytes = 0
+        return True
+
     def stage(self, weight: torch.Tensor, offloaded: bool) -> torch.Tensor:
         size = weight.numel() * weight.element_size()
         if not offloaded or not weight.is_contiguous() or size > self.max_bytes:
             return weight
-        if self.buffer is None:
-            try:
-                self.buffer = torch.empty(
-                    self.max_bytes, dtype=torch.uint8, device=self.device
-                )
-            except torch.cuda.OutOfMemoryError:
-                self.max_bytes = 0
-                logger.warning_once(
-                    "Insufficient memory for GGUF MoE prefill staging; "
-                    "using UVA expert reads. Increase CPU offload or reduce "
-                    "VLLM_GGUF_MOE_PREFILL_STAGING_MB."
-                )
-                return weight
         if self._route_ids is not None:
             row_shape = weight.shape[1:]
             size = self._route_count * weight[0].numel() * weight.element_size()
-            if size > self.max_bytes:
-                return weight
+        if not self._ensure_capacity(size):
+            return weight
+        if self._route_ids is not None:
             staged = (
                 self.buffer[:size]
                 .view(weight.dtype)

@@ -28,7 +28,7 @@ from vllm.model_executor.offloader import (
 )
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-from ...utils import compare_two_settings
+from ...utils import compare_two_settings, create_new_process_for_each_test
 
 
 @pytest.mark.parametrize("filter_name", ["embed_tokens", "experts"])
@@ -60,6 +60,80 @@ def test_gguf_embedding_offload_respects_parameter_filter(
         assert offloader.cpu_offload_bytes >= packed.numel()
     else:
         assert offloader.cpu_offload_bytes == 0
+
+
+def test_gguf_staging_grows_from_actual_matrices_across_streams():
+    mib = 1 << 20
+    module = nn.Module()
+    for name, size, value in (("small", mib, 19), ("large", 65 * mib, 37)):
+        module.register_parameter(
+            name,
+            nn.Parameter(
+                torch.full((size,), value, device="cuda", dtype=torch.uint8),
+                requires_grad=False,
+            ),
+        )
+    UVAOffloader(128 * mib).wrap_modules(iter([module]))
+    staging = GGUFMoEStaging(module.small.device, 256 * mib)
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream())
+    outputs = []
+    for i, (name, expected_mib) in enumerate(
+        (("small", 64), ("large", 128), ("small", 128))
+    ):
+        weight = getattr(module, name)
+        with (
+            torch.cuda.stream(streams[i % 2]),
+            staging.lease(scratch_bytes=weight.numel()),
+        ):
+            outputs.append(staging.stage(weight, True).clone())
+        assert staging.buffer.numel() == expected_mib * mib
+        assert staging.max_bytes == 256 * mib
+    for stream in streams:
+        torch.cuda.current_stream().wait_stream(stream)
+    for output, value in zip(outputs, (19, 37, 19)):
+        assert output.eq(value).all()
+
+
+@create_new_process_for_each_test("spawn")
+def test_gguf_staging_allocation_failure_restores_original_routes():
+    mib = 1 << 20
+    module = nn.Module()
+    for name, shape in (("small", (mib,)), ("large", (4, 65 * mib))):
+        module.register_parameter(
+            name,
+            nn.Parameter(
+                torch.ones(shape, device="cuda", dtype=torch.uint8),
+                requires_grad=False,
+            ),
+        )
+    UVAOffloader(512 * mib).wrap_modules(iter([module]))
+    # Release the original device weights before allocating smaller objects,
+    # so a split cached weight block cannot bypass the allocator quota.
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    staging = GGUFMoEStaging(module.small.device, 512 * mib)
+    with staging.lease(scratch_bytes=module.small.numel()):
+        staging.stage(module.small, True)
+    ids = torch.full((32, 1), 2, device="cuda", dtype=torch.int32)
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    device = module.small.device
+    fraction = torch.cuda.get_per_process_memory_fraction(device)
+    _, total = torch.cuda.mem_get_info(device)
+    # Exercise a real allocator rejection without exhausting physical VRAM.
+    limit = torch.cuda.memory_allocated(device) + 32 * mib
+    torch.cuda.set_per_process_memory_fraction(limit / total, device)
+    try:
+        with staging.lease(ids, 4, compact=True, scratch_bytes=module.large.numel()):
+            assert staging.max_bytes == 64 * mib
+            assert staging.remap_topk_ids(ids) is ids
+            assert staging.effective_expert_count(4) == 4
+            assert staging.stage(module.large, True) is module.large
+        assert staging.buffer.numel() == 64 * mib
+    finally:
+        torch.cuda.set_per_process_memory_fraction(fraction, device)
 
 
 def test_gguf_prefill_staging_reuses_bounded_storage_across_streams():
