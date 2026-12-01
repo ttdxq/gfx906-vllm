@@ -689,7 +689,7 @@ steps:
         pytest -v -s
         kernels/test_gguf_expert_cache.py
         basic_correctness/cpu_offload/test_cpu_offload.py
-        -k "expert_cache or gguf_prefill_staging"
+        -k "expert_cache or gguf_prefill_staging or gguf_staging"
 
 - label: ":nvidia: (L4) MoE Kernels"
   key: kernels-moe-test
