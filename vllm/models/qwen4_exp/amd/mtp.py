@@ -334,9 +334,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         # Normalize the embedding and every HC hidden branch separately.
         inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
 
-        # Keep the pre-final-mixer streams between draft steps.
+        # Keep the token axis while packing the HC streams for normalization.
         num_tokens = hidden_states.shape[0]
-        hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(
+        hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(1)).view(
             num_tokens, hc_count, hidden_size
         )
         expanded_embedding = inputs_embeds.unsqueeze(-2).expand(-1, hc_count, -1)
