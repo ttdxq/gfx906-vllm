@@ -400,6 +400,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         quant_config: QuantizationConfig | None = None,
         reduce_results: bool = True,
         prefix: str = "",
+        topk_indices_buffer: torch.Tensor | None = None,
     ) -> None:
         from .model import without_modelopt_fp4
 
@@ -527,13 +528,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and self.kv_cache_dtype not in _OCTAVE_CACHE_DTYPES
         )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        if topk_indices_buffer is None:
+            topk_indices_buffer = torch.empty(
+                max_tokens, self.indexer.output_width, dtype=torch.int32
+            )
+        if topk_indices_buffer.dtype != torch.int32 or topk_indices_buffer.shape != (
+            max_tokens,
+            self.indexer.output_width,
+        ):
+            raise ValueError(
+                "QSA top-k storage must match its token and index capacity"
+            )
         self.register_buffer(
             "topk_indices_buffer",
-            torch.empty(
-                max_tokens,
-                self.indexer.output_width,
-                dtype=torch.int32,
-            ),
+            topk_indices_buffer,
             persistent=False,
         )
 

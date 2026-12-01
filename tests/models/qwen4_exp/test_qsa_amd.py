@@ -97,6 +97,78 @@ def test_qsa_post_load_refreshes_checkpoint_scales(tmp_path, dist_init) -> None:
     assert layer._v_scale_float == 0.25
 
 
+@pytest.mark.parametrize("indexer_budget", [16, 32])
+def test_qsa_model_reuses_topk_storage_without_aliasing_draft(
+    tmp_path, dist_init, indexer_budget: int
+) -> None:
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import (
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpModel
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
+
+    config = Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        vocab_size=128,
+        hidden_size=128,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        num_hidden_layers=2,
+        layer_types=["indexed_attention", "indexed_attention"],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=indexer_budget,
+        indexer_compress_ratio=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        hc_count=2,
+        hc_lowrank=16,
+        max_position_embeddings=128,
+        eos_token_id=1,
+        ple_layer_ids=[],
+    )
+    config.save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="half", max_model_len=128, enforce_eager=True
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            max_num_seqs=1,
+            is_encoder_decoder=False,
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        model = Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
+        draft = Qwen4ExpQSAAttention(
+            vllm_config=vllm_config,
+            config=config,
+            layer_id=2,
+            prefix="draft.layers.2.self_attn",
+        )
+    buffers = [layer.self_attn.topk_indices_buffer for layer in model.layers]
+    assert buffers[0] is buffers[1]
+    assert draft.topk_indices_buffer is not buffers[0]
+    expected = 128 * (indexer_budget + 4 - 1) * torch.int32.itemsize
+    storage_bytes = sum(
+        {buffer.data_ptr(): buffer.nbytes for buffer in buffers}.values()
+    )
+    assert storage_bytes == expected
+    buffers[0].fill_(7)
+    assert torch.equal(buffers[0], torch.full_like(buffers[0], 7))
+    assert torch.equal(buffers[1], buffers[0])
+
+
 def test_ple_ngram_embedding_custom_op_uses_resident_weight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

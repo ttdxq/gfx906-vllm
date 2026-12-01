@@ -190,6 +190,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         layer_type: str,
         prefix: str = "",
+        topk_indices_buffer: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
@@ -256,6 +257,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
                     reduce_results=not self.use_hc_sequence_parallel,
+                    topk_indices_buffer=topk_indices_buffer,
                 )
         else:
             raise ValueError(f"Invalid layer_type {layer_type}")
@@ -437,6 +439,10 @@ class Qwen4ExpModel(nn.Module):
             if layer_type in _QSA_LAYER_TYPES
             and getattr(config, "indexer_n_heads", None) is not None
         )
+        # QSA layers execute serially and consume their selections before the
+        # next layer writes them. Draft layers retain separate storage because
+        # later MTP steps reuse their step-0 selections.
+        self.topk_indices_buffer: torch.Tensor | None = None
         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
@@ -464,10 +470,17 @@ class Qwen4ExpModel(nn.Module):
 
         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
             layer_idx = extract_layer_index(prefix)
+            if layer_idx in self._qsa_layer_ids and self.topk_indices_buffer is None:
+                self.topk_indices_buffer = torch.empty(
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    int(config.indexer_budget) + int(config.indexer_compress_ratio) - 1,
+                    dtype=torch.int32,
+                )
             return Qwen4ExpDecoderLayer(
                 vllm_config,
                 layer_type=config.layer_types[layer_idx],
                 prefix=prefix,
+                topk_indices_buffer=self.topk_indices_buffer,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -522,11 +535,19 @@ class Qwen4ExpModel(nn.Module):
             self._mtp_hidden_buffer = None
 
     def process_weights_after_loading(self) -> None:
-        buffer = self._mtp_hidden_buffer
-        if buffer is not None and buffer.is_meta:
-            assert self.hyper_connection_mixer is not None
-            device = self.hyper_connection_mixer.hc_norm.weight.device
-            torch.utils.swap_tensors(buffer, torch.empty_like(buffer, device=device))
+        buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
+        if all(buffer is None or not buffer.is_meta for buffer in buffers):
+            return
+        # PLE parameters can live on CPU, and a PP stage can have no weights.
+        device = next((p.device for p in self.parameters() if p.is_cuda), None)
+        if device is None:
+            return
+        for buffer in buffers:
+            if buffer is not None and buffer.is_meta:
+                # Preserve the aliases registered by the attention owners.
+                torch.utils.swap_tensors(
+                    buffer, torch.empty_like(buffer, device=device)
+                )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
