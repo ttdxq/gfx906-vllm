@@ -202,8 +202,9 @@ def test_kv_cache_recurrent_decode_and_mixed_batch(
     mixed = torch.randn(tokens, (2 * heads + hv) * width, device="cuda").half() * 0.1
     a = torch.randn(tokens, hv, device="cuda").half()
     b = torch.randn_like(a)
-    state = torch.randn(2, hv, width, width, device="cuda") * 0.01
-    indices = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    state = torch.randn(3, hv, width, width, device="cuda") * 0.01
+    # Slot 0 is the reserved null block in causal convolution.
+    indices = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     mask = torch.ones(2, device="cuda", dtype=torch.bool)
     metadata = GDNAttentionMetadata(
         num_prefills=int(mixed_batch),
@@ -232,7 +233,7 @@ def test_kv_cache_recurrent_decode_and_mixed_batch(
     for kv_state in (False, True):
         layer.use_transposed_state_for_packed_decode = kv_state
         cached = state.transpose(-1, -2).contiguous() if kv_state else state.clone()
-        conv_state = mixed.new_zeros(2, mixed.shape[1], 3)
+        conv_state = mixed.new_zeros(state.shape[0], mixed.shape[1], 3)
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2).contiguous()
         layer.kv_cache = (conv_state, cached)
