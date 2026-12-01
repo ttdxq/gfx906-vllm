@@ -505,7 +505,7 @@ def test_qsa_mqa_paged_matches_reference(
     # lengths ending mid-page; up to the profile's max rows use the one-row
     # kernel with that profile's tile, one more uses the tiled kernel. The
     # profile is forced for this GPU's CDNA version, so the tiled kernel's
-    # dot dtype still follows the hardware.
+    # dot dtype still follows the hardware. gfx906 always uses the row kernel.
     profile = qsa_ops._ROWS_KERNEL_PROFILES[rows_profile]
     monkeypatch.setattr(
         qsa_ops, "_ROWS_KERNEL_PROFILES", {qsa_ops.get_cdna_version(): profile}
@@ -556,7 +556,8 @@ def test_qsa_mqa_paged_matches_reference(
         single_row_decode=case != "mixed",
     )
 
-    assert spy.launches == (case in ("decode1", "decode_max"))
+    expect_row_kernel = qsa_ops.on_gfx906() or case in ("decode1", "decode_max")
+    assert spy.launches == int(expect_row_kernel)
     expected_visible = torch.minimum(
         (query_positions + 1) // compress_ratio,
         lengths[token_to_req.long()] // compress_ratio,
