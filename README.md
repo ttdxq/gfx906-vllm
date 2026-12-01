@@ -83,45 +83,51 @@
 
 ## 系统要求
 
-- **硬件**: AMD gfx906 GPU（Radeon VII、Radeon Pro VII、Instinct MI50、Instinct MI60）
-- **ROCm**: 支持以下社区兼容组合（均需要内核模式驱动）
-  - ROCm 6.3 + PyTorch 2.9 + triton-gfx906 v3.5.0+gfx906（原有兼容组合）
-  - ROCm 7.2 + PyTorch 2.11 + Triton 3.8.0（当前验证组合，使用 PyPI 原生 `triton` 包）
-- **Python**: 3.11+
-- **操作系统**: Linux（在 Ubuntu 上测试）
+项目的构建和运行基线迁移到 **ROCm 10.2**。
 
-ROCm 6.3 组合的 Triton 安装方式请参阅
-[triton-gfx906 安装指南](https://github.com/nlzy/triton-gfx906/tree/v3.5.0+gfx906)。
-当前仓库的依赖文件默认使用 ROCm 7.2 组合。该组合需要可用于 gfx906 的
-rocBLAS Tensile 文件；必要时通过 `ROCBLAS_TENSILE_LIBPATH` 指定其路径。
+| 项目 | 要求 |
+| --- | --- |
+| GPU | AMD gfx906，包括 Radeon VII、Radeon Pro VII、Instinct MI50 和 MI60 |
+| 系统 | Linux x86_64，已在 Ubuntu 26.04 LTS 验证。需要可用的 AMDGPU 内核驱动和 `/dev/kfd` 访问权限 |
+| ROCm | 10.2，包含 HIP 开发工具链和带 gfx906 Tensile 文件的 rocBLAS 5.8 |
+| Python | 3.11，本节使用的 PyTorch 和 Triton wheel 均为 `cp311` |
+| PyTorch | `2.15.0+rocm10.2.0.gfx906` 自编版，配套 TorchVision `0.29.2` 和 TorchAudio `2.11.1` 的同栈自编版 |
+| Triton | AMD Triton `3.9.0+git0a6e13e6.rocm10.2.0` |
+| AMD SMI | `27.2.0` |
+| 双卡通信 | RCCL `2.32.3`，使用 ROCm 10.2 工具链编译 `gfx906` 设备内核 |
+
+使用当前代码构建的 vLLM 无法保证在旧版 ROCm、PyTorch 或 Triton 环境中运行。旧版系统要求和安装方式请查阅 [ROCm 7.2.4 历史 README](https://github.com/ttdxq/gfx906-vllm/blob/rocm7.2.4/README.md)。
 
 ## 安装方式
 
 ### 从源码构建
 
-```bash
-# 安装系统依赖
-sudo apt install python3-venv python3-dev
+先安装 ROCm 10.2 运行时和开发组件，确认 rocBLAS 的 Tensile 目录包含 gfx906 文件。准备上表的 PyTorch、TorchVision、TorchAudio 和 AMD Triton 四个 wheel，放在同一目录。自行编译 PyTorch 时，设置 `PYTORCH_ROCM_ARCH=gfx906`、`USE_ROCM=1`、`USE_NCCL=1`、`USE_SYSTEM_NCCL=1`、`USE_FLASH_ATTENTION=0` 和 `USE_MEM_EFF_ATTENTION=0`。双卡环境按下节准备 gfx906 RCCL。预构建包见 [GitHub Releases](https://github.com/ttdxq/gfx906-vllm/releases)。
 
-# 克隆仓库
+```bash
+sudo apt update
+sudo apt install build-essential git ninja-build pkg-config
+
 git clone https://github.com/ttdxq/gfx906-vllm.git
 cd gfx906-vllm
-
-# 创建虚拟环境
-uv venv --python 3.12 .venv
+uv venv --python 3.11 .venv
 source .venv/bin/activate
 
-# 安装当前 ROCm 7.2 构建和运行依赖
-uv pip install -r requirements/rocm-build.txt -r requirements/rocm.txt
+export ROCM_HOME=/opt/rocm/core-10.2
+export ROCM_PATH="$ROCM_HOME"
+export PATH="$ROCM_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$ROCM_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export TRITON_LIBHIP_PATH="$ROCM_HOME/lib/libamdhip64.so"
+export ROCBLAS_TENSILE_LIBPATH="$ROCM_HOME/lib/rocblas/library"
 
-# 构建并安装 vLLM
-MAX_JOBS=$(nproc) CMAKE_BUILD_PARALLEL_LEVEL=$(nproc) \
-  uv pip install --no-build-isolation -e .
+WHEEL_DIR=/path/to/rocm102-wheels
+uv pip install -r requirements/rocm.txt "$WHEEL_DIR"/*.whl \
+  'amdsmi==27.2.0' 'cmake==4.2.3' ninja 'setuptools-scm>=8' wheel jinja2
+PYTORCH_ROCM_ARCH=gfx906 MAX_JOBS="$(nproc)" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
+  uv pip install --no-build-isolation --no-deps -e .
 ```
 
-上述源码构建命令对应当前仓库的 ROCm 7.2 + PyTorch 2.11 依赖。继续使用
-ROCm 6.3 原有组合时，请按 triton-gfx906 安装指南准备对应的 PyTorch 和
-Triton 环境，不要混用两套 ROCm/PyTorch/Triton 依赖。
+如果 ROCm 或 gfx906 Tensile 文件安装在其他位置，请相应修改路径。`--no-build-isolation --no-deps` 让 vLLM 使用当前环境中预先安装的自编依赖。
 
 ## 使用方法
 
@@ -146,51 +152,35 @@ vllm serve Qwen/Qwen3.5-0.8B \
 
 ### 双卡张量并行（TP=2）
 
-> 前置条件：`--tensor-parallel-size 2` 需要替换 RCCL。AMD 官方 RCCL（含 ROCm 7.2 官方仓版本）
-> 不包含 gfx906 设备内核，直接启动会在初始化阶段以 `invalid kernel file` /
-> `invalid device function` 等错误失败。需安装 gfx906 构建的 RCCL 替换库（与官方
-> 2.27.7 同源，仅构建目标为 gfx906），适用于 torch `+rocm7.2` 轮子。
-
-**1. 安装 gfx906 RCCL**（从 Releases 下载 `rccl-gfx906-2.27.7-rocm7.2.4.tar.gz` 解压后）：
+双卡需要 ROCm 10.2 对应的 gfx906 RCCL 2.32.3。将预构建包解压到独立目录。 [GitHub Releases](https://github.com/ttdxq/gfx906-vllm/releases)
 
 ```bash
-# conda / venv 环境（先激活）
-conda activate <你的环境>
-./install.sh
-HIP_VISIBLE_DEVICES=0,1 python rccl_probe.py
-# 预期输出 ALLREDUCE_OK: [2.0, 2.0, 2.0, 2.0] 即安装成功；回滚用 ./install.sh --rollback
-
-# uv 项目环境（--no-sync 必须带，防止隐式 sync 破坏定制 torch）
-uv run --no-sync ./install.sh
+RCCL_PREFIX="$HOME/.local/rccl-2.32.3-gfx906"
+mkdir -p "$RCCL_PREFIX"
+tar -xzf rccl-gfx906-2.32.3-rocm10.2.tar.gz --strip-components=1 -C "$RCCL_PREFIX"
 ```
 
-若无预编译包，可自行构建（约 25 分钟）：
+也可以使用 ROCm 10.2 工具链从 `therock-10.2` 标签构建。 [RCCL 源码](https://github.com/ROCm/rocm-systems/tree/therock-10.2/projects/rccl)
 
 ```bash
-git clone --depth 1 --branch rocm-7.2.4 https://github.com/ROCm/rccl
-cd rccl && mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm -DGPU_TARGETS="gfx906" -G Ninja
-ninja -j$(nproc)
-# 用 build/librccl.so.1.0 按上述 install.sh 同样方式替换 torch/lib 内的 librccl
+git clone --depth 1 --branch therock-10.2 https://github.com/ROCm/rocm-systems.git
+RCCL_PREFIX="$HOME/.local/rccl-2.32.3-gfx906"
+cmake -S rocm-systems/projects/rccl -B rccl-build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$ROCM_HOME" \
+  -DCMAKE_C_COMPILER="$ROCM_HOME/lib/llvm/bin/amdclang" \
+  -DCMAKE_CXX_COMPILER="$ROCM_HOME/lib/llvm/bin/amdclang++" \
+  -DCMAKE_INSTALL_PREFIX="$RCCL_PREFIX" -DGPU_TARGETS=gfx906 -DBUILD_TESTS=OFF
+cmake --build rccl-build --parallel
+cmake --install rccl-build
 ```
 
-**2. 启动 TP=2 服务**：
+在启动服务的同一个环境中指定 RCCL 路径，将所用的两张卡设为可见，并向 `vllm serve` 传入 `--tensor-parallel-size 2`。
 
 ```bash
-HIP_VISIBLE_DEVICES=0,1 \
-vllm serve /path/to/Qwen3.8-27B-UD-Q6_K_XL.gguf \
-  --port 8000 \
-  --tensor-parallel-size 2 \
-  --max-model-len 32768 \
-  --reasoning-parser qwen3_5 \
-  --limit-mm-per-prompt '{"image": 0, "video": 0}'
+export LD_LIBRARY_PATH="$RCCL_PREFIX/lib:$ROCM_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export VLLM_NCCL_SO_PATH="$RCCL_PREFIX/lib/librccl.so"
+export HIP_VISIBLE_DEVICES=0,1
 ```
-
-说明：
-
-- 单卡（TP=1）不经过 RCCL，无需上述替换，不受任何影响。
-- 双卡下贪心输出与单卡可能在个别"近平局"token 上分岔（浮点求和顺序差异），
-  属正常现象，不是安装或权重问题。
 
 ### Qwen3.5系列 多模态 GGUF支持
 
