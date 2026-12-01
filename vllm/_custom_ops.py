@@ -1140,6 +1140,7 @@ if hasattr(torch.ops._C, "ggml_mul_mat_vec_a8"):
         tokens: torch.SymInt,
         block_size: int = 0,
         fused_silu: bool = False,
+        quant_x: torch.Tensor | None = None,
     ) -> torch.Tensor:
         tokens = X.size(0)
         return torch.empty((tokens * top_k, row), dtype=X.dtype, device=W.device)
@@ -2767,6 +2768,7 @@ def ggml_moe_a8(
     tokens: int,
     block_size: int = 0,
     fused_silu: bool = False,
+    quant_x: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.ops._C.ggml_moe_a8(
         X,
@@ -2780,6 +2782,7 @@ def ggml_moe_a8(
         tokens,
         block_size,
         fused_silu,
+        quant_x,
     )
 
 

@@ -51,7 +51,7 @@ def test_native_moe_weighted_sum_preserves_sequential_rounding(dtype):
     torch.manual_seed(7319)
     for tokens in (1, 4, 5):
         for hidden in (1, 255, 257, 2560):
-            for topk in (1, 5, 10, 17):
+            for topk in (1, 2, 3, 4, 5, 8, 10, 17):
                 for weight_dtype in (torch.float32, dtype):
                     x = torch.randn(tokens, topk, hidden, device="cuda", dtype=dtype)
                     weights = torch.randn(
@@ -68,6 +68,21 @@ def test_native_moe_weighted_sum_preserves_sequential_rounding(dtype):
                     actual = torch.full_like(expected, float("nan"))
                     ops.moe_weighted_sum(x, weights, actual)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                    storage = torch.full(
+                        (tokens + 2, hidden + 8), 42, device="cuda", dtype=dtype
+                    )
+                    band = storage[1:-1, 3 : 3 + hidden]
+                    ops.moe_weighted_sum(x, weights, band)
+                    torch.testing.assert_close(band, expected, atol=0, rtol=0)
+                    if tokens == 4 and hidden == 257 and topk == 10:
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            storage.fill_(42)
+                            ops.moe_weighted_sum(x, weights, band)
+                        graph.replay()
+                        torch.testing.assert_close(band, expected, atol=0, rtol=0)
+                    band.fill_(42)
+                    assert storage.eq(42).all()
                     if tokens == 1 and hidden == 257 and topk == 10:
                         graph = torch.cuda.CUDAGraph()
                         with torch.cuda.graph(graph):
@@ -498,6 +513,107 @@ def test_grouped_moe_prefill_fused_activation_matches_separate(qtype, block_size
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "qtype", [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 17, 18, 20, 21, 22, 23, 42]
+)
+@pytest.mark.parametrize(
+    "dtype,block_size",
+    [(torch.float16, 0), (torch.float16, 32), (torch.float16, 64), (torch.float32, 0)],
+)
+@pytest.mark.parametrize("fused_silu", [False, True])
+@torch.inference_mode()
+def test_grouped_moe_prefill_reuses_quantized_input(
+    qtype, dtype, block_size, fused_silu
+):
+    """Each output band can consume the same Q8 input, including graph replay."""
+    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
+    qtype = gguf.GGMLQuantizationType(qtype)
+    block, _ = gguf.GGML_QUANT_SIZES[qtype]
+    experts, rows, tokens, top_k = 13, 129, 67, 3
+    cols = 320 if block <= 64 else 768
+    weight = _packed_moe_test_weights(qtype, experts, rows, cols)
+    torch.manual_seed(7319)
+    x = (
+        torch.randn(
+            tokens * top_k,
+            cols * (2 if fused_silu else 1),
+            device="cuda",
+            dtype=dtype,
+        )
+        * 0.1
+    )
+    ids = torch.randint(0, experts - 2, (tokens, top_k), device="cuda").int()
+    ids[::3] = 0
+    aligned = moe_align_block_size(
+        ids, block_size or ops.ggml_moe_get_block_size(qtype), experts
+    )
+    args = (weight, *aligned, qtype, rows, 1, tokens * top_k)
+    expected = ops.ggml_moe_a8(x, *args, block_size=block_size, fused_silu=fused_silu)
+    quant_x = (
+        ops.ggml_silu_and_mul_quantize_row_q8_1(x)
+        if fused_silu
+        else ops.ggml_quantize_row_q8_1(x)
+    )
+    original_quant_x = quant_x.clone()
+    ignored_input = torch.full_like(x, float("nan"))
+
+    def run():
+        return ops.ggml_moe_a8(
+            ignored_input,
+            *args,
+            block_size=block_size,
+            fused_silu=fused_silu,
+            quant_x=quant_x,
+        )
+
+    torch.testing.assert_close(run(), expected, atol=0, rtol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    graph.replay()
+    torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+    assert torch.equal(quant_x, original_quant_x)
+    torch.library.opcheck(
+        torch.ops._C.ggml_moe_a8.default,
+        (ignored_input, *args),
+        kwargs={
+            "block_size": block_size,
+            "fused_silu": fused_silu,
+            "quant_x": quant_x,
+        },
+        test_utils=("test_faketensor",),
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid", ["dtype", "device", "stride", "ndim", "rows", "cols"]
+)
+@torch.inference_mode()
+def test_grouped_moe_prefill_rejects_invalid_quantized_input(invalid):
+    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
+    x = torch.zeros(3, 320, device="cuda", dtype=torch.float16)
+    weight = _packed_moe_test_weights(gguf.GGMLQuantizationType.Q4_0, 2, 129, 320)
+    ids = torch.tensor([[0], [1], [0]], device="cuda", dtype=torch.int32)
+    aligned = moe_align_block_size(ids, ops.ggml_moe_get_block_size(2), 2)
+    quant_x = ops.ggml_quantize_row_q8_1(x)
+    if invalid == "dtype":
+        quant_x = quant_x.float()
+    elif invalid == "device":
+        quant_x = quant_x.cpu()
+    elif invalid == "stride":
+        quant_x = quant_x.t().contiguous().t()
+    elif invalid == "ndim":
+        quant_x = quant_x.unsqueeze(0)
+    elif invalid == "rows":
+        quant_x = quant_x[:2]
+    else:
+        quant_x = quant_x[:, :-1].contiguous()
+    with pytest.raises(RuntimeError, match="GGUF MoE quant_x"):
+        ops.ggml_moe_a8(x, weight, *aligned, 2, 129, 1, 3, quant_x=quant_x)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 @torch.inference_mode()
 def test_grouped_moe_prefill_fake_kernels_follow_gguf_capability(dtype):
@@ -518,7 +634,6 @@ def test_grouped_moe_prefill_fake_kernels_follow_gguf_capability(dtype):
         (x, weight, *aligned, 2, 129, 1, 3),
         test_utils=("test_faketensor",),
     )
-
 
 
 @pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES[:5])
@@ -1111,10 +1226,23 @@ def test_grouped_moe_matches_mmvq_with_512_experts_mixed_formats(
         int(grouped_w1) + int(grouped_w2)
     )
     monkeypatch.setattr(gguf_layer, "_gguf_moe_down_rows", lambda *_: 192)
-    banded = gguf_layer.fused_moe_gguf(
-        x, w1, w2, weights, ids, w1_type, w2_type, "silu"
-    )
-    torch.testing.assert_close(banded, expected, atol=0, rtol=0)
+    for fused_activation in (False, True):
+        monkeypatch.setenv(
+            "VLLM_GGUF_MOE_PREFILL_FUSED_ACT", str(int(fused_activation))
+        )
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as p:
+            banded = gguf_layer.fused_moe_gguf(
+                x, w1, w2, weights, ids, w1_type, w2_type, "silu"
+            )
+        torch.testing.assert_close(banded, expected, atol=0, rtol=0)
+        quantizer = (
+            "_C::ggml_silu_and_mul_quantize_row_q8_1"
+            if fused_activation
+            else "_C::ggml_quantize_row_q8_1"
+        )
+        assert sum(e.count for e in p.key_averages() if e.key == quantizer) == 1
 
 
 

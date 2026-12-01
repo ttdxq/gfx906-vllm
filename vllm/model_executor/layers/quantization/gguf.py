@@ -2280,6 +2280,7 @@ def _fused_moe_gguf_impl(
             product_top_k,
             tokens,
             fused_silu=False,
+            quant_x=None,
         ):
             dispatch_input = inp[:, : inp.shape[1] // 2] if fused_silu else inp
             token_tile = _gguf_moe_prefill_token_tile(
@@ -2300,6 +2301,7 @@ def _fused_moe_gguf_impl(
                 tokens,
                 block_size=token_tile,
                 fused_silu=fused_silu,
+                quant_x=quant_x,
             )
 
         out = timer.record(
@@ -2330,6 +2332,14 @@ def _fused_moe_gguf_impl(
         band_rows = _gguf_moe_down_rows(x, down_rows, top_k) if w2_mmq else down_rows
         if band_rows < down_rows:
             staged = staging.stage(w2, w2_offloaded) if staging is not None else w2
+            quant_x = timer.record(
+                "quant_w2",
+                lambda: (
+                    ops.ggml_silu_and_mul_quantize_row_q8_1(out)
+                    if fused_silu
+                    else ops.ggml_quantize_row_q8_1(out)
+                ),
+            )
             result = torch.empty_like(x)
             for start in range(0, down_rows, band_rows):
                 weight = staged[:, start : start + band_rows]
@@ -2342,10 +2352,16 @@ def _fused_moe_gguf_impl(
                     1,
                     num_tokens * top_k,
                     fused_silu=fused_silu,
+                    quant_x=quant_x,
                 )
-                reduced = x.new_empty((num_tokens, width))
+                reduced = (
+                    result[:, start : start + width]
+                    if use_weighted_sum
+                    else x.new_empty((num_tokens, width))
+                )
                 reduce_expert_outputs(routed.view(num_tokens, top_k, width), reduced)
-                result[:, start : start + width].copy_(reduced)
+                if not use_weighted_sum:
+                    result[:, start : start + width].copy_(reduced)
                 del routed, reduced
             timer.report()
             return result

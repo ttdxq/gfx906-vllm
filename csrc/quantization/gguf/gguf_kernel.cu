@@ -3123,7 +3123,8 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
                           torch::Tensor expert_ids,
                           torch::Tensor num_tokens_post_padded, int64_t type,
                           int64_t row, int64_t top_k, int64_t tokens,
-                          int64_t block_size, bool fused_silu) {
+                          int64_t block_size, bool fused_silu,
+                          std::optional<torch::Tensor> quant_x) {
   TORCH_CHECK(block_size == 0 || block_size == 32 || block_size == 64,
               "GGUF MoE block_size must be 0 (legacy), 32, or 64");
   TORCH_CHECK(block_size == 0 || X.scalar_type() == at::ScalarType::Half,
@@ -3140,15 +3141,29 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
   at::Tensor Y = torch::empty({tokens * top_k, row}, options);
   Y.zero_();
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-  options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
-  at::Tensor quant_X = torch::empty({tokens, padded / 32 * 9}, options);
+  at::Tensor quant_X;
+  if (quant_x.has_value()) {
+    quant_X = quant_x.value();
+    TORCH_CHECK(quant_X.is_cuda() && quant_X.device() == X.device(),
+                "GGUF MoE quant_x must use the input GPU");
+    TORCH_CHECK(quant_X.scalar_type() == torch::kInt32 && quant_X.is_contiguous(),
+                "GGUF MoE quant_x must be contiguous int32");
+    TORCH_CHECK(quant_X.dim() == 2 && quant_X.size(0) == tokens &&
+                    quant_X.size(1) == padded / 32 * 9,
+                "GGUF MoE quant_x has incorrect shape");
+  } else {
+    options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
+    quant_X = torch::empty({tokens, padded / 32 * 9}, options);
+  }
   VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_moe_a8", [&] {
-    if (fused_silu) {
-      silu_and_mul_quantize_row_q8_1_cuda(
-          (scalar_t*)X.data_ptr(), quant_X.data_ptr(), col, tokens, stream);
-    } else {
-      quantize_row_q8_1_cuda((scalar_t*)X.data_ptr(), quant_X.data_ptr(),
-                             col, tokens, stream);
+    if (!quant_x.has_value()) {
+      if (fused_silu) {
+        silu_and_mul_quantize_row_q8_1_cuda(
+            (scalar_t*)X.data_ptr(), quant_X.data_ptr(), col, tokens, stream);
+      } else {
+        quantize_row_q8_1_cuda((scalar_t*)X.data_ptr(), quant_X.data_ptr(),
+                               col, tokens, stream);
+      }
     }
     if (block_size != 0) {
       const GGUFMoePrefillArgs args{

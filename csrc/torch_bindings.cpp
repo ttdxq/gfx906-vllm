@@ -283,7 +283,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor sorted_token_ids, Tensor expert_ids, Tensor "
       "num_tokens_post_padded, "
       "int type, SymInt row, SymInt top_k, SymInt tokens, "
-      "int block_size=0, bool fused_silu=False) -> Tensor");
+      "int block_size=0, bool fused_silu=False, Tensor? quant_x=None) -> Tensor");
   ops.impl("ggml_moe_a8", torch::kCUDA, &ggml_moe_a8);
 
   ops.def(
