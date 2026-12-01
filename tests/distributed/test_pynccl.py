@@ -21,6 +21,7 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     init_distributed_environment,
 )
+from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
 from vllm.utils.system_utils import update_environment_variables
 
 mp.set_start_method("spawn", force=True)
@@ -79,6 +80,38 @@ def worker_fn():
 )
 def test_pynccl():
     distributed_run(worker_fn, 2)
+
+
+@worker_fn_wrapper
+def memory_profile_allreduce_worker_fn():
+    """Peer-mapped activations must be released before the profile snapshot."""
+    device = get_world_group().device
+    comm = PyNcclCommunicator(get_world_group().cpu_group, device=device)
+    torch._C._accelerator_setAllocatorSettings(
+        "expandable_segments:False,max_split_size_mb:21"
+    )
+    # Initialize the large-collective scratch before measuring activations.
+    warmup = torch.ones(250 << 19, dtype=torch.float16, device=device)
+    warmup_result = comm.all_reduce(warmup)
+    torch.accelerator.synchronize()
+    baseline = MemorySnapshot(device=device)
+    with memory_profiling(baseline) as result:
+        for size_mb in (64, 80, 250, 64, 80, 250):
+            x = torch.full(
+                (size_mb << 19,), comm.rank + 1, dtype=torch.float16, device=device
+            )
+            y = comm.all_reduce(x)
+            torch.accelerator.synchronize()
+            assert y[0].item() == 3 and y[-1].item() == 3
+            del x, y
+    assert result.after_profile.torch_allocated == baseline.torch_allocated
+    assert abs(result.non_torch_increase) < 16 << 20, result
+    assert abs(result.total_consumed) < 16 << 20, result
+    del warmup, warmup_result
+
+
+def test_pynccl_memory_profile_releases_activations():
+    distributed_run(memory_profile_allreduce_worker_fn, 2)
 
 
 @worker_fn_wrapper

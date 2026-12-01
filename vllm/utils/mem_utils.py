@@ -241,6 +241,33 @@ class MemoryProfilingResult:
         )
 
 
+def _empty_cache_for_profiling(device: torch.device) -> None:
+    if not current_platform.is_rocm() or current_platform.is_integrated_gpu(
+        device.index
+    ):
+        torch.accelerator.empty_cache()
+        return
+
+    torch.accelerator.synchronize(device)
+    reserved = torch.accelerator.memory_reserved(device)
+    free_before, _ = device_memory_info(device)
+    torch.accelerator.empty_cache()
+    released = reserved - torch.accelerator.memory_reserved(device)
+    if released <= 0:
+        return
+
+    # HIP may return from a peer-mapped free before driver accounting catches
+    # up. Otherwise the released activations look like persistent non-torch
+    # memory. Always use the measured free bytes, including on timeout.
+    target = free_before + released
+    deadline = time.monotonic() + 1.0
+    while device_memory_info(device)[0] < target:
+        if time.monotonic() >= deadline:
+            logger.debug("Device memory release did not settle before profiling")
+            break
+        time.sleep(0.001)
+
+
 @contextlib.contextmanager
 def memory_profiling(
     baseline_snapshot: MemorySnapshot,
@@ -297,7 +324,7 @@ def memory_profiling(
     until after profiling to get (c.).
     """
     gc.collect()
-    torch.accelerator.empty_cache()
+    _empty_cache_for_profiling(baseline_snapshot.device_)
     torch.accelerator.reset_peak_memory_stats(baseline_snapshot.device_)
 
     result = MemoryProfilingResult(
@@ -311,7 +338,7 @@ def memory_profiling(
     yield result
 
     gc.collect()
-    torch.accelerator.empty_cache()
+    _empty_cache_for_profiling(baseline_snapshot.device_)
 
     result.after_profile.measure()
 

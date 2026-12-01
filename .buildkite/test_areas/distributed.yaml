@@ -404,6 +404,7 @@ steps:
   - tests/distributed/test_symm_mem_allreduce.py
   - tests/distributed/test_multiproc_executor.py
   - tests/distributed/test_pp_transport.py
+  - vllm/utils/mem_utils.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
@@ -432,6 +433,7 @@ steps:
       - tests/distributed/test_symm_mem_allreduce.py
       - tests/distributed/test_multiproc_executor.py
       - vllm/platforms/rocm.py
+      - vllm/utils/mem_utils.py
       commands:
       - pytest -v -s distributed/test_pynccl.py
       - pytest -v -s distributed/test_events.py

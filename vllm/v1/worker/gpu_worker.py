@@ -835,6 +835,14 @@ class Worker(WorkerBase):
             self._gguf_cache_profile_headroom = max(
                 0, profile_result.transient_peak_headroom
             )
+            logger.debug(
+                "Fixed KV startup profile: before=%s; after=%s; "
+                "transient_headroom=%s GiB; runtime_headroom=%s GiB",
+                profile_result.before_profile,
+                profile_result.after_profile,
+                format_gib(self._gguf_cache_profile_headroom),
+                format_gib(PREFILL_RUNTIME_HEADROOM),
+            )
             # The cache is not allocated during the dummy forward, and dummy
             # attention omits long-context workspace. Both must fit alongside
             # the measured transient peak, including persistent workspace
@@ -922,7 +930,9 @@ class Worker(WorkerBase):
                 profile_result.total_consumed + profile_result.transient_peak_headroom
             )
 
-        self._gguf_cache_profile_headroom = max(0, profile_result.transient_peak_headroom)
+        self._gguf_cache_profile_headroom = max(
+            0, profile_result.transient_peak_headroom
+        )
         self.total_consumed = profile_result.total_consumed
         self.peak_activation_memory = (
             profile_result.transient_peak_headroom + cudagraph_memory_estimate
