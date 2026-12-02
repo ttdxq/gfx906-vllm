@@ -255,6 +255,7 @@ ep_kernels_workspace/
 # Git提交脚本和工具（非项目运行必需）
 *.bat
 *.sh
+!/tools/install-gfx906.sh
 
 # Process documentation and development artifacts (DO NOT COMMIT)
 # 阶段完成文档
