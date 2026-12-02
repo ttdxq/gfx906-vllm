@@ -463,6 +463,7 @@ class GroupCoordinator:
     # device communicator (if use_device_communicator=True)
     device_communicator: DeviceCommunicatorBase | None
     mq_broadcaster: Any | None  # shared memory broadcaster
+    _direct_eager_all_reduce = False
 
     def __init__(
         self,
@@ -763,10 +764,17 @@ class GroupCoordinator:
         if self.world_size == 1:
             return input_
 
-        if self.use_custom_op_call:
-            return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
-        else:
+        # Eager inference can submit through the same communicator without the
+        # dispatcher. Keep the custom-op boundary for tracing and tensor subclasses.
+        if not self.use_custom_op_call or (
+            self._direct_eager_all_reduce
+            and not torch.compiler.is_compiling()
+            and type(input_) is torch.Tensor
+            and input_.is_cuda
+            and input_.is_inference()
+        ):
             return self._all_reduce_out_place(input_)
+        return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
 
     def _all_reduce_out_place(self, input_: torch.Tensor) -> torch.Tensor:
         if self.device_communicator is None:
@@ -2183,7 +2191,8 @@ def initialize_model_parallel(
     # Get world size and rank. Ensure some consistencies.
     assert torch.distributed.is_initialized()
 
-    from vllm.config import get_current_vllm_config
+    from vllm.config import CompilationMode, CUDAGraphMode, get_current_vllm_config
+    from vllm.platforms import current_platform
 
     config = get_current_vllm_config()
     data_parallel_size = config.parallel_config.data_parallel_size
@@ -2249,6 +2258,14 @@ def initialize_model_parallel(
         use_message_queue_broadcaster=True,
         group_name="tp",
     )
+    if (
+        tensor_model_parallel_size == 2
+        and current_platform.is_rocm()
+        and config.compilation_config.mode == CompilationMode.NONE
+        and config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+    ):
+        arch = torch.cuda.get_device_properties(_TP.device).gcnArchName
+        _TP._direct_eager_all_reduce = arch.partition(":")[0] == "gfx906"
 
     global _ETP
     assert _ETP is None, "Engram tensor-parallel group is already initialized"

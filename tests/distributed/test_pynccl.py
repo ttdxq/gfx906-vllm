@@ -11,6 +11,13 @@ import torch.distributed
 
 import vllm.envs as envs
 from tests.utils import ensure_current_vllm_config
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    CUDAGraphMode,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -182,6 +189,63 @@ def test_pynccl_multiple_allreduce_with_vllm():
     # this tests pynccl for multiple tp groups, together with vllm
     # i.e. call `tensor_model_parallel_all_reduce`
     distributed_run(multiple_allreduce_with_vllm_worker_fn, 4)
+
+
+@worker_fn_wrapper
+def eager_tp_all_reduce_worker_fn():
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+        )
+    )
+    with set_current_vllm_config(config):
+        ensure_model_parallel_initialized(2, 1)
+    tp_group = get_tp_group()
+    device = tp_group.device
+    gfx906 = current_platform.is_rocm() and (
+        torch.cuda.get_device_properties(device).gcnArchName.partition(":")[0]
+        == "gfx906"
+    )
+
+    compiled_targets = set()
+
+    def record_compiled_graph(graph, _):
+        compiled_targets.update(node.target for node in graph.graph.nodes)
+        return graph.forward
+
+    with torch.inference_mode():
+        local_value = tp_group.rank_in_group + 1
+        shard = torch.full((1, 2560), local_value, dtype=torch.float16, device=device)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as profile:
+            result = tensor_model_parallel_all_reduce(shard)
+        torch.testing.assert_close(result, torch.full_like(shard, 3), rtol=0, atol=0)
+        took_custom_op = "vllm::all_reduce" in {e.key for e in profile.key_averages()}
+        expects_custom_op = tp_group.use_custom_op_call and not gfx906
+        if took_custom_op != expects_custom_op:
+            raise AssertionError(
+                f"Eager all-reduce dispatch: {took_custom_op=}, {expects_custom_op=}"
+            )
+        compiled = torch.compile(
+            tensor_model_parallel_all_reduce,
+            backend=record_compiled_graph,
+            fullgraph=True,
+        )
+        torch.testing.assert_close(compiled(shard), result, rtol=0, atol=0)
+        all_reduce_op = torch.ops.vllm.all_reduce
+        if compiled_targets.isdisjoint((all_reduce_op, all_reduce_op.default)):
+            raise AssertionError(f"Missing all-reduce custom op in {compiled_targets}")
+        torch.testing.assert_close(
+            shard, torch.full_like(shard, local_value), rtol=0, atol=0
+        )
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs to run the test."
+)
+def test_eager_tp_all_reduce():
+    distributed_run(eager_tp_all_reduce_worker_fn, 2)
 
 
 @worker_fn_wrapper
