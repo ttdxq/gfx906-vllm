@@ -2307,6 +2307,19 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     return d * ((0.5f + ls1) * sumi1 + (0.5f + ls2) * sumi2);
 }
 
+static __device__ __forceinline__ uint32_t iq_sign_positive_grid(
+    uint32_t grid, uint32_t signs) {
+#ifdef USE_ROCM
+    // Place the four sign bits in the low bit of each byte. The grid
+    // magnitudes are nonzero, so the per-byte negation cannot carry.
+    const uint32_t bits = (signs * 0x00204081u) & 0x01010101u;
+    return (grid ^ (bits * 0xffu)) + bits;
+#else
+    const uint32_t mask = __vcmpeq4((signs * 0x01010101u) & 0x08040201u, 0x08040201u);
+    return __vsub4(grid ^ mask, mask);
+#endif
+}
+
 static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
 #if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM
@@ -2320,10 +2333,8 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     int sumi1 = 0;
     for (int l = 0; l < 2; ++l) {
         const uint32_t * grid = (const uint32_t *)(iq2s_grid + (bq2->qs[4*ib32+l] | ((bq2->qh[ib32] << (8-2*l)) & 0x300)));
-        const uint32_t signs0 = __vcmpeq4(((signs[l] & 0xf) * 0x01010101) & 0x08040201, 0x08040201);
-        const uint32_t signs1 = __vcmpeq4(((signs[l] >>  4) * 0x01010101) & 0x08040201, 0x08040201);
-        const int grid_l = __vsub4(grid[0] ^ signs0, signs0);
-        const int grid_h = __vsub4(grid[1] ^ signs1, signs1);
+        const int grid_l = iq_sign_positive_grid(grid[0], signs[l] & 0xf);
+        const int grid_h = iq_sign_positive_grid(grid[1], signs[l] >> 4);
         sumi1 = __dp4a(grid_l, *((const int *)q8 + 0), sumi1);
         sumi1 = __dp4a(grid_h, *((const int *)q8 + 1), sumi1);
         q8 += 8;
@@ -2331,10 +2342,8 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     int sumi2 = 0;
     for (int l = 2; l < 4; ++l) {
         const uint32_t * grid = (const uint32_t *)(iq2s_grid + (bq2->qs[4*ib32+l] | ((bq2->qh[ib32] << (8-2*l)) & 0x300)));
-        const uint32_t signs0 = __vcmpeq4(((signs[l] & 0xf) * 0x01010101) & 0x08040201, 0x08040201);
-        const uint32_t signs1 = __vcmpeq4(((signs[l] >>  4) * 0x01010101) & 0x08040201, 0x08040201);
-        const int grid_l = __vsub4(grid[0] ^ signs0, signs0);
-        const int grid_h = __vsub4(grid[1] ^ signs1, signs1);
+        const int grid_l = iq_sign_positive_grid(grid[0], signs[l] & 0xf);
+        const int grid_h = iq_sign_positive_grid(grid[1], signs[l] >> 4);
         sumi2 = __dp4a(grid_l, *((const int *)q8 + 0), sumi2);
         sumi2 = __dp4a(grid_h, *((const int *)q8 + 1), sumi2);
         q8 += 8;
@@ -2383,10 +2392,9 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
     for (int l = 0; l < 4; ++l) {
         const uint32_t * grid1 = iq3xs_grid + (qs[2*l+0] | ((bq2->qh[ib32] << (8 - 2*l)) & 256));
         const uint32_t * grid2 = iq3xs_grid + (qs[2*l+1] | ((bq2->qh[ib32] << (7 - 2*l)) & 256));
-        uint32_t signs0 = __vcmpeq4(((bq2->signs[4*ib32+l] & 0xf) * 0x01010101) & 0x08040201, 0x08040201);
-        uint32_t signs1 = __vcmpeq4(((bq2->signs[4*ib32+l] >>  4) * 0x01010101) & 0x08040201, 0x08040201);
-        const int grid_l = __vsub4(grid1[0] ^ signs0, signs0);
-        const int grid_h = __vsub4(grid2[0] ^ signs1, signs1);
+        const uint8_t signs = bq2->signs[4*ib32+l];
+        const int grid_l = iq_sign_positive_grid(grid1[0], signs & 0xf);
+        const int grid_h = iq_sign_positive_grid(grid2[0], signs >> 4);
         sumi = __dp4a(grid_l, *((int *)q8+0), sumi);
         sumi = __dp4a(grid_h, *((int *)q8+1), sumi);
         q8 += 8;
