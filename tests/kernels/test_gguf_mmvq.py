@@ -639,7 +639,7 @@ def test_grouped_moe_prefill_fake_kernels_follow_gguf_capability(dtype):
 @pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES[:5])
 @pytest.mark.parametrize("cols", [64, 256, 320])
 @pytest.mark.parametrize("rows", [128, 129])
-@pytest.mark.parametrize("num_tokens", [1, 25])
+@pytest.mark.parametrize("num_tokens", [1, 25, 320, 512])
 @torch.inference_mode()
 def test_mmq_k_tail_ignores_adjacent_storage(qtype, cols, rows, num_tokens):
     """An incomplete K tile must not read the following weight storage."""

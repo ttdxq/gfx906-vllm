@@ -1036,42 +1036,44 @@ template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinlin
     const void * __restrict__ vx, int * __restrict__ x_ql, half2 * __restrict__ x_dm, int * __restrict__ x_qh,
     int * __restrict__ x_sc, const int & i_offset, const int & i_max, const int & k, const int & blocks_per_row,
     const int & blocks_left) {
-    const int kbx  = k / QI8_0;
+    const int kbx = k / QI8_0;
     const int kqsx = k % QI8_0;
     float * x_dmf = (float *) x_dm;
-
     const block_q8_0 * bx0 = (const block_q8_0 *) vx;
 
+    if (kbx < blocks_left) {
 #pragma unroll
-    for (int i0 = 0; i0 < mmq_y; i0 += nwarps) {
-        int i = i0 + i_offset;
-
-        if (need_check) {
-            i = min(i, i_max);
-        }
-        if (kbx < blocks_left) {
-            const block_q8_0 * bxi = bx0 + i*blocks_per_row + kbx;
+        for (int i0 = 0; i0 < mmq_y; i0 += nwarps) {
+            int i = i0 + i_offset;
+            if (need_check) i = min(i, i_max);
+            const block_q8_0 * bxi = bx0 + i * blocks_per_row + kbx;
             x_ql[i * (WARP_SIZE_GGUF + 1) + k] = get_int_from_int8(bxi->qs, kqsx);
-        } else {
+        }
+    } else {
+#pragma unroll
+        for (int i0 = 0; i0 < mmq_y; i0 += nwarps) {
+            int i = i0 + i_offset;
+            if (need_check) i = min(i, i_max);
             x_ql[i * (WARP_SIZE_GGUF + 1) + k] = 0;
         }
     }
 
     const int blocks_per_tile_x_row = WARP_SIZE_GGUF / QI8_0;
     const int kbxd = k % blocks_per_tile_x_row;
-
+    if (kbxd < blocks_left) {
 #pragma unroll
-    for (int i0 = 0; i0 < mmq_y; i0 += nwarps * QI8_0) {
-        int i = i0 + i_offset * QI8_0 + k / blocks_per_tile_x_row;
-
-        if (need_check) {
-            i = min(i, i_max);
+        for (int i0 = 0; i0 < mmq_y; i0 += nwarps * QI8_0) {
+            int i = i0 + i_offset * QI8_0 + k / blocks_per_tile_x_row;
+            if (need_check) i = min(i, i_max);
+            const block_q8_0 * bxi = bx0 + i * blocks_per_row + kbxd;
+            x_dmf[i * (WARP_SIZE_GGUF/QI8_0) + i/QI8_0 + kbxd] = __half2float(bxi->d);
         }
-        if (kbxd < blocks_left) {
-            const block_q8_0 * bxi = bx0 + i*blocks_per_row + kbxd;
-            x_dmf[i * (WARP_SIZE_GGUF/QI8_0) + i / QI8_0 + kbxd] = __half2float(bxi->d);
-        } else {
-            x_dmf[i * (WARP_SIZE_GGUF/QI8_0) + i / QI8_0 + kbxd] = 0.0f;
+    } else {
+#pragma unroll
+        for (int i0 = 0; i0 < mmq_y; i0 += nwarps * QI8_0) {
+            int i = i0 + i_offset * QI8_0 + k / blocks_per_tile_x_row;
+            if (need_check) i = min(i, i_max);
+            x_dmf[i * (WARP_SIZE_GGUF/QI8_0) + i/QI8_0 + kbxd] = 0.0f;
         }
     }
 }
