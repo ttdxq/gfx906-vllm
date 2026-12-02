@@ -1093,6 +1093,14 @@ def _fused_mul_mat_gguf(
             from vllm.platforms.rocm import on_gfx906
 
             if on_gfx906():
+                if (
+                    not torch.compiler.is_compiling()
+                    and type(x) is torch.Tensor
+                    and x.is_inference()
+                ):
+                    from vllm.models.qwen4_exp.amd.low_latency_gemm import _hc_gemv
+
+                    return _hc_gemv(x, qweight)
                 return torch.ops.vllm.qwen4_exp_gemv_gfx906(x, qweight)
         if ENABLE_GGUF_LINEAR_PROFILE:
             _gguf_linear_profile_hit("single_unquantized", x, [qweight], [qweight_type])

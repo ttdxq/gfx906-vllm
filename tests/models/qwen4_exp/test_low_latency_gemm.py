@@ -165,10 +165,45 @@ def test_gguf_f16_gdn_out_proj_gemv_matches_mm(tokens: int):
         actual = _fused_mul_mat_gguf(x, weight, WeightType.F16)
     expected = x @ weight.T
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
+    if on_gfx906() and tokens <= 4:
+        reference = torch.ops.vllm.qwen4_exp_gemv_gfx906(x, weight)
+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
     used_gemv = any(
         "qwen4_exp_gemv_gfx906" in e.key for e in profile.key_averages()
     )
-    assert used_gemv == (tokens <= 4)
+    assert not used_gemv
+
+
+@pytest.mark.parametrize("tokens", [1, 4, 5])
+@torch.inference_mode()
+def test_gguf_f16_gdn_out_proj_preserves_compiled_boundary(tokens: int):
+    torch.manual_seed(7324)
+    x = torch.randn(tokens, 3072, device="cuda", dtype=torch.float16)
+    weight = torch.randn(2560, 3072, device="cuda", dtype=torch.float16) * 0.01
+    graphs = []
+
+    def run(x, weight):
+        return _fused_mul_mat_gguf(x, weight, WeightType.F16)
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    expected = (
+        torch.ops.vllm.qwen4_exp_gemv_gfx906(x, weight)
+        if on_gfx906() and tokens <= 4
+        else x @ weight.T
+    )
+    compiled = torch.compile(run, backend=backend, fullgraph=True)
+    torch.testing.assert_close(run(x, weight), expected, atol=0, rtol=0)
+    torch.testing.assert_close(compiled(x, weight), expected, atol=0, rtol=0)
+    assert graphs
+    opaque = any(
+        "qwen4_exp_gemv_gfx906" in str(node.target)
+        for graph in graphs
+        for node in graph.graph.nodes
+    )
+    assert opaque == (on_gfx906() and tokens <= 4)
 
 
 @pytest.mark.parametrize("tokens", [2, 3, 4, 5])

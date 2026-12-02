@@ -12,7 +12,12 @@ from torch import nn
 from transformers import Qwen4ExpTextConfig
 
 from vllm import _custom_ops as ops
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CompilationMode,
+    CUDAGraphMode,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
@@ -27,6 +32,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx906
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -405,6 +411,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         from .model import without_modelopt_fp4
 
         nn.Module.__init__(self)
+        compilation_config = vllm_config.compilation_config
+        self._direct_eager_attention = (
+            on_gfx906()
+            and compilation_config.mode == CompilationMode.NONE
+            and compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        )
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
         if cache_config is None:
@@ -692,7 +704,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # Norm/RoPE/gate and the K/V cache write happen inside the op.
             attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
             gate = torch.empty_like(attn_output)
-            if current_platform.opaque_attention_op():
+            if current_platform.opaque_attention_op() and not (
+                self._direct_eager_attention
+                and not torch.compiler.is_compiling()
+                and type(qkv) is torch.Tensor
+                and qkv.is_cuda
+                and qkv.is_inference()
+            ):
                 torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
                     hidden_states,
                     positions,
