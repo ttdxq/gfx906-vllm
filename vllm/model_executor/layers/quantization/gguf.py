@@ -1976,6 +1976,8 @@ def try_gguf_sigmoid_gated_out_proj_mmvq(
     gate: torch.Tensor,
     out_layer: torch.nn.Module,
     bias: torch.Tensor | None = None,
+    *,
+    allow_tp_reduce: bool = False,
 ) -> torch.Tensor | None:
     if not ENABLE_GGUF_SIGMOID_GATED_OUT_PROJ_MMVQ:
         return None
@@ -2001,7 +2003,12 @@ def try_gguf_sigmoid_gated_out_proj_mmvq(
     if (
         getattr(out_layer, "reduce_results", False)
         and getattr(out_layer, "tp_size", 1) > 1
+        and not allow_tp_reduce
     ):
+        return None
+    if type(getattr(out_layer, "quant_method", None)) is not GGUFLinearMethod:
+        return None
+    if getattr(out_layer, "bias", None) is not None:
         return None
     if getattr(out_layer, "return_bias", True) is not True:
         return None
@@ -2044,6 +2051,13 @@ def try_gguf_sigmoid_gated_out_proj_mmvq(
     )
     if bias is not None:
         out.add_(bias)
+    if (
+        getattr(out_layer, "reduce_results", False)
+        and getattr(out_layer, "tp_size", 1) > 1
+    ):
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        out = tensor_model_parallel_all_reduce(out)
     return out
 
 

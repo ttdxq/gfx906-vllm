@@ -28,6 +28,9 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.gguf import (
+    try_gguf_sigmoid_gated_out_proj_mmvq,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
@@ -417,6 +420,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and compilation_config.mode == CompilationMode.NONE
             and compilation_config.cudagraph_mode == CUDAGraphMode.NONE
         )
+        self._fuse_gguf_output_projection = (
+            self._direct_eager_attention and not vllm_config.parallel_config.enable_dbo
+        )
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
         if cache_config is None:
@@ -692,6 +698,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             query_positions=query_positions,
         )
 
+    def _project_output(
+        self,
+        output: torch.Tensor,
+        gate: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if gate is not None:
+            if self._fuse_gguf_output_projection and not torch.compiler.is_compiling():
+                projected = try_gguf_sigmoid_gated_out_proj_mmvq(
+                    output, gate, self.o_proj, allow_tp_reduce=True
+                )
+                if projected is not None:
+                    return projected
+            output = output * torch.sigmoid(gate)
+        projected, _ = self.o_proj(output)
+        return projected
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -729,9 +751,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     encoded_layer_name,
                 )
             flat_output = attn_output.view(num_tokens, -1)
-            flat_output = flat_output * torch.sigmoid(gate.view(num_tokens, -1))
-            output, _ = self.o_proj(flat_output)
-            return output
+            return self._project_output(flat_output, gate.view(num_tokens, -1))
 
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         query = q.view(num_tokens, self.num_heads, self.head_dim)
@@ -759,10 +779,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 encoded_layer_name,
             )
         flat_output = attn_output.view(num_tokens, -1)
-        if gate is not None:
-            flat_output = flat_output * torch.sigmoid(gate)
-        output, _ = self.o_proj(flat_output)
-        return output
+        return self._project_output(flat_output, gate)
 
 
 def qwen4_exp_qsa_with_output(
