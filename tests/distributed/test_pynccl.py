@@ -11,7 +11,10 @@ import torch.distributed
 
 import vllm.envs as envs
 from tests.utils import ensure_current_vllm_config
-from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  # noqa
+from vllm.distributed.communication_op import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.device_communicators.pynccl_wrapper import NCCLLibrary
 from vllm.distributed.parallel_state import (
@@ -21,6 +24,7 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     init_distributed_environment,
 )
+from vllm.platforms import current_platform
 from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
 from vllm.utils.system_utils import update_environment_variables
 
@@ -277,6 +281,54 @@ def cuda_communicator_all_gather_dim_worker_fn():
 )
 def test_cuda_communicator_all_gather_dim_not_zero():
     distributed_run(cuda_communicator_all_gather_dim_worker_fn, 2)
+
+
+@worker_fn_wrapper
+def single_row_all_gather_worker_fn():
+    with ensure_current_vllm_config():
+        ensure_model_parallel_initialized(2, 1)
+
+    tp_group = get_tp_group()
+    device = tp_group.device
+    shard = torch.arange(1000, dtype=torch.float32, device=device).view(1, -1)
+    expected = torch.cat((shard, shard + 1000), dim=1)
+    tensor = shard + tp_group.rank_in_group * 1000
+    torch.testing.assert_close(
+        tensor_model_parallel_all_gather(tensor), expected, rtol=0, atol=0
+    )
+
+    if not current_platform.is_rocm():
+        return
+    gfx906 = torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx906")
+    supported = torch.tensor(int(gfx906), device="cpu")
+    torch.distributed.all_reduce(
+        supported, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
+    )
+    if not supported.item():
+        return
+
+    # Different local strides must still select the same collective.
+    if tp_group.rank_in_group == 1:
+        strided = torch.empty((1, 2000), dtype=tensor.dtype, device=device)[:, ::2]
+        strided.copy_(tensor)
+        tensor = strided
+    torch.testing.assert_close(
+        tensor_model_parallel_all_gather(tensor, dim=1), expected, rtol=0, atol=0
+    )
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = tensor_model_parallel_all_gather(tensor)
+    tensor.add_(1)
+    graph.replay()
+    torch.testing.assert_close(result, expected + 1, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs to run the test."
+)
+def test_tensor_parallel_all_gather_single_row():
+    distributed_run(single_row_all_gather_worker_fn, 2)
 
 
 @worker_fn_wrapper
