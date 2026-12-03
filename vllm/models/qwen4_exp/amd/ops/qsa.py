@@ -22,6 +22,12 @@ _ROWS_KERNEL_PROFILES = {3: (32, 32, 4), 4: (128, 128, 2)}
 
 
 @triton.jit
+def _qsa_accumulate_head(query_ptrs, in_request, keys, accumulator):
+    query = tl.load(query_ptrs, mask=in_request[:, None], other=0.0)
+    return tl.dot(query, keys, acc=accumulator, out_dtype=tl.float32)
+
+
+@triton.jit
 def _qsa_mqa_paged_kernel(
     q_ptr,
     k_cache_ptr,
@@ -55,6 +61,7 @@ def _qsa_mqa_paged_kernel(
     COMPRESS_RATIO: tl.constexpr,
     UPCAST_FP8: tl.constexpr,
     SINGLE_REQUEST: tl.constexpr = False,
+    DOT_K_TILE: tl.constexpr = 0,
 ) -> None:
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     row_valid = rows < num_rows
@@ -111,33 +118,70 @@ def _qsa_mqa_paged_kernel(
             )
             # physical_page * block stride can overflow int32 for large caches.
             safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
-            keys = tl.load(
+            key_rows = (
                 k_cache_ptr
-                + safe_physical_page[:, None] * stride_cache_block
-                + page_offset[:, None] * stride_cache_token
-                + dims[None, :] * stride_cache_dim,
-                mask=key_valid[:, None] & (dims[None, :] < HEAD_DIM),
-                other=0.0,
+                + safe_physical_page * stride_cache_block
+                + page_offset * stride_cache_token
             )
-            keys = tl.trans(keys)
-            if UPCAST_FP8:
-                keys = keys.to(tl.bfloat16)
+            if DOT_K_TILE:
+                # Keep the FP32 sums per head so ReLU still follows the full dot.
+                # Loading only a slice of the head dimension avoids gfx906 spills.
+                head0 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                head1 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                head2 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                head3 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                for start_dim in range(0, HEAD_DIM, DOT_K_TILE):
+                    dim_tile = start_dim + tl.arange(0, DOT_K_TILE)
+                    keys = tl.load(
+                        key_rows[:, None] + dim_tile[None, :] * stride_cache_dim,
+                        mask=key_valid[:, None],
+                        other=0.0,
+                    )
+                    keys = tl.trans(keys)
+                    query_ptrs = (
+                        q_ptr
+                        + rows[:, None] * stride_q_row
+                        + dim_tile[None, :] * stride_q_dim
+                    )
+                    head0 = _qsa_accumulate_head(query_ptrs, in_request, keys, head0)
+                    head1 = _qsa_accumulate_head(
+                        query_ptrs + stride_q_head, in_request, keys, head1
+                    )
+                    head2 = _qsa_accumulate_head(
+                        query_ptrs + 2 * stride_q_head, in_request, keys, head2
+                    )
+                    head3 = _qsa_accumulate_head(
+                        query_ptrs + 3 * stride_q_head, in_request, keys, head3
+                    )
+                request_score = tl.maximum(head0, 0.0)
+                request_score += tl.maximum(head1, 0.0)
+                request_score += tl.maximum(head2, 0.0)
+                request_score += tl.maximum(head3, 0.0)
             else:
-                keys = keys.to(q_ptr.dtype.element_ty)
-            request_score = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-            for head in tl.static_range(0, NUM_HEADS):
-                query = tl.load(
-                    q_ptr
-                    + rows[:, None] * stride_q_row
-                    + head * stride_q_head
-                    + dims[None, :] * stride_q_dim,
-                    mask=in_request[:, None] & (dims[None, :] < HEAD_DIM),
+                keys = tl.load(
+                    key_rows[:, None] + dims[None, :] * stride_cache_dim,
+                    mask=key_valid[:, None] & (dims[None, :] < HEAD_DIM),
                     other=0.0,
                 )
+                keys = tl.trans(keys)
                 if UPCAST_FP8:
-                    query = query.to(tl.bfloat16)
-                dot = tl.dot(query, keys, out_dtype=tl.float32)
-                request_score += tl.maximum(dot, 0.0)
+                    keys = keys.to(tl.bfloat16)
+                else:
+                    keys = keys.to(q_ptr.dtype.element_ty)
+                request_score = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                for head in tl.static_range(0, NUM_HEADS):
+                    query = tl.load(
+                        q_ptr
+                        + rows[:, None] * stride_q_row
+                        + head * stride_q_head
+                        + dims[None, :] * stride_q_dim,
+                        mask=in_request[:, None] & (dims[None, :] < HEAD_DIM),
+                        other=0.0,
+                    )
+                    if UPCAST_FP8:
+                        query = query.to(tl.bfloat16)
+                    dot = tl.dot(query, keys, out_dtype=tl.float32)
+                    request_score += tl.maximum(dot, 0.0)
             request_valid_2d = (
                 in_request[:, None]
                 & key_valid[None, :]
@@ -922,6 +966,7 @@ def qsa_mqa_paged(
             q.dtype == current_platform.fp8_dtype() and get_cdna_version() != 3
         ),
         SINGLE_REQUEST=tiled_gfx906 and page_table.shape[0] == 1,
+        DOT_K_TILE=16 if tiled_gfx906 else 0,
         num_warps=warps,
     )
     return logits, visible_blocks
