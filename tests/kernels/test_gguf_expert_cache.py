@@ -65,7 +65,7 @@ def test_flash_gguf_default_policy_uses_text_config(tmp_path, variant):
 
 
 @pytest.mark.parametrize("top_k", [2, 10])
-@pytest.mark.parametrize("num_tokens", [1, 2, 3])
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 5])
 @pytest.mark.parametrize("cache_env", [None, "1"])
 @torch.inference_mode()
 def test_cached_fused_moe_matches_original(monkeypatch, top_k, num_tokens, cache_env):
@@ -113,7 +113,7 @@ def test_cached_fused_moe_matches_original(monkeypatch, top_k, num_tokens, cache
         from vllm.platforms.rocm import on_gfx906
 
         cache_supported = on_gfx906()
-    assert cache.steps == (3 if cache_supported else 0)
+    assert cache.steps == (3 if cache_supported and num_tokens < 5 else 0)
 
 
 @pytest.mark.parametrize("interval", [1, 4])
@@ -348,6 +348,38 @@ def test_prefill_reuses_uncovered_residents_and_refills_overwritten_slots(
     with pool.lease(cache=cache, scratch_bytes=scratch // 2):
         torch.testing.assert_close(pool.stage(layers[1].w1, True), layers[1].w1)
         assert pool.generation == generation + 1
+
+
+@pytest.mark.parametrize("host_index", [0, 1])
+def test_only_host_projection_uses_expert_pool(host_index):
+    device = torch.device("cuda", torch.cuda.current_device())
+    weights = tuple(
+        torch.arange(64, dtype=torch.uint8, device=device).reshape(4, 4, 4)
+        for _ in range(2)
+    )
+    cache = GGUFMoEExpertCache(device, GGUFMoEStaging(device, 32))
+    ids = torch.tensor([[0, 3]], dtype=torch.int32, device=device)
+    flags = (host_index == 0, host_index == 1)
+    assert cache.observe(*weights, ids, offloaded=flags, is_decode=False) is None
+    assert cache.steps == 0
+    entry = cache.observe(*weights, ids, offloaded=flags, is_decode=True)
+    assert entry.pair_bytes == 16 and entry.slots == 2
+    resident = weights[1 - host_index]
+    expected = torch.arange(4, device=device) * 16 + resident.data_ptr()
+    torch.testing.assert_close(entry.pointers[1 - host_index], expected)
+    assert entry.stats[3].item() == 32
+
+
+def test_expert_cache_prefers_saved_bytes_to_hit_count():
+    from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+        _allocate_slots,
+    )
+
+    # One large expert saves 1.5 units of host reads per step. The three
+    # smaller ones yield more hits but only save 0.8 units per step.
+    rates = [[0.28, 0.27, 0.25], [0.50]]
+    assert _allocate_slots(rates, [1, 3], 3, [3, 0], 32) == [0, 1]
+    assert _allocate_slots(rates, [1, 3], 3, [3, 0], 1) == [3, 0]
 
 
 @pytest.mark.parametrize("interval,expected_slots", [(1, [4, 2]), (256, [6, 1])])

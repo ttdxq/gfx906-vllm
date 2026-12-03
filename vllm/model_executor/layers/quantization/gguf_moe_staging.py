@@ -48,8 +48,8 @@ def _stage_resident_experts(
         tl.store(output + expert * EXPERT_ELEMENTS + offsets, values, valid)
 
 
-def use_gfx906_qwen4exp_decode_defaults(config) -> bool:
-    """Use measured decode policies only for the validated serving workload."""
+def use_gfx906_gguf_expert_cache(config) -> bool:
+    """Packed expert pointers and route observations share one eager stream."""
     if config is None:
         return False
     from vllm.platforms import current_platform
@@ -60,17 +60,24 @@ def use_gfx906_qwen4exp_decode_defaults(config) -> bool:
     if model is None:
         return False
     if (
-        model.hf_text_config.model_type not in ("qwen4_exp", "qwen4_exp_text")
-        or model.quantization != "gguf"
+        model.quantization != "gguf"
         or model.dtype != torch.float16
         or not model.enforce_eager
-        or config.scheduler_config.max_num_seqs != 1
-        or config.parallel_config.enable_dbo
+        or config.parallel_config.use_ubatching
     ):
         return False
     from vllm.platforms.rocm import on_gfx906
 
     return on_gfx906()
+
+
+def use_gfx906_qwen4exp_decode_defaults(config) -> bool:
+    return (
+        use_gfx906_gguf_expert_cache(config)
+        and config.scheduler_config.max_num_seqs == 1
+        and config.model_config.hf_text_config.model_type
+        in ("qwen4_exp", "qwen4_exp_text")
+    )
 
 
 class GGUFMoEStaging:

@@ -18,6 +18,7 @@ from torch.nn.parameter import Parameter, UninitializedParameter
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config_or_none
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEMethodBase,
@@ -41,7 +42,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
     GGUFMoEStaging,
     get_gguf_moe_staging,
-    use_gfx906_qwen4exp_decode_defaults,
+    use_gfx906_gguf_expert_cache,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -2078,10 +2079,9 @@ def _fused_moe_gguf(
     expert_cache = None
     if (
         os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE", str(int(expert_cache_default))) == "1"
-        and w1_offloaded
-        and w2_offloaded
-        and qweight_type in (6, 8, 18, 20, 21, 23)
-        and qweight_type2 in (6, 8, 18, 20, 21, 23)
+        and (w1_offloaded or w2_offloaded)
+        and qweight_type in MOE_MMVQ_QUANT_TYPES
+        and qweight_type2 in MOE_MMVQ_QUANT_TYPES
         and activation == "silu"
         and w1.is_contiguous()
         and w2.is_contiguous()
@@ -2095,12 +2095,29 @@ def _fused_moe_gguf(
         from vllm.platforms.rocm import on_gfx906
 
         if on_gfx906():
-            expert_cache = get_gguf_expert_cache(x.device)
-            entry = expert_cache.observe(
-                w1, w2, topk_ids, expert_cache_decode_tokens
+            num_tokens = x.shape[0]
+            is_decode = (
+                get_forward_context().is_decode
+                if is_forward_context_available()
+                else None
             )
+            if is_decode is None:
+                is_decode = 0 < num_tokens <= expert_cache_decode_tokens
+            entry = None
+            # Preserve grouped MMQ when a large decode batch can reuse experts.
+            if not is_decode or not (
+                _gguf_moe_use_mmq(qweight_type, num_tokens)
+                or _gguf_moe_use_mmq(qweight_type2, num_tokens)
+            ):
+                expert_cache = get_gguf_expert_cache(x.device)
+                entry = expert_cache.observe(
+                    w1,
+                    w2,
+                    topk_ids,
+                    offloaded=(w1_offloaded, w2_offloaded),
+                    is_decode=is_decode,
+                )
             if entry is not None:
-                num_tokens = x.shape[0]
                 top_k = topk_ids.shape[1]
                 if (
                     x.is_contiguous()
@@ -3310,7 +3327,7 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         super().__init__(moe)
         self.quant_config = quant_config
         vllm_config = get_current_vllm_config_or_none()
-        self._expert_cache_default = use_gfx906_qwen4exp_decode_defaults(vllm_config)
+        self._expert_cache_default = use_gfx906_gguf_expert_cache(vllm_config)
         self._expert_cache_decode_tokens = 1
         if vllm_config is not None:
             self._expert_cache_decode_tokens = (

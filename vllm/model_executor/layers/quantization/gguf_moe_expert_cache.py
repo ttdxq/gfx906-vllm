@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Packed expert residency using the idle prefill staging allocation.
 
-Enabled by default for single-request eager FP16 qwen4_exp GGUF on gfx906
-without DBO. Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. An explicit
+Enabled by default for eager FP16 GGUF MoE on gfx906 without microbatching.
+Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. An explicit
 VLLM_GGUF_MOE_PREFILL_STAGING_MB caps residency capacity; otherwise eligible
 workers can grow the shared allocation within profiled memory headroom.
 VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH controls
@@ -57,12 +57,13 @@ def _allocate_slots(
     ordered = [sorted(values, reverse=True) for values in rates]
     best = current
     best_gain = 0.0
-    current_hits = sum(sum(values[:n]) for values, n in zip(ordered, current))
-    for by_bytes in (False, True):
+    # Value per resident byte is the route frequency. Also try absolute
+    # saved bytes when indivisible experts have different packed sizes.
+    for absolute_bytes in (False, True) if len(set(pair_bytes)) > 1 else (False,):
         candidate = [0] * len(rates)
         remaining = budget
         queue = [
-            (-values[0] / (size if by_bytes else 1), i, 0)
+            (-values[0] * (size if absolute_bytes else 1), i, 0)
             for i, (values, size) in enumerate(zip(ordered, pair_bytes))
             if values
         ]
@@ -75,9 +76,8 @@ def _allocate_slots(
             remaining -= pair_bytes[i]
             n += 1
             if n < len(ordered[i]):
-                score = -ordered[i][n] / (pair_bytes[i] if by_bytes else 1)
+                score = -ordered[i][n] * (pair_bytes[i] if absolute_bytes else 1)
                 heapq.heappush(queue, (score, i, n))
-        hits = sum(sum(values[:n]) for values, n in zip(ordered, candidate))
         gain = sum(
             (sum(values[:new]) - sum(values[:old])) * size * horizon
             for values, new, old, size in zip(ordered, candidate, current, pair_bytes)
@@ -88,8 +88,9 @@ def _allocate_slots(
                 moved_bytes += new * size
             old_offset += old * size
             new_offset += new * size
-        if hits >= current_hits and gain > moved_bytes and gain > best_gain:
-            best, best_gain = candidate, gain
+        net_gain = gain - moved_bytes
+        if net_gain > best_gain:
+            best, best_gain = candidate, net_gain
     return best
 
 
@@ -125,6 +126,7 @@ class ExpertCacheEntry:
     stats: torch.Tensor
     pointers: tuple[torch.Tensor, torch.Tensor]
     expert_slots: torch.Tensor
+    offloaded: tuple[bool, bool] = (True, True)
     slots: int = 0
     layout: tuple[int, int] | None = None
     slot_experts: torch.Tensor | None = None
@@ -133,7 +135,11 @@ class ExpertCacheEntry:
 
     @property
     def pair_bytes(self) -> int:
-        return sum(w[0].numel() * w.element_size() for w in self.weights)
+        return sum(
+            w[0].numel() * w.element_size()
+            for w, offloaded in zip(self.weights, self.offloaded)
+            if offloaded
+        )
 
 
 @triton.jit
@@ -148,6 +154,8 @@ def _invalidate_staging_prefix(
     EXPERTS: tl.constexpr,
     BYTES1: tl.constexpr,
     BYTES2: tl.constexpr,
+    OFFLOAD1: tl.constexpr,
+    OFFLOAD2: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     experts = tl.arange(0, BLOCK)
@@ -155,14 +163,18 @@ def _invalidate_staging_prefix(
     live = tl.load(resident + experts, valid, other=False)
     p1 = tl.load(pointers1 + experts, valid, other=0)
     p2 = tl.load(pointers2 + experts, valid, other=0)
-    lost = valid & live & ((p1 < scratch_end) | (p2 < scratch_end))
+    lost = (
+        valid
+        & live
+        & ((OFFLOAD1 & (p1 < scratch_end)) | (OFFLOAD2 & (p2 < scratch_end)))
+    )
     tl.store(resident + experts, False, lost)
     tl.store(slots + experts, -1, lost)
     tl.store(pointers1 + experts, base1 + experts.to(tl.int64) * BYTES1, lost)
     tl.store(pointers2 + experts, base2 + experts.to(tl.int64) * BYTES2, lost)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["SLOTS", "REUSE"])
 def _plan_cache_update(
     selected,
     resident,
@@ -173,7 +185,7 @@ def _plan_cache_update(
     stats,
     SLOTS,
     PAIR_BYTES: tl.constexpr,
-    REUSE: tl.constexpr,
+    REUSE,
     BLOCK: tl.constexpr,
 ):
     slots = tl.arange(0, BLOCK)
@@ -209,7 +221,7 @@ def _plan_cache_update(
     tl.store(stats + 3, tl.load(stats + 3) + copied_bytes)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["SLOTS"])
 def _copy_pending_experts(
     weight,
     cached,
@@ -262,6 +274,9 @@ class GGUFMoEExpertCache:
         w2: torch.Tensor,
         ids: torch.Tensor,
         decode_token_limit: int = 1,
+        *,
+        offloaded: tuple[bool, bool] = (True, True),
+        is_decode: bool | None = None,
     ) -> ExpertCacheEntry | None:
         stream = torch.cuda.current_stream(self.device)
         if self.stream is None:
@@ -285,10 +300,15 @@ class GGUFMoEExpertCache:
                     for w in (w1, w2)
                 ),
                 torch.full((experts,), -1, device=self.device, dtype=torch.int32),
+                offloaded=offloaded,
             )
         entry = self.entries[key]
         entry.routes_per_token = ids.shape[1]
-        decode = 0 < ids.shape[0] <= decode_token_limit
+        decode = (
+            is_decode
+            if is_decode is not None
+            else (0 < ids.shape[0] <= decode_token_limit)
+        )
         if not decode:
             if self.phase == "decode":
                 for value in self.entries.values():
@@ -352,14 +372,21 @@ class GGUFMoEExpertCache:
                     * entry.weights[0].element_size(),
                     BYTES2=entry.weights[1][0].numel()
                     * entry.weights[1].element_size(),
+                    OFFLOAD1=entry.offloaded[0],
+                    OFFLOAD2=entry.offloaded[1],
                     BLOCK=triton.next_power_of_2(entry.counts.numel()),
                 )
-            w1_bytes = entry.weights[0][0].numel() * entry.weights[0].element_size()
-            # W1 precedes W2; if even the last W1 slot is covered, no pair
+            first = entry.weights[0 if entry.offloaded[0] else 1]
+            first_bytes = first[0].numel() * first.element_size()
+            # If the last slot of the first cached projection is covered, no pair
             # survives and a regular contiguous copy avoids pointer overhead.
-            if entry.layout[0] + (entry.slots - 1) * w1_bytes >= end:
+            if entry.layout[0] + (entry.slots - 1) * first_bytes >= end:
                 cached_start = entry.layout[0]
-                for w, p in zip(entry.weights, entry.pointers):
+                for w, p, offloaded in zip(
+                    entry.weights, entry.pointers, entry.offloaded
+                ):
+                    if not offloaded:
+                        continue
                     expert_bytes = w[0].numel() * w.element_size()
                     alignment = gcd(w.data_ptr(), cached_start, expert_bytes, 16)
                     sources[w.data_ptr()] = (p, alignment)
@@ -376,14 +403,10 @@ class GGUFMoEExpertCache:
             if not self.entries or self.pool.max_bytes <= 0:
                 return 0
             current = self.pool.buffer.numel() if self.pool.buffer is not None else 0
-            total_weights = sum(
-                entry.counts.numel() * entry.pair_bytes
-                for entry in self.entries.values()
-            )
             free, _ = torch.cuda.mem_get_info(self.device)
             target = _cache_growth_target(
                 current,
-                total_weights,
+                current + self.extra_memory_demand(),
                 available_bytes,
                 free,
                 capacity_limit=capacity_limit,
@@ -406,6 +429,15 @@ class GGUFMoEExpertCache:
                 target / 2**20,
             )
             return target - current
+
+    def extra_memory_demand(self) -> int:
+        if self.pool.max_bytes <= 0:
+            return 0
+        current = self.pool.buffer.numel() if self.pool.buffer is not None else 0
+        weights = sum(
+            entry.counts.numel() * entry.pair_bytes for entry in self.entries.values()
+        )
+        return max(0, weights - current)
 
     def _fill(self, stream: torch.cuda.Stream) -> None:
         # A short decode sample must not freeze the prompt's expert selection
@@ -432,12 +464,9 @@ class GGUFMoEExpertCache:
             budget = storage.numel() // len(self.entries)
             entries = list(self.entries.values())
             capacities = [entry.slots for entry in entries]
-            if (
-                self.steps == 1
-                or sum(n * entry.pair_bytes for n, entry in zip(capacities, entries))
-                > storage.numel()
-                or any(entry.layout is None for entry in entries)
-            ):
+            if sum(
+                n * entry.pair_bytes for n, entry in zip(capacities, entries)
+            ) > storage.numel() or any(entry.layout is None for entry in entries):
                 capacities = [
                     min(entry.counts.numel(), budget // entry.pair_bytes)
                     for entry in entries
@@ -489,10 +518,16 @@ class GGUFMoEExpertCache:
                         SLOTS=entry.slots,
                         PAIR_BYTES=entry.pair_bytes,
                         REUSE=reuse,
-                        BLOCK=triton.next_power_of_2(entry.slots),
+                        # Capacity changes during refresh and after KV sizing.
+                        # Keep the launch shape tied to the layer's expert count.
+                        BLOCK=triton.next_power_of_2(entry.counts.numel()),
                     )
                     entry.expert_slots = new_slots
-                for weight, pointers in zip(entry.weights, entry.pointers):
+                for weight, pointers, offloaded in zip(
+                    entry.weights, entry.pointers, entry.offloaded
+                ):
+                    if not offloaded:
+                        continue
                     expert_bytes = weight[0].numel() * weight.element_size()
                     pointers.copy_(
                         torch.arange(
