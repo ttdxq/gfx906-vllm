@@ -1078,6 +1078,9 @@ def qsa_select_paged_tokens(
                 logits.stride(1),
                 block_topk,
             )
+        # Top-k has consumed this slice on the current stream. Return its
+        # storage before allocating the next score slice.
+        del logits, visible_blocks
         expand_qsa_block_indices_cuda(
             blocks,
             query_positions[row_slice],

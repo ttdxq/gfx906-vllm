@@ -795,6 +795,38 @@ def test_qsa_select_bounds_columns_to_max_seq_len(
 
 
 @requires_qsa_kernels
+def test_qsa_prefill_peak_fits_one_score_slice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_random_seed(0)
+    rows, page_size, pages, ratio = 1024, 400, 6, 4
+    columns = page_size * pages
+    workspace_bytes = rows * (columns + 16) * torch.float32.itemsize // 2
+    q = _indexer_tensor((rows, 4, 128), "fp16")
+    keys = _indexer_tensor((pages, page_size, 1, 128), "fp16")
+    table = torch.randperm(pages, device=q.device, dtype=torch.int32)[None, :]
+    requests = torch.zeros(rows, device=q.device, dtype=torch.int32)
+    length = columns * ratio
+    positions = torch.arange(length - rows, length, device=q.device)
+    lengths = torch.tensor([length], device=q.device, dtype=torch.int32)
+    output = torch.empty((rows, 67), device=q.device, dtype=torch.int32)
+    args = (q, keys, table, requests, positions, lengths, 64, ratio, output)
+    expected = qsa_ops.qsa_select_paged_tokens(*args).sort(dim=1).values
+
+    monkeypatch.setattr(qsa_ops, "_LOGITS_WORKSPACE_BYTES", workspace_bytes)
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated(q.device)
+    torch.cuda.reset_peak_memory_stats(q.device)
+    actual = qsa_ops.qsa_select_paged_tokens(*args)
+    peak = torch.cuda.max_memory_allocated(q.device) - before
+
+    # The score matrix dominates the temporary memory. Allow space for top-k
+    # scratch, but require adjacent score slices not to overlap.
+    assert peak < workspace_bytes * 3 // 2
+    torch.testing.assert_close(actual.sort(dim=1).values, expected, rtol=0, atol=0)
+
+
+@requires_qsa_kernels
 @pytest.mark.parametrize("cdna_version", [3, 4])
 @pytest.mark.parametrize("use_fp8", [False, True])
 @pytest.mark.parametrize(
