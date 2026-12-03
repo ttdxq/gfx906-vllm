@@ -753,7 +753,8 @@ def qsa_mqa_paged(
     """Compute QSA scores directly from a paged compressed-key cache.
 
     `single_row_decode` marks a batch of decode requests with one query row
-    each and no prefill. Small ones are scored row by row on CDNA3 and CDNA4.
+    each and no prefill. gfx906 also uses row scoring for small or scattered
+    batches and shares paged keys across rows for large FP16 prefills.
 
     Returns:
         `logits` `[rows, columns]` fp32 and `visible_blocks` `[rows]` int32.
@@ -797,7 +798,16 @@ def qsa_mqa_paged(
     rows_profile = (
         _ROWS_KERNEL_PROFILES.get(get_cdna_version()) if single_row_decode else None
     )
-    if on_gfx906():
+    gfx906 = on_gfx906()
+    tiled_gfx906 = (
+        gfx906
+        and not single_row_decode
+        and q.dtype == k_cache.dtype == torch.float16
+        and q.shape[1:] == (4, 128)
+        and columns >= 2048
+        and q.shape[0] >= max(256, 16 * page_table.shape[0])
+    )
+    if gfx906 and not tiled_gfx906:
         rows_profile = (q.shape[0], 32, 4)
     if rows_profile is not None and q.shape[0] <= rows_profile[0]:
         # Rows from different requests share no keys, so a 16-row tl.dot tile is
@@ -837,7 +847,9 @@ def qsa_mqa_paged(
             num_warps=rows_warps,
         )
         return logits, visible_blocks
-    block_m, block_n = 16, 64
+    # A narrow query tile shares history keys without the register pressure
+    # of the default matrix tile on gfx906.
+    block_m, block_n, warps = (8, 64, 2) if tiled_gfx906 else (16, 64, 4)
     grid = (triton.cdiv(q.shape[0], block_m), triton.cdiv(columns, block_n))
     launch_qsa(
         _qsa_mqa_paged_kernel,
@@ -875,7 +887,7 @@ def qsa_mqa_paged(
         UPCAST_FP8=(
             q.dtype == current_platform.fp8_dtype() and get_cdna_version() != 3
         ),
-        num_warps=4,
+        num_warps=warps,
     )
     return logits, visible_blocks
 

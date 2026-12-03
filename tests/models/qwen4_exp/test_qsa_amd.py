@@ -577,7 +577,7 @@ def test_qsa_mqa_paged_matches_reference(
     # lengths ending mid-page; up to the profile's max rows use the one-row
     # kernel with that profile's tile, one more uses the tiled kernel. The
     # profile is forced for this GPU's CDNA version, so the tiled kernel's
-    # dot dtype still follows the hardware. gfx906 always uses the row kernel.
+    # dot dtype still follows the hardware. gfx906 uses row scoring here.
     profile = qsa_ops._ROWS_KERNEL_PROFILES[rows_profile]
     monkeypatch.setattr(
         qsa_ops, "_ROWS_KERNEL_PROFILES", {qsa_ops.get_cdna_version(): profile}
@@ -642,6 +642,52 @@ def test_qsa_mqa_paged_matches_reference(
         q, k_cache, page_table, token_to_req, expected_visible
     )
     torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-5)
+
+
+@requires_qsa_kernels
+def test_qsa_long_fp16_prefill_shares_keys_within_each_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_random_seed(0)
+    page_size, page_count, ratio, dim = 16, 128, 4, 128
+    length = page_count * page_size * ratio
+    q = _indexer_tensor((259, 4, dim), "fp16")
+    keys = _indexer_tensor((2 * page_count, page_size, 1, dim), "fp16")
+    pages = torch.randperm(2 * page_count, device="cuda", dtype=torch.int32)
+    pages = pages.view(2, page_count)
+    # An 8-row tile straddles this request boundary and the final tile is partial.
+    requests = torch.zeros(q.shape[0], device="cuda", dtype=torch.int32)
+    requests[253:] = 1
+    positions = torch.cat(
+        [
+            torch.arange(length - 253, length, device="cuda"),
+            torch.arange(93, 99, device="cuda"),
+        ]
+    )
+    lengths = torch.tensor([length, 99], device="cuda", dtype=torch.int32)
+    rows = _KernelSpy(qsa_ops._qsa_mqa_paged_rows_kernel)
+    monkeypatch.setattr(qsa_ops, "_qsa_mqa_paged_rows_kernel", rows)
+
+    logits, visible = qsa_ops.qsa_mqa_paged(
+        q, keys, pages, requests, positions, lengths, ratio
+    )
+
+    assert rows.launches == 0
+    expected_visible = ((positions + 1) // ratio).to(torch.int32)
+    torch.testing.assert_close(visible, expected_visible, rtol=0, atol=0)
+    selected_rows = torch.tensor([0, 251, 252, 253, 258], device="cuda")
+    expected = _qsa_mqa_paged_reference(
+        q[selected_rows],
+        keys,
+        pages,
+        requests[selected_rows],
+        expected_visible[selected_rows],
+    )
+    columns = torch.arange(logits.shape[1], device="cuda")
+    actual = logits[selected_rows].masked_fill(
+        columns >= expected_visible[selected_rows, None], -torch.inf
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
 
 
 @requires_qsa_kernels
