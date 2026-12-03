@@ -79,6 +79,8 @@ vision tower even when a projector file is present.
 The AMD QSA backend supports FP16 activations and FP16 main and indexer caches.
 On gfx906, long prefills with four 128-wide FP16 indexer heads reuse paged keys
 across query rows while scoring the full visible history of each row.
+The scorer specializes single-request tiles and pads aligned score rows to
+spread writes across memory partitions within the same workspace budget.
 Native single-token QSA decode reuses submission plans within bounded workspace
 capacity buckets. Exact visible lengths remain GPU inputs, preserving sparse
 selection as the context grows and rebuilding at capacity or layout changes.

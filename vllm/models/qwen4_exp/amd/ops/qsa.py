@@ -54,6 +54,7 @@ def _qsa_mqa_paged_kernel(
     BLOCK_D: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     UPCAST_FP8: tl.constexpr,
+    SINGLE_REQUEST: tl.constexpr = False,
 ) -> None:
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     row_valid = rows < num_rows
@@ -61,11 +62,14 @@ def _qsa_mqa_paged_kernel(
     request_valid = row_valid & (requests >= 0) & (requests < num_requests)
     safe_requests = tl.minimum(tl.maximum(requests, 0), num_requests - 1)
     query_positions = tl.load(query_positions_ptr + rows, mask=row_valid, other=0)
-    sequence_lengths = tl.load(
-        sequence_lengths_ptr + safe_requests,
-        mask=request_valid,
-        other=0,
-    )
+    if SINGLE_REQUEST:
+        sequence_lengths = tl.where(request_valid, tl.load(sequence_lengths_ptr), 0)
+    else:
+        sequence_lengths = tl.load(
+            sequence_lengths_ptr + safe_requests,
+            mask=request_valid,
+            other=0,
+        )
     visible = tl.minimum(
         (query_positions + 1) // COMPRESS_RATIO,
         sequence_lengths // COMPRESS_RATIO,
@@ -83,12 +87,18 @@ def _qsa_mqa_paged_kernel(
     score = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     valid = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int1)
 
-    # Rows are request-major; a block spanning requests scores each with its keys.
-    request = tl.min(tl.where(request_valid, safe_requests, num_requests), axis=0)
-    while request < num_requests:
+    # Rows are request-major. The single-request specialization scores one
+    # page table directly, while mixed tiles visit each represented request.
+    request_limit = 1 if SINGLE_REQUEST else num_requests
+    request = (
+        0
+        if SINGLE_REQUEST
+        else tl.min(tl.where(request_valid, safe_requests, num_requests), axis=0)
+    )
+    while request < request_limit:
         in_request = request_valid & (safe_requests == request)
         request_visible = tl.max(tl.where(in_request, visible, 0), axis=0)
-        if tl.program_id(1) * BLOCK_N < request_visible:
+        if SINGLE_REQUEST or tl.program_id(1) * BLOCK_N < request_visible:
             physical_page = tl.load(
                 page_table_ptr
                 + request * stride_table_req
@@ -135,12 +145,17 @@ def _qsa_mqa_paged_kernel(
             )
             score = tl.where(request_valid_2d, request_score, score)
             valid |= request_valid_2d
-        request = tl.min(
-            tl.where(
-                request_valid & (safe_requests > request), safe_requests, num_requests
-            ),
-            axis=0,
-        )
+        if SINGLE_REQUEST:
+            request = request_limit
+        else:
+            request = tl.min(
+                tl.where(
+                    request_valid & (safe_requests > request),
+                    safe_requests,
+                    num_requests,
+                ),
+                axis=0,
+            )
 
     score /= score_divisor
     tl.store(
@@ -738,6 +753,25 @@ def _validate_mqa(q: torch.Tensor) -> None:
         raise ValueError("QSA query must be [rows, heads, head_dim]")
 
 
+def _gfx906_prefill_score_layout(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    columns: int,
+    single_row_decode: bool,
+) -> tuple[bool, int]:
+    tiled = (
+        not single_row_decode
+        and columns >= 2048
+        and q.dtype == k_cache.dtype == torch.float16
+        and q.shape[1:] == (4, 128)
+        and on_gfx906()
+    )
+    # Offset aligned rows by one 64-byte line to avoid memory partition
+    # conflicts. Keep the number of visible columns independent of the stride.
+    stride = columns + 16 if tiled and columns % 32 == 0 else columns
+    return tiled, stride
+
+
 def qsa_mqa_paged(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -791,7 +825,14 @@ def qsa_mqa_paged(
     columns = capacity if num_columns is None else num_columns
     if columns < 0:
         raise ValueError("QSA score width must be non-negative")
-    logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
+    tiled_shape, logit_stride = _gfx906_prefill_score_layout(
+        q, k_cache, columns, single_row_decode
+    )
+    logits = torch.empty(
+        (q.shape[0], logit_stride), dtype=torch.float32, device=q.device
+    )
+    if logit_stride != columns:
+        logits = logits[:, :columns]
     visible_blocks = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
     if not q.shape[0] or not columns:
         return logits, visible_blocks
@@ -799,14 +840,7 @@ def qsa_mqa_paged(
         _ROWS_KERNEL_PROFILES.get(get_cdna_version()) if single_row_decode else None
     )
     gfx906 = on_gfx906()
-    tiled_gfx906 = (
-        gfx906
-        and not single_row_decode
-        and q.dtype == k_cache.dtype == torch.float16
-        and q.shape[1:] == (4, 128)
-        and columns >= 2048
-        and q.shape[0] >= max(256, 16 * page_table.shape[0])
-    )
+    tiled_gfx906 = tiled_shape and q.shape[0] >= max(256, 16 * page_table.shape[0])
     if gfx906 and not tiled_gfx906:
         rows_profile = (q.shape[0], 32, 4)
     if rows_profile is not None and q.shape[0] <= rows_profile[0]:
@@ -887,6 +921,7 @@ def qsa_mqa_paged(
         UPCAST_FP8=(
             q.dtype == current_platform.fp8_dtype() and get_cdna_version() != 3
         ),
+        SINGLE_REQUEST=tiled_gfx906 and page_table.shape[0] == 1,
         num_warps=warps,
     )
     return logits, visible_blocks
@@ -978,7 +1013,12 @@ def qsa_select_paged_tokens(
     if columns == 0:
         return out.fill_(-1)
     block_topk = token_topk // compress_ratio
-    rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1))
+    _, logit_stride = _gfx906_prefill_score_layout(
+        q, k_cache, columns, single_row_decode
+    )
+    rows_per_chunk = max(
+        1, _LOGITS_WORKSPACE_BYTES // (logit_stride * torch.float32.itemsize)
+    )
     chunk_rows = min(rows, rows_per_chunk)
     blocks_buffer = torch.empty(
         (chunk_rows, block_topk), dtype=torch.int32, device=q.device

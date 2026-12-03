@@ -645,26 +645,28 @@ def test_qsa_mqa_paged_matches_reference(
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize("num_requests", [1, 2], ids=["single", "mixed"])
 def test_qsa_long_fp16_prefill_shares_keys_within_each_request(
     monkeypatch: pytest.MonkeyPatch,
+    num_requests: int,
 ) -> None:
     set_random_seed(0)
-    page_size, page_count, ratio, dim = 16, 128, 4, 128
+    page_size, page_count, ratio, dim = 400, 6, 4, 128
     length = page_count * page_size * ratio
     q = _indexer_tensor((259, 4, dim), "fp16")
-    keys = _indexer_tensor((2 * page_count, page_size, 1, dim), "fp16")
-    pages = torch.randperm(2 * page_count, device="cuda", dtype=torch.int32)
-    pages = pages.view(2, page_count)
-    # An 8-row tile straddles this request boundary and the final tile is partial.
+    num_pages = num_requests * page_count
+    keys = _indexer_tensor((num_pages, page_size, 1, dim), "fp16")
+    pages = torch.randperm(num_pages, device="cuda", dtype=torch.int32)
+    pages = pages.view(num_requests, page_count)
     requests = torch.zeros(q.shape[0], device="cuda", dtype=torch.int32)
-    requests[253:] = 1
-    positions = torch.cat(
-        [
-            torch.arange(length - 253, length, device="cuda"),
-            torch.arange(93, 99, device="cuda"),
-        ]
-    )
-    lengths = torch.tensor([length, 99], device="cuda", dtype=torch.int32)
+    positions = torch.arange(length - q.shape[0], length, device="cuda")
+    lengths = torch.full((num_requests,), length, device="cuda", dtype=torch.int32)
+    if num_requests == 2:
+        # One tile straddles the request boundary and the final tile is partial.
+        requests[253:] = 1
+        positions[:253] += 6
+        positions[253:] = torch.arange(93, 99, device="cuda")
+        lengths[1] = 99
     rows = _KernelSpy(qsa_ops._qsa_mqa_paged_rows_kernel)
     monkeypatch.setattr(qsa_ops, "_qsa_mqa_paged_rows_kernel", rows)
 
@@ -673,6 +675,9 @@ def test_qsa_long_fp16_prefill_shares_keys_within_each_request(
     )
 
     assert rows.launches == 0
+    assert logits.shape == (q.shape[0], page_count * page_size)
+    expected_padding = 16 if qsa_ops.on_gfx906() else 0
+    assert logits.stride(0) == logits.shape[1] + expected_padding
     expected_visible = ((positions + 1) // ratio).to(torch.int32)
     torch.testing.assert_close(visible, expected_visible, rtol=0, atol=0)
     selected_rows = torch.tensor([0, 251, 252, 253, 258], device="cuda")
@@ -688,6 +693,26 @@ def test_qsa_long_fp16_prefill_shares_keys_within_each_request(
         columns >= expected_visible[selected_rows, None], -torch.inf
     )
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+
+    token_topk = 64
+    chosen = qsa_ops.qsa_select_paged_tokens(
+        q, keys, pages, requests, positions, lengths, token_topk, ratio
+    )
+    expected_blocks = expected.topk(token_topk // ratio, dim=1).indices.to(torch.int32)
+    expected_tokens = qsa_ops.expand_qsa_block_indices_cuda(
+        expected_blocks,
+        positions[selected_rows],
+        lengths,
+        requests[selected_rows],
+        ratio,
+        token_topk,
+    )
+    torch.testing.assert_close(
+        chosen[selected_rows].sort(dim=1).values,
+        expected_tokens.sort(dim=1).values,
+        rtol=0,
+        atol=0,
+    )
 
 
 @requires_qsa_kernels
