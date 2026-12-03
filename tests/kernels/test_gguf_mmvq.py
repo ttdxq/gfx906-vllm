@@ -117,6 +117,25 @@ def _packed_moe_test_weights(qtype, experts, rows, cols):
     return torch.tensor(data.reshape(experts, rows, -1), device="cuda")
 
 
+@pytest.mark.parametrize("qtype", sorted(gguf_layer.MOE_MMVQ_QUANT_TYPES))
+@torch.inference_mode()
+def test_packed_expert_addresses_match_direct_mmvq(qtype):
+    quant_block, _ = gguf.GGML_QUANT_SIZES[qtype]
+    cols = 2 * quant_block
+    weights = _packed_moe_test_weights(qtype, 4, 32, cols)
+    x = torch.arange(cols, device="cuda", dtype=torch.float16).remainder(7)[None]
+    quant = ops.ggml_quantize_row_q8_1(x)
+    ids = torch.tensor([[3, 1]], device="cuda", dtype=torch.int32)
+    copy = weights[3].clone()
+    ptrs = torch.arange(4, device="cuda") * weights.stride(0) + weights.data_ptr()
+    ptrs[3] = copy.data_ptr()
+    expected = ops.ggml_moe_q8_vec(quant, weights, ids, 2, qtype, 32, 1, cols, x.dtype)
+    actual = torch.ops._C.ggml_moe_q8_vec_indirect(
+        quant, ptrs, ids, qtype, 32, 1, cols, x.dtype
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("q1,q2", [(8, 8), (17, 20), (18, 6), (22, 42)])
 @pytest.mark.parametrize("with_shared", [False, True])
 @torch.inference_mode()
