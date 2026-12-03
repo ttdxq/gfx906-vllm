@@ -267,6 +267,30 @@ def test_sizing_step_measures_torch_reserve_growth():
     assert kv_cache.torch_reserve_growth_bytes == 924 * mib
 
 
+@requires_cuda
+def test_measured_kv_capacity_probe_keeps_allocator_uncapped(vmm):
+    layout = KVCacheLayout.BLNHC
+    config, _ = _make_config(layout)
+    device = torch.device("cuda")
+    free_memory, _ = torch.accelerator.get_memory_info(device)
+    kv_cache = ExtensibleKVCache(config, device, layout)
+    try:
+        kv_cache.commit(kv_cache.min_committed_blocks)
+        num_blocks = extensible_kv_cache.measure_kv_cache_blocks(
+            kv_cache,
+            VllmConfig(model_config=ModelConfig(max_model_len=16)),
+            device,
+            init_free_memory=free_memory,
+            requested_memory=free_memory,
+            probe_only=True,
+        )
+        assert num_blocks == config.num_blocks
+        assert kv_cache.num_committed_blocks == kv_cache.min_committed_blocks
+        assert kv_cache.torch_memory_limit is None
+    finally:
+        kv_cache.free()
+
+
 @pytest.mark.parametrize("expert_growth", [None, 0, 1])
 def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
     """Torch's caching allocator may grow into what stays free once the cache

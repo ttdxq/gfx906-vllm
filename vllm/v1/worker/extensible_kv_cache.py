@@ -638,6 +638,7 @@ def measure_kv_cache_blocks(
     requested_memory: int,
     expert_cache: "GGUFMoEExpertCache | None" = None,
     reserved_kv_blocks: int = 0,
+    probe_only: bool = False,
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
 
@@ -646,6 +647,7 @@ def measure_kv_cache_blocks(
     first: its blocks may not fit the large workspaces the first real steps
     allocate. Then caps torch's caching allocator to leave
     KV_CACHE_NON_TORCH_RESERVE_BYTES free for allocations outside it.
+    A probe reports capacity before growing the expert cache or setting a cap.
     """
     torch.accelerator.synchronize()
     gc.collect()
@@ -672,6 +674,14 @@ def measure_kv_cache_blocks(
         margin_floor_bytes=margin_floor,
     )
     available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
+    kv_cache_bytes = reserve_mm_ipc_gpu_memory(
+        available,
+        vllm_config.model_config.multimodal_config,
+        getattr(vllm_config.parallel_config, "_api_process_count", 1),
+    )
+    if probe_only:
+        return kv_cache.blocks_within(kv_cache_bytes)
+
     utilization = vllm_config.cache_config.gpu_memory_utilization
     # Explicit values just under 1.0 are mostly habits from estimate-based
     # sizing, which needed that headroom; this sizing measures it instead. Some
@@ -699,11 +709,6 @@ def measure_kv_cache_blocks(
                 format_gib(requested_memory),
                 format_gib(withheld),
             )
-    kv_cache_bytes = reserve_mm_ipc_gpu_memory(
-        available,
-        vllm_config.model_config.multimodal_config,
-        getattr(vllm_config.parallel_config, "_api_process_count", 1),
-    )
     mm_reserve = available - kv_cache_bytes
     if expert_cache is not None and reserved_kv_blocks <= kv_cache.capacity_blocks:
         required_bytes = max(

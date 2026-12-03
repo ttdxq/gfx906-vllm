@@ -460,6 +460,20 @@ class EngineCore:
         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
             compilation_times = self.model_executor.compile_or_warm_up_model()
         if extensible:
+            live_prefill_tokens = (
+                compilation_times[0].prefill_tokens if compilation_times else None
+            )
+            scheduler = vllm_config.scheduler_config
+            if (
+                live_prefill_tokens is not None
+                and live_prefill_tokens != scheduler.max_num_scheduled_tokens
+            ):
+                scheduler.max_num_scheduled_tokens = live_prefill_tokens
+                logger.info(
+                    "Auto prefill selected %d scheduled tokens per step "
+                    "after live KV sizing",
+                    live_prefill_tokens,
+                )
             num_blocks = finalize_extensible_kv_cache(
                 vllm_config,
                 kv_cache_configs,

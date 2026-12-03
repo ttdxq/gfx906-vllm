@@ -103,7 +103,9 @@ are omitted. The engine uses reproducible token samples to exercise expert
 routing and measures workspaces on every rank. It compares warmed forward
 throughput for candidates up to 16,384 tokens, continuing through throughput
 dips while the measured budget leaves room for the KV cache and runtime
-attention. The startup log reports the selected budget.
+attention. With an extensible KV cache, the engine can reduce the scheduling
+budget if live warmup leaves too little memory for the configured context.
+The startup log reports the selected budget.
 
 You can tune the performance by adjusting `max_num_batched_tokens`:
 
