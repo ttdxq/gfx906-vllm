@@ -202,7 +202,9 @@ def test_profile_run_creates_aux_output_connector_before_forward(
     vllm_config = SimpleNamespace(
         aux_output_config=SimpleNamespace(enabled=enabled),
         max_concurrent_batches=1,
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        scheduler_config=SchedulerConfig.default_factory(
+            max_num_batched_tokens=8, max_num_seqs=1
+        ),
     )
 
     def allocate(**kwargs):
@@ -223,6 +225,7 @@ def test_profile_run_creates_aux_output_connector_before_forward(
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.vllm_config = vllm_config
+    runner.scheduler_config = vllm_config.scheduler_config
     runner.model = model
     runner.aux_output_connector = None
     runner.supports_mm_inputs = False
