@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import math
 import mmap
 from dataclasses import replace
 from types import SimpleNamespace
@@ -2289,6 +2290,32 @@ def test_prefill_kv_requirement_matches_hybrid_cache_planner():
     (planned,) = get_kv_cache_configs(config, layer_configs, [required])
     assert planned.num_blocks > 1
     assert {tensor.size for tensor in planned.kv_cache_tensors} == {required}
+
+
+@pytest.mark.parametrize("active_seqs", [None, 2])
+def test_expert_pool_preserves_full_context_concurrency_and_watermark(active_seqs):
+    config = VllmConfig(
+        model_config=ModelConfig(max_model_len=1024),
+        scheduler_config=SchedulerConfig(
+            max_model_len=1024,
+            is_encoder_decoder=False,
+            max_num_seqs=3,
+            max_num_active_seqs=active_seqs,
+            watermark=0.125,
+        ),
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    spec = new_kv_cache_spec(block_size=16)
+    layer_configs = [{"attn": full_layer(spec)}]
+    groups = get_global_kv_cache_groups(config, layer_configs)
+    (required,) = get_kv_cache_memory_requirements(
+        config, layer_configs, groups, reserve_concurrency=True
+    )
+    (planned,) = get_kv_cache_configs(config, layer_configs, [required])
+    watermark_blocks = int(config.scheduler_config.watermark * planned.num_blocks)
+    needed = (active_seqs or 3) * (1024 // 16)
+    assert planned.num_blocks - watermark_blocks - 1 >= needed
+    assert planned.num_blocks == math.ceil((needed + 1) / (1 - 0.125))
 
 
 @pytest.mark.parametrize(

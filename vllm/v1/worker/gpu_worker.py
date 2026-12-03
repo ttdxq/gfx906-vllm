@@ -115,6 +115,7 @@ from vllm.utils.mem_utils import (
 from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
+from vllm.v1.core.kv_cache_planning import get_kv_cache_block_requirement
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.core.sched.prefill_budget import PREFILL_RUNTIME_HEADROOM
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
@@ -201,6 +202,9 @@ def maybe_rocm_profiling_fallback(profile_result: MemoryProfilingResult) -> int 
 
 if TYPE_CHECKING:
     from vllm.device_allocator.sleep_mode_backend import SleepModeBackend
+    from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+        GGUFMoEExpertCache,
+    )
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
@@ -262,6 +266,7 @@ class Worker(WorkerBase):
             is_driver_worker=is_driver_worker,
         )
         self._external_weight_charges = ExternalWeightCharges()
+        self._mm_ipc_reserved_bytes = 0
 
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
@@ -787,6 +792,30 @@ class Worker(WorkerBase):
         return free_memory
 
     @torch.inference_mode()
+    def sample_prefill_profile(self, tokens: int) -> tuple[int, float]:
+        """Time a warmed forward at the same shape used for the memory probe."""
+        torch.accelerator.synchronize()
+        start = time.perf_counter()
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner._dummy_run(
+                tokens,
+                skip_attn=True,
+                is_profile=True,
+                randomize_inputs=self.randomize_dummy_inputs,
+            )
+        torch.accelerator.synchronize()
+        return self._prefill_probe_workspace, time.perf_counter() - start
+
+    def _reserve_mm_ipc_memory(self, budget: int) -> int:
+        available = reserve_mm_ipc_gpu_memory(
+            budget,
+            self.model_config.multimodal_config,
+            getattr(self.parallel_config, "_api_process_count", 1),
+        )
+        self._mm_ipc_reserved_bytes = budget - available
+        return available
+
+    @torch.inference_mode()
     def determine_available_memory(self, prefill_tokens: int | None = None) -> int:
         """Profiles the peak memory usage of the model to determine how much
         memory can be used for KV cache without OOMs.
@@ -869,11 +898,7 @@ class Worker(WorkerBase):
                 format_gib(kv_cache_memory_bytes),
                 format_gib(available),
             )
-            return reserve_mm_ipc_gpu_memory(
-                kv_cache_memory_bytes,
-                self.model_config.multimodal_config,
-                getattr(self.parallel_config, "_api_process_count", 1),
-            )
+            return self._reserve_mm_ipc_memory(kv_cache_memory_bytes)
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
@@ -940,6 +965,10 @@ class Worker(WorkerBase):
         self.cudagraph_memory_estimate = cudagraph_memory_estimate
 
         runtime_headroom = PREFILL_RUNTIME_HEADROOM if prefill_tokens is not None else 0
+        if prefill_tokens is not None:
+            self._prefill_probe_workspace = max(
+                profile_result.torch_peak_increase, self._gguf_cache_profile_headroom
+            )
         non_kv_memory = (
             profile_result.non_kv_cache_memory
             + cudagraph_memory_estimate
@@ -1035,11 +1064,7 @@ class Worker(WorkerBase):
                 "re-enabling it (the default as of v0.21.0)."
             )
 
-        return reserve_mm_ipc_gpu_memory(
-            int(self.available_kv_cache_memory_bytes),
-            self.model_config.multimodal_config,
-            getattr(self.parallel_config, "_api_process_count", 1),
-        )
+        return self._reserve_mm_ipc_memory(int(self.available_kv_cache_memory_bytes))
 
     def get_kv_connector_handshake_metadata(
         self,
@@ -1310,7 +1335,8 @@ class Worker(WorkerBase):
                 100 * diff / max(cuda_graph_memory_bytes, 1),
             )
 
-        self._reserve_gguf_expert_cache()
+        if not self.cache_config.enable_extensible_kv_cache:
+            self._reserve_gguf_expert_cache()
 
         if (
             self.cache_config.kv_cache_memory_bytes is None
@@ -1429,6 +1455,16 @@ class Worker(WorkerBase):
         if self.cache_config.enable_extensible_kv_cache:
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
+            expert_cache = self._get_auto_gguf_expert_cache()
+            reserved_kv_blocks = (
+                get_kv_cache_block_requirement(
+                    self.vllm_config,
+                    self._kv_cache_config.kv_cache_groups,
+                    reserve_concurrency=True,
+                )
+                if expert_cache is not None
+                else 0
+            )
             # Every rank must size the KV cache identically.
             num_kv_blocks = _min_across_ranks(
                 measure_kv_cache_blocks(
@@ -1437,6 +1473,8 @@ class Worker(WorkerBase):
                     self.device,
                     init_free_memory=self.init_free_memory,
                     requested_memory=int(self.requested_memory),
+                    expert_cache=expert_cache,
+                    reserved_kv_blocks=reserved_kv_blocks,
                 )
             )
 
@@ -1448,16 +1486,32 @@ class Worker(WorkerBase):
 
     def _uses_auto_gguf_expert_cache(self) -> bool:
         from vllm.model_executor.layers.quantization.gguf_moe_staging import (
-            use_gfx906_qwen4exp_decode_defaults,
+            use_gfx906_gguf_expert_cache,
         )
 
         return (
             "VLLM_GGUF_MOE_PREFILL_STAGING_MB" not in os.environ
             and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE", "1") != "0"
-            and use_gfx906_qwen4exp_decode_defaults(self.vllm_config)
-            and not self.model_runner.supports_mm_inputs
+            and use_gfx906_gguf_expert_cache(self.vllm_config)
             and not self.vllm_config.num_speculative_tokens
         )
+
+    def _get_auto_gguf_expert_cache(self) -> "GGUFMoEExpertCache | None":
+        if not self._uses_auto_gguf_expert_cache():
+            return None
+        from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+            _CACHES,
+        )
+
+        cache = _CACHES.get(self.device)
+        if cache is not None and cache.entries:
+            return cache
+        return None
+
+    def get_gguf_expert_cache_demand(self) -> int:
+        """Extra bytes usable by the rank's observed host-backed experts."""
+        cache = self._get_auto_gguf_expert_cache()
+        return cache.extra_memory_demand() if cache is not None else 0
 
     def _reserve_gguf_expert_cache(self) -> None:
         auto_capacity = self._uses_auto_gguf_expert_cache()
@@ -1478,7 +1532,9 @@ class Worker(WorkerBase):
             free = min(free, int(self.requested_memory) - (total - free))
         # The dummy profile skips attention. Preserve the same additional
         # live-cache workspace allowance as automatic prefill admission.
-        extra = max(0, free - headroom - PREFILL_RUNTIME_HEADROOM)
+        extra = max(
+            0, free - headroom - self._mm_ipc_reserved_bytes - PREFILL_RUNTIME_HEADROOM
+        )
         cache.reserve_extra_memory(
             extra, capacity_limit=None if auto_capacity else cache.pool.max_bytes
         )

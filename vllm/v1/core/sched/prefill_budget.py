@@ -16,19 +16,38 @@ _PROFILE_BYTES_PER_TOKEN = 512 * 1024
 def prefill_probe_sizes(
     max_num_batched_tokens: int,
     max_num_seqs: int,
-    free_memory: int,
+    free_memory: int | None = None,
     *,
     reserved_memory: int = 0,
 ) -> list[int]:
     """Try faster chunks first, with enough slots for a full decode batch."""
-    free_memory -= reserved_memory
     minimum = min(max_num_batched_tokens, max(max_num_seqs, 256))
-    candidates = {max_num_batched_tokens, 2048, 768, minimum}
-    if max_num_batched_tokens > 4096:
-        candidates.add(4096)
+    candidates = {max_num_batched_tokens, 12288, 8192, 4096, 2048, 768, minimum}
     return [
         tokens
         for tokens in sorted(candidates, reverse=True)
         if minimum <= tokens <= max_num_batched_tokens
-        and _PROFILE_FIXED_BYTES + tokens * _PROFILE_BYTES_PER_TOKEN <= free_memory
+        and (
+            free_memory is None
+            or _PROFILE_FIXED_BYTES + tokens * _PROFILE_BYTES_PER_TOKEN
+            <= free_memory - reserved_memory
+        )
     ]
+
+
+def next_prefill_probe(
+    tokens: int, candidates: list[int], margins: list[int], workspaces: list[int]
+) -> int | None:
+    """Project one step up from a measured peak, within every rank's KV margin."""
+    limit = min(
+        tokens + tokens * max(0, margin) // max(1, workspace)
+        for margin, workspace in zip(margins, workspaces, strict=True)
+    )
+    return next(
+        (
+            size
+            for size in sorted(candidates)
+            if tokens < size <= min(2 * tokens, limit)
+        ),
+        None,
+    )

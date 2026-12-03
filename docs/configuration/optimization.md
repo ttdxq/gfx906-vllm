@@ -97,6 +97,12 @@ This policy has two benefits:
 
 ### Performance Tuning with Chunked Prefill
 
+On gfx906, supported local generation workloads choose a scheduling budget at
+startup when both `--max-num-batched-tokens` and `--max-num-scheduled-tokens`
+are omitted. The engine measures workspaces on every rank, compares warmed
+forward throughput for candidates up to 16,384 tokens, and reserves room for
+the KV cache and runtime attention. The startup log reports the selected budget.
+
 You can tune the performance by adjusting `max_num_batched_tokens`:
 
 - Smaller values (e.g., 2048) achieve better ITL because there are fewer prefills slowing down decodes.
