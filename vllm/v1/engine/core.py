@@ -594,9 +594,10 @@ class EngineCore:
                 logger.info(
                     "Auto prefill warmed %d tokens at %.1f tokens/s", tokens, rate
                 )
-                if rate <= best_rate:
-                    break
-                best_tokens, best_rate = tokens, rate
+                # Kernel dispatch and padding can make throughput nonmonotonic.
+                # Keep the best rate while the next candidate fits every rank.
+                if rate > best_rate:
+                    best_tokens, best_rate = tokens, rate
                 larger = next_prefill_probe(tokens, sizes, margins, list(peaks))
                 if larger is None:
                     break

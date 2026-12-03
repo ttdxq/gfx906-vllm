@@ -99,9 +99,11 @@ This policy has two benefits:
 
 On gfx906, supported local generation workloads choose a scheduling budget at
 startup when both `--max-num-batched-tokens` and `--max-num-scheduled-tokens`
-are omitted. The engine measures workspaces on every rank, compares warmed
-forward throughput for candidates up to 16,384 tokens, and reserves room for
-the KV cache and runtime attention. The startup log reports the selected budget.
+are omitted. The engine uses reproducible token samples to exercise expert
+routing and measures workspaces on every rank. It compares warmed forward
+throughput for candidates up to 16,384 tokens, continuing through throughput
+dips while the measured budget leaves room for the KV cache and runtime
+attention. The startup log reports the selected budget.
 
 You can tune the performance by adjusting `max_num_batched_tokens`:
 

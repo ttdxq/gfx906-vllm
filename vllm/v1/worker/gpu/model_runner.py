@@ -2007,7 +2007,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # so MoE memory is measured and MoE kernels are exercised.
                 is_padding=not is_profile,
             )
-            if randomize_inputs:
+            if is_profile and self.scheduler_config.auto_prefill_chunk_size:
+                # Exercise expert routing with reproducible tokens on every rank.
+                generator = torch.Generator(device="cpu")
+                generator.manual_seed(self.model_config.seed)
+                token_ids = torch.randint(
+                    self.vocab_size,
+                    input_batch.input_ids.shape,
+                    dtype=input_batch.input_ids.dtype,
+                    device="cpu",
+                    generator=generator,
+                )
+                input_batch.input_ids.copy_(token_ids)
+                randomize_inputs = True
+            elif randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
                 input_batch.input_ids.random_(0, self.vocab_size)
             if self.pcp_manager is not None:
