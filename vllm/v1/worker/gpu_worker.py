@@ -149,7 +149,11 @@ from vllm.v1.worker.workspace import init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
-from .gpu.warmup import run_kv_cache_sizing_warmup, warmup_kernels
+from .gpu.warmup import (
+    run_kv_cache_sizing_warmup,
+    run_mixed_prefill_decode_warmup,
+    warmup_kernels,
+)
 from .utils import request_memory
 
 logger = init_logger(__name__)
@@ -1523,6 +1527,44 @@ class Worker(WorkerBase):
 
         cache = _CACHES.get(self.device)
         headroom = getattr(self, "_gguf_cache_profile_headroom", None)
+        runtime_reserve = self._mm_ipc_reserved_bytes + PREFILL_RUNTIME_HEADROOM
+        if auto_capacity:
+            # A PP rank may have no host-backed experts but must participate
+            # in the same forward as the ranks growing their pools.
+            demand = cache is not None and cache.extra_memory_demand() > 0
+            if not all_reduce_int(
+                get_world_group().cpu_group, int(demand), ReduceOp.MAX
+            ):
+                return
+            if not _min_across_ranks(int(headroom is not None)):
+                return
+            assert headroom is not None
+            with memory_profiling(self.init_snapshot) as profile:
+                spare = profile.before_profile.free_memory - headroom - runtime_reserve
+                if _min_across_ranks(spare) <= 0:
+                    return
+                warmed = run_mixed_prefill_decode_warmup(
+                    self.model_runner,
+                    self.execute_model,
+                    self.sample_tokens,
+                    self.scheduler_config.max_num_scheduled_tokens
+                    or self.scheduler_config.max_num_batched_tokens,
+                    prefill_only_fallback=True,
+                )
+                reserved_peak = torch.cuda.max_memory_reserved(self.device)
+            if not warmed:
+                return
+            # The allocation peak misses segments acquired by the
+            # allocator while serving with the KV cache already live.
+            headroom = max(
+                headroom,
+                profile.transient_peak_headroom,
+                reserved_peak - profile.after_profile.torch_memory,
+            )
+            logger.info(
+                "Measured %s GiB of prefill workspace before expert cache growth",
+                format_gib(headroom),
+            )
         if cache is None or not cache.entries or headroom is None:
             return
         torch.cuda.synchronize(self.device)
@@ -1530,11 +1572,8 @@ class Worker(WorkerBase):
         free, total = torch.cuda.mem_get_info(self.device)
         if self.cache_config.kv_cache_memory_bytes is None:
             free = min(free, int(self.requested_memory) - (total - free))
-        # The dummy profile skips attention. Preserve the same additional
-        # live-cache workspace allowance as automatic prefill admission.
-        extra = max(
-            0, free - headroom - self._mm_ipc_reserved_bytes - PREFILL_RUNTIME_HEADROOM
-        )
+        # Keep additional space for long-context attention and multimodal IPC.
+        extra = max(0, free - headroom - runtime_reserve)
         cache.reserve_extra_memory(
             extra, capacity_limit=None if auto_capacity else cache.pool.max_bytes
         )

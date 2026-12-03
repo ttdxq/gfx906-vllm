@@ -100,6 +100,8 @@ per-rank free memory after reserving KV and measured execution workspaces.
 Automatic KV sizing keeps room for the configured context and concurrency
 before assigning excess memory to the expert pool. A fixed KV reservation
 keeps its specified budget.
+For static KV, startup measures a prefill step with the KV cache in place
+and accounts for allocator reservation growth before expanding the pool.
 An explicit `VLLM_GGUF_MOE_PREFILL_STAGING_MB` fixes the capacity and disables
 automatic growth. The cache uses actual packed expert sizes and route frequencies
 to distribute space across layers, changing partitions only when predicted
