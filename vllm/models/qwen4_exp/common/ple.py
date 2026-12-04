@@ -13,6 +13,16 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 
 
+def ple_table_rows(config, inferred_rows: int) -> int:
+    rows = getattr(config, "ple_gguf_table_rows", inferred_rows)
+    if not getattr(config, "ple_head_vocab_sizes", None) and rows != inferred_rows:
+        raise ValueError(
+            f"GGUF PLE table has {rows} rows but the legacy layout requires "
+            f"{inferred_rows}. Export per-head vocabulary sizes and offsets."
+        )
+    return rows
+
+
 @dataclass(frozen=True, slots=True)
 class PLEShardOverlap:
     """Source and destination slices for one checkpoint embedding shard."""

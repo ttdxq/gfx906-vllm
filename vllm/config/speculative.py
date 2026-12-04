@@ -1080,6 +1080,8 @@ class SpeculativeConfig:
                 "mtp_num_hidden_layers",
                 getattr(text_config, "num_nextn_predict_layers", None),
             )
+            if n_predict == 0:
+                raise ValueError("The Qwen4Exp checkpoint contains no MTP blocks")
             share_mtp_indices = getattr(
                 text_config, "index_share_for_mtp_iteration", False
             )

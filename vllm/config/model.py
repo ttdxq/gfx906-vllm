@@ -708,6 +708,8 @@ class ModelConfig:
         tokenizer_path = qwen4exp_gguf_tokenizer_path(self.model)
         if tokenizer_path is not None:
             self.tokenizer = tokenizer_path
+            if self.hf_config_path is None:
+                self.hf_config_path = tokenizer_path
             logger.info("Using qwen4exp GGUF metadata tokenizer: %s", self.tokenizer)
 
     def __post_init__(

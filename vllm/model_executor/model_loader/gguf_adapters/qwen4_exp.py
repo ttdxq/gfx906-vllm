@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen4Exp GGUF weights adapter.
-
-Hybrid GDN/full-attention MoE checkpoints ("Qwen3.8 Flash Next").  The
-GGUF architecture has no gguf-py tensor-name table, so the map is built
-explicitly from the config. The PLE n-gram table stays quantized and
-supports host storage with selected-row dequantization.
-"""
+"""Weight mappings for split and fused Qwen4Exp GGUF projections."""
 
 from __future__ import annotations
 
@@ -23,6 +17,8 @@ from .base import BaseGGUFWeightsAdapter, get_mmproj_file
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    from transformers import Qwen4ExpTextConfig
+
     from vllm.config import ModelConfig
 
 _QWEN4_EXP_MODEL_TYPES = ("qwen4_exp", "qwen4_exp_text")
@@ -34,6 +30,50 @@ _HC_PROJ_SUFFIXES = (
     ".input_mix_weight_up",
     ".block_inject_weight",
 )
+
+_FUSED_PROJECTIONS = {
+    "attn_qkv_gate": ("in_proj_qkv", "in_proj_z"),
+    "ssm_beta_alpha": ("in_proj_b", "in_proj_a"),
+    "input_mix_weight_down_inject": ("input_mix_weight_down", "block_inject_weight"),
+}
+
+
+def _split_fused_projections(
+    weights: Generator[tuple[str, torch.Tensor], None, None],
+    text_config: Qwen4ExpTextConfig,
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    for name, weight in weights:
+        stem, _, suffix = name.rpartition(".")
+        prefix, _, projection = stem.rpartition(".")
+        parts = _FUSED_PROJECTIONS.get(projection)
+        if parts is None:
+            yield name, weight
+            continue
+        if suffix == "qweight_type":
+            for part in parts:
+                yield f"{prefix}.{part}.{suffix}", weight
+            continue
+
+        # Each packed row contains complete blocks along the input dimension.
+        if projection == "attn_qkv_gate":
+            value_width = (
+                text_config.linear_num_value_heads * text_config.linear_value_head_dim
+            )
+            key_width = (
+                text_config.linear_num_key_heads * text_config.linear_key_head_dim
+            )
+            rows = (2 * key_width + value_width, value_width)
+        elif projection == "ssm_beta_alpha":
+            rows = (text_config.linear_num_value_heads,) * 2
+        else:
+            rows = (text_config.hc_lowrank, text_config.hc_count)
+        if weight.ndim != 2 or weight.shape[0] != sum(rows):
+            raise ValueError(
+                f"Qwen4Exp GGUF projection {name} needs {sum(rows)} rows, "
+                f"got shape {tuple(weight.shape)}"
+            )
+        for part, tensor in zip(parts, weight.split(rows, dim=0), strict=True):
+            yield f"{prefix}.{part}.{suffix}", tensor
 
 
 def _dequantize_hc_projection(name: str) -> bool:
@@ -96,10 +136,16 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
         # injection join the stacked checkpoint name the model expects.
         hc_maps = {
             "hc_attn_down.weight": "attn_hyper_connection.input_mix_weight_down.weight",
+            "hc_attn_down_inject.weight": (
+                "attn_hyper_connection.input_mix_weight_down_inject.weight"
+            ),
             "hc_attn_up.weight": "attn_hyper_connection.input_mix_weight_up.weight",
             "hc_attn_inject.weight": "attn_hyper_connection.block_inject_weight.weight",
             "hc_attn_norm.weight": "attn_hyper_connection.hc_norm.weight",
             "hc_ffn_down.weight": "mlp_hyper_connection.input_mix_weight_down.weight",
+            "hc_ffn_down_inject.weight": (
+                "mlp_hyper_connection.input_mix_weight_down_inject.weight"
+            ),
             "hc_ffn_up.weight": "mlp_hyper_connection.input_mix_weight_up.weight",
             "hc_ffn_inject.weight": "mlp_hyper_connection.block_inject_weight.weight",
             "hc_ffn_norm.weight": "mlp_hyper_connection.hc_norm.weight",
@@ -117,9 +163,11 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
         # Gated-delta-net blocks (the majority of layers).
         linear_attn_maps = {
             "attn_qkv.weight": "linear_attn.in_proj_qkv.weight",
+            "attn_qkv_gate.weight": "linear_attn.attn_qkv_gate.weight",
             "attn_gate.weight": "linear_attn.in_proj_z.weight",
             "ssm_beta.weight": "linear_attn.in_proj_b.weight",
             "ssm_alpha.weight": "linear_attn.in_proj_a.weight",
+            "ssm_beta_alpha.weight": "linear_attn.ssm_beta_alpha.weight",
             # GGUF stores -exp(A_log); transform_weights restores the log.
             "ssm_a": "linear_attn.A_log",
             "ssm_dt.bias": "linear_attn.dt_bias",
@@ -172,6 +220,19 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
             }
             name_map.update(self._vision_name_map(model_config))
         return name_map
+
+    def transform_weight_types(self, weight_types: dict[str, str]) -> dict[str, str]:
+        transformed: dict[str, str] = {}
+        for name, weight_type in weight_types.items():
+            stem = name.removesuffix(".weight")
+            prefix, _, projection = stem.rpartition(".")
+            parts = _FUSED_PROJECTIONS.get(projection)
+            names = [f"{prefix}.{part}.weight" for part in parts] if parts else [name]
+            for target in names:
+                if target in transformed:
+                    raise ValueError(f"Multiple Qwen4Exp GGUF weights map to {target}")
+                transformed[target] = weight_type
+        return transformed
 
     def _vision_name_map(self, model_config: ModelConfig) -> dict[str, str]:
         vision = model_config.hf_config.vision_config
@@ -242,7 +303,6 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
         index_parts: dict[str, dict[str, tuple[torch.Tensor, bool]]] = {}
         hc_qtypes: dict[str, torch.Tensor] = {}
         gdn_out_qtypes: dict[str, int] = {}
-        ple_buffers: list[tuple[str, torch.Tensor]] = []
         text_config = model_config.hf_config.get_text_config()
         key_heads = text_config.linear_num_key_heads
         value_heads = text_config.linear_num_value_heads
@@ -260,30 +320,7 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
                 .contiguous()
             )
 
-        if getattr(model_config, "architecture", None) != "Qwen4ExpMTP":
-            for layer_id in text_config.ple_layer_ids:
-                ple_prefix = f"model.layers.{int(layer_id) - 1}.ple.ple_embedding"
-                if model_config.architecture == "Qwen4ExpForConditionalGeneration":
-                    ple_prefix = ple_prefix.replace(
-                        "model.", "model.language_model.", 1
-                    )
-                for config_name, buffer_name in {
-                    "ple_layer_multipliers": "layer_multipliers",
-                    "ple_head_offsets": "ngram_heads_offsets",
-                    "ple_head_vocab_sizes": "ngram_heads_vocab_sizes",
-                }.items():
-                    values = getattr(text_config, config_name, None)
-                    if values:
-                        ple_buffers.append(
-                            (
-                                f"{ple_prefix}.{buffer_name}",
-                                torch.tensor(values, dtype=torch.int64),
-                            )
-                        )
-        for name, weight in weights:
-            if ple_buffers and not name.endswith("qweight_type"):
-                yield from ple_buffers
-                ple_buffers.clear()
+        for name, weight in _split_fused_projections(weights, text_config):
             if value_heads_per_key > 1:
                 if name.endswith(".linear_attn.out_proj.qweight_type"):
                     stem = name.removesuffix(".qweight_type")
@@ -414,7 +451,6 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
                 # its weight as a flat vector.
                 weight = weight.view(1, -1)
             yield name, weight
-        yield from ple_buffers
         for stem, parts in index_parts.items():
             if "q" not in parts or "k" not in parts:
                 missing = "q_proj" if "q" not in parts else "k_proj"
@@ -451,6 +487,8 @@ class Qwen4ExpMTPGGUFAdapter(Qwen4ExpGGUFAdapter):
     @staticmethod
     def build_name_map_for_text_config(text_config) -> dict[str, str]:
         num_mtp_layers = getattr(text_config, "mtp_num_hidden_layers", 1)
+        if not num_mtp_layers:
+            raise ValueError("The GGUF checkpoint contains no Qwen4Exp MTP blocks")
         first_mtp_block = text_config.num_hidden_layers
         name_map = {
             "token_embd.weight": "model.embed_tokens.weight",
@@ -511,6 +549,9 @@ class Qwen4ExpMTPGGUFAdapter(Qwen4ExpGGUFAdapter):
                     f"{gguf_prefix}.hc_attn_down.weight": (
                         f"{hf_prefix}.attn_hyper_connection.input_mix_weight_down.weight"
                     ),
+                    f"{gguf_prefix}.hc_attn_down_inject.weight": (
+                        f"{hf_prefix}.attn_hyper_connection.input_mix_weight_down_inject.weight"
+                    ),
                     f"{gguf_prefix}.hc_attn_up.weight": (
                         f"{hf_prefix}.attn_hyper_connection.input_mix_weight_up.weight"
                     ),
@@ -522,6 +563,9 @@ class Qwen4ExpMTPGGUFAdapter(Qwen4ExpGGUFAdapter):
                     ),
                     f"{gguf_prefix}.hc_ffn_down.weight": (
                         f"{hf_prefix}.mlp_hyper_connection.input_mix_weight_down.weight"
+                    ),
+                    f"{gguf_prefix}.hc_ffn_down_inject.weight": (
+                        f"{hf_prefix}.mlp_hyper_connection.input_mix_weight_down_inject.weight"
                     ),
                     f"{gguf_prefix}.hc_ffn_up.weight": (
                         f"{hf_prefix}.mlp_hyper_connection.input_mix_weight_up.weight"

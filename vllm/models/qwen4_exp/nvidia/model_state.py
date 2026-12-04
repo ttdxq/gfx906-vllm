@@ -41,7 +41,9 @@ class Qwen4ExpModelState(MambaHybridModelState):
         self.ngram_context_len = int(config.ngram_size) - 1
         if self.ngram_context_len <= 0:
             raise ValueError("N-gram embedding requires context length >= 1.")
-        self.ngram_eos_token_id = int(config.eos_token_id)
+        self.ngram_eos_token_id = int(
+            getattr(config, "ple_eos_token_id", config.eos_token_id)
+        )
         # PLE runs inside captured regions, so these buffers keep a fixed shape
         # and address as the active request count changes between replays.
         self.ngram_context = torch.full(

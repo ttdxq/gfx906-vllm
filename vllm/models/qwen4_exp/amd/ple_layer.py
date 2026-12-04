@@ -47,6 +47,7 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLEPinnedHostEmbedding,
 )
 from ..common.ops.ple import ple_conv, ple_gate, ple_ngram_ids
+from ..common.ple import ple_table_rows
 
 logger = init_logger(__name__)
 
@@ -212,13 +213,17 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 f"{embedding_dim} % {self.ngram_heads} != 0"
             )
         self.head_dim = embedding_dim // self.ngram_heads
-        self.eos_token_id = int(config.eos_token_id)
+        self.eos_token_id = int(
+            getattr(config, "ple_eos_token_id", config.eos_token_id)
+        )
         self.unigram_vocab_size = int(config.vocab_size)
         self.split_ngram_parts = int(getattr(config, "split_ngram_parts", 512))
         if self.split_ngram_parts <= 0:
             raise ValueError("split_ngram_parts must be positive")
 
-        multipliers = self._make_layer_multipliers(
+        multipliers = getattr(
+            config, "ple_layer_multipliers", None
+        ) or self._make_layer_multipliers(
             ngram_size=self.ngram_size,
             unigram_vocab_size=self.unigram_vocab_size,
             seed=int(getattr(config, "seed", 1234)),
@@ -230,11 +235,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             persistent=True,
         )
 
-        sizes, offsets, total_vocab_size = self._make_vocab_layout(
-            ngram_vocab_size_base=int(config.ngram_vocab_size_base),
-            ngram_heads=self.ngram_heads,
-            ple_dense_layer_id=ple_dense_layer_id,
-        )
+        sizes = getattr(config, "ple_head_vocab_sizes", None)
+        if sizes:
+            offsets = config.ple_head_offsets
+            total_vocab_size = offsets[-1] + sizes[-1]
+        else:
+            sizes, offsets, total_vocab_size = self._make_vocab_layout(
+                ngram_vocab_size_base=int(config.ngram_vocab_size_base),
+                ngram_heads=self.ngram_heads,
+                ple_dense_layer_id=ple_dense_layer_id,
+            )
         self.register_buffer(
             "ngram_heads_vocab_sizes",
             torch.tensor(sizes, dtype=torch.long),
@@ -246,7 +256,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             persistent=True,
         )
         divisor = int(config.make_ngram_vocab_size_divisible_by)
-        padded_vocab_size = round_up(total_vocab_size, divisor)
+        padded_vocab_size = ple_table_rows(config, round_up(total_vocab_size, divisor))
         if params_dtype is None:
             params_dtype = torch.get_default_dtype()
         embedding_prefix = f"{prefix}.ngram_embedding"
