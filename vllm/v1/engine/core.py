@@ -600,25 +600,73 @@ class EngineCore:
             sizes = prefill_probe_sizes(
                 scheduler.max_num_batched_tokens, scheduler.max_num_seqs
             )
-            best_tokens, best_rate = tokens, 0.0
-            while True:
-                samples = self.collective_rpc("sample_prefill_profile", args=(tokens,))
-                peaks, seconds = zip(*samples, strict=True)
+            first_tokens = tokens
+            expert_kv = None
+            if (
+                config.model_config.quantization == "gguf"
+                and config.offload_config.uva.cpu_offload_gb > 0
+                and any(self.collective_rpc("get_gguf_expert_cache_demand"))
+            ):
+                expert_kv = (
+                    required
+                    if fixed_kv_after_mm is not None
+                    else get_kv_cache_memory_requirements(
+                        config, layer_configs, kv_cache_groups, reserve_concurrency=True
+                    )
+                )
+
+            def sample(tokens: int, memory: list[int]) -> tuple[list[int], float]:
+                expert_margins = (
+                    None
+                    if expert_kv is None
+                    else [
+                        free - need
+                        for free, need in zip(memory, expert_kv, strict=True)
+                    ]
+                )
+                samples = self.collective_rpc(
+                    "sample_prefill_profile", args=(tokens, expert_margins)
+                )
+                peaks, seconds, coverages = zip(*samples, strict=True)
                 rate = tokens / max(seconds)
                 logger.info(
                     "Auto prefill warmed %d tokens at %.1f tokens/s", tokens, rate
                 )
+                coverage = min((c for c in coverages if c is not None), default=0.0)
+                # Favor covering host reads when prefill throughput is close.
+                # Use the most constrained rank that actually offloads experts.
+                score = rate * (1 + coverage)
+                if expert_margins is not None:
+                    logger.info(
+                        "Auto prefill with %d tokens can cover %.1f%% of "
+                        "sampled host expert reads (score %.1f)",
+                        tokens,
+                        100 * coverage,
+                        score,
+                    )
+                return list(peaks), score
+
+            best_tokens, best_score = tokens, 0.0
+            while True:
+                peaks, score = sample(tokens, available)
                 # Kernel dispatch and padding can make throughput nonmonotonic.
-                # Keep the best rate while the next candidate fits every rank.
-                if rate > best_rate:
-                    best_tokens, best_rate = tokens, rate
-                larger = next_prefill_probe(tokens, sizes, margins, list(peaks))
+                if score > best_score:
+                    best_tokens, best_score = tokens, score
+                larger = next_prefill_probe(tokens, sizes, margins, peaks)
                 if larger is None:
                     break
                 tokens = larger
                 available, margins = profile(tokens)
                 if min(margins) < 0:
                     break
+            if expert_kv is not None:
+                # A smaller chunk may leave a larger expert pool.
+                smaller = next((size for size in sizes if size < first_tokens), None)
+                if smaller is not None:
+                    tokens = smaller
+                    available, margins = profile(tokens)
+                    if min(margins) >= 0 and sample(tokens, available)[1] > best_score:
+                        best_tokens = tokens
             if tokens != best_tokens:
                 # A larger probe can retain workspace. Recheck the winner
                 # with the current allocator state before committing KV.

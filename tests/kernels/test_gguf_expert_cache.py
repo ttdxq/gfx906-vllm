@@ -373,6 +373,7 @@ def test_only_host_projection_uses_expert_pool(host_index):
 def test_expert_cache_prefers_saved_bytes_to_hit_count():
     from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
         _allocate_slots,
+        estimate_saved_read_fraction,
     )
 
     # One large expert saves 1.5 units of host reads per step. The three
@@ -380,6 +381,7 @@ def test_expert_cache_prefers_saved_bytes_to_hit_count():
     rates = [[0.28, 0.27, 0.25], [0.50]]
     assert _allocate_slots(rates, [1, 3], 3, [3, 0], 32) == [0, 1]
     assert _allocate_slots(rates, [1, 3], 3, [3, 0], 1) == [3, 0]
+    assert estimate_saved_read_fraction(rates, [1, 3], 3) == pytest.approx(1.5 / 2.3)
 
 
 @torch.inference_mode()

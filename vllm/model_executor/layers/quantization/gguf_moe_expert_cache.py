@@ -52,9 +52,9 @@ def _allocate_slots(
     pair_bytes: list[int],
     budget: int,
     current: list[int],
-    horizon: int,
+    horizon: int | None,
 ) -> list[int]:
-    """Repartition only when predicted saved reads pay for displaced residents."""
+    """Maximize saved reads, charging for relocation over a refresh horizon."""
     ordered = [sorted(values, reverse=True) for values in rates]
     best = current
     best_gain = 0.0
@@ -80,19 +80,38 @@ def _allocate_slots(
                 score = -ordered[i][n] * (pair_bytes[i] if absolute_bytes else 1)
                 heapq.heappush(queue, (score, i, n))
         gain = sum(
-            (sum(values[:new]) - sum(values[:old])) * size * horizon
+            (sum(values[:new]) - sum(values[:old]))
+            * size
+            * (horizon if horizon is not None else 1)
             for values, new, old, size in zip(ordered, candidate, current, pair_bytes)
         )
-        old_offset = new_offset = moved_bytes = 0
-        for old, new, size in zip(current, candidate, pair_bytes):
-            if old != new or old_offset != new_offset:
-                moved_bytes += new * size
-            old_offset += old * size
-            new_offset += new * size
-        net_gain = gain - moved_bytes
+        net_gain = gain
+        if horizon is not None:
+            old_offset = new_offset = moved_bytes = 0
+            for old, new, size in zip(current, candidate, pair_bytes):
+                if old != new or old_offset != new_offset:
+                    moved_bytes += new * size
+                old_offset += old * size
+                new_offset += new * size
+            net_gain -= moved_bytes
         if net_gain > best_gain:
             best, best_gain = candidate, net_gain
     return best
+
+
+def estimate_saved_read_fraction(
+    rates: list[list[float]], pair_bytes: list[int], capacity: int
+) -> float | None:
+    """Estimate the share of packed host reads that this capacity can cover."""
+    total = sum(sum(values) * size for values, size in zip(rates, pair_bytes))
+    if total <= 0:
+        return None
+    slots = _allocate_slots(rates, pair_bytes, capacity, [0] * len(rates), None)
+    saved = sum(
+        sum(heapq.nlargest(count, values)) * size
+        for values, size, count in zip(rates, pair_bytes, slots)
+    )
+    return min(1.0, saved / total)
 
 
 @triton.jit

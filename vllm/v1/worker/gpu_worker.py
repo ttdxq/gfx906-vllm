@@ -275,6 +275,8 @@ class Worker(WorkerBase):
         self._external_weight_charges = ExternalWeightCharges()
         self._mm_ipc_reserved_bytes = 0
         self._prefill_probe_activation_peaks: dict[int, int] = {}
+        self._prefill_probe_fragmentation = 0
+        self._prefill_probe_routes: tuple[list[list[float]], list[int]] | None = None
 
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
@@ -800,7 +802,9 @@ class Worker(WorkerBase):
         return free_memory
 
     @torch.inference_mode()
-    def sample_prefill_profile(self, tokens: int) -> tuple[int, float]:
+    def sample_prefill_profile(
+        self, tokens: int, expert_margins: list[int] | None
+    ) -> tuple[int, float, float | None]:
         """Time a warmed forward at the same shape used for the memory probe."""
         torch.accelerator.synchronize()
         start = time.perf_counter()
@@ -812,7 +816,31 @@ class Worker(WorkerBase):
                 randomize_inputs=self.randomize_dummy_inputs,
             )
         torch.accelerator.synchronize()
-        return self._prefill_probe_workspace, time.perf_counter() - start
+        seconds = time.perf_counter() - start
+        coverage = None
+        cache = (
+            self._get_auto_gguf_expert_cache() if expert_margins is not None else None
+        )
+        if cache is not None and cache.pool.max_bytes > 0:
+            from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+                _cache_growth_target,
+                estimate_saved_read_fraction,
+            )
+
+            assert expert_margins is not None
+            if self._prefill_probe_routes is None:
+                self._prefill_probe_routes = cache.sample_routes()
+            rates, pair_bytes = self._prefill_probe_routes
+            staging = cache.pool.buffer
+            current = staging.numel() if staging is not None else 0
+            spare = max(
+                0, expert_margins[self.rank] - self._prefill_probe_fragmentation
+            )
+            capacity = _cache_growth_target(
+                current, current + cache.extra_memory_demand(), spare, current + spare
+            )
+            coverage = estimate_saved_read_fraction(rates, pair_bytes, capacity)
+        return self._prefill_probe_workspace, seconds, coverage
 
     def _reserve_mm_ipc_memory(self, budget: int) -> int:
         available = reserve_mm_ipc_gpu_memory(
@@ -926,6 +954,7 @@ class Worker(WorkerBase):
             set_current_vllm_config(self.vllm_config),
         ):
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            reserved_peak = torch.accelerator.max_memory_reserved(self.device)
 
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
@@ -976,6 +1005,12 @@ class Worker(WorkerBase):
         if prefill_tokens is not None:
             self._prefill_probe_workspace = max(
                 profile_result.torch_peak_increase, self._gguf_cache_profile_headroom
+            )
+            self._prefill_probe_fragmentation = max(
+                0,
+                reserved_peak
+                - profile_result.after_profile.torch_memory
+                - self._gguf_cache_profile_headroom,
             )
             if self.cache_config.enable_extensible_kv_cache:
                 self._prefill_probe_activation_peaks[prefill_tokens] = (
@@ -1124,6 +1159,7 @@ class Worker(WorkerBase):
     @instrument(span_name="Allocate KV cache")
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
+        self._prefill_probe_routes = None
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
