@@ -194,7 +194,7 @@ def _invalidate_staging_prefix(
     tl.store(pointers2 + experts, base2 + experts.to(tl.int64) * BYTES2, lost)
 
 
-@triton.jit(do_not_specialize=["SLOTS", "REUSE"])
+@triton.jit(do_not_specialize=["SLOTS", "PAIR_BYTES", "REUSE"])
 def _plan_cache_update(
     selected,
     resident,
@@ -204,7 +204,7 @@ def _plan_cache_update(
     pending,
     stats,
     SLOTS,
-    PAIR_BYTES: tl.constexpr,
+    PAIR_BYTES,
     REUSE,
     BLOCK: tl.constexpr,
 ):

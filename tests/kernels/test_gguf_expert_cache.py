@@ -385,6 +385,42 @@ def test_expert_cache_prefers_saved_bytes_to_hit_count():
 
 
 @torch.inference_mode()
+def test_expert_cache_refresh_reuses_plan_across_packed_sizes():
+    """Changing packed expert size must not compile another refresh plan."""
+    from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+        _plan_cache_update,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    selected = torch.arange(2, device=device, dtype=torch.int64)
+    resident = torch.ones(2, device=device, dtype=torch.bool)
+    slot_experts = torch.empty(2, device=device, dtype=torch.int32)
+    old_slots = torch.full((2,), -1, device=device, dtype=torch.int32)
+    new_slots = torch.empty_like(old_slots)
+    pending = torch.empty(5, device=device, dtype=torch.int32)
+    stats = torch.zeros(4, device=device, dtype=torch.int64)
+    kernels = []
+    for pair_bytes in (64, 96):
+        kernels.append(
+            _plan_cache_update[(1,)](
+                selected,
+                resident,
+                slot_experts,
+                old_slots,
+                new_slots,
+                pending,
+                stats,
+                SLOTS=2,
+                PAIR_BYTES=pair_bytes,
+                REUSE=False,
+                BLOCK=2,
+            )
+        )
+    assert kernels[0] is kernels[1]
+    assert stats[3].item() == 2 * (64 + 96)
+
+
+@torch.inference_mode()
 def test_expert_cache_spreads_refresh_and_invalidates_pending_pointers():
     """Read weights through host pointers until each layer's refresh completes."""
     device = torch.device("cuda", torch.cuda.current_device())
