@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 from torch import nn
 
+from vllm.config.multimodal import MultiModalConfig
 from vllm.model_executor.models import qwen3_5
 from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5ForConditionalGeneration,
@@ -17,7 +18,7 @@ from vllm.model_executor.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from vllm.model_executor.models.utils import PPMissingLayer
 
 
-class _MultiModalConfig:
+class _MultiModalConfig(MultiModalConfig):
     def __init__(
         self,
         *,
@@ -26,19 +27,15 @@ class _MultiModalConfig:
         video_limit: int = 1,
         video_pruning_rate: float | None = 0.75,
     ) -> None:
-        self.language_model_only = language_model_only
-        self.limit_per_prompt = {
-            "image": SimpleNamespace(count=image_limit),
-            "video": SimpleNamespace(count=video_limit),
-        }
-        self.video_pruning_rate = video_pruning_rate
-        self.mm_encoder_tp_mode = "weights"
-
-    def get_limit_per_prompt(self, modality: str) -> int:
-        return self.limit_per_prompt[modality].count
-
-    def is_multimodal_pruning_enabled(self) -> bool:
-        return bool(self.video_pruning_rate and self.video_pruning_rate > 0)
+        super().__init__(
+            language_model_only=language_model_only,
+            limit_per_prompt={
+                "image": {"count": image_limit},
+                "video": {"count": video_limit},
+            },
+            video_pruning_rate=video_pruning_rate,
+            mm_device_do_normalize=False,
+        )
 
 
 class _DummyVision(nn.Module):

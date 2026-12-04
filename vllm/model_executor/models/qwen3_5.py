@@ -132,7 +132,6 @@ from .utils import (
     maybe_prefix,
     spec_decode_needs_target_embed,
 )
-
 logger = init_logger(__name__)
 
 
@@ -1140,10 +1139,10 @@ class Qwen3_5Model(Qwen3NextModel):
         if force_split_ba:
             has_split_ba = True
             has_fused_ba = False
-        use_split_gdn_proj = has_split_qkv
 
         _append_qwen35_load_debug(
-            f"MODE force_split={force_split} has_split_qkv={has_split_qkv} has_split_ba={has_split_ba} has_fused_ba={has_fused_ba}"
+            f"MODE force_split={force_split} has_split_qkv={has_split_qkv} "
+            f"has_split_ba={has_split_ba} has_fused_ba={has_fused_ba}"
         )
 
         if has_fused_ba and not has_split_ba and not force_split:
@@ -1882,12 +1881,12 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
         self.use_data_parallel = (
             enable_multimodal and multimodal_config.mm_encoder_tp_mode == "data"
         )
-        self.is_multimodal_pruning_enabled = (
-            enable_multimodal and multimodal_config.is_multimodal_pruning_enabled()
-        )
-        self.video_pruning_rate = (
-            multimodal_config.video_pruning_rate if enable_multimodal else None
-        )
+        if enable_multimodal:
+            self._init_video_pruning(multimodal_config)
+        else:
+            self.is_multimodal_pruning_enabled = False
+            self.video_pruning_method = None
+            self.video_pruning_rate = None
 
         if self.is_multimodal_pruning_enabled:
             self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
@@ -2154,12 +2153,12 @@ class Qwen3_5MoeForConditionalGeneration(
         self.use_data_parallel = (
             enable_multimodal and multimodal_config.mm_encoder_tp_mode == "data"
         )
-        self.is_multimodal_pruning_enabled = (
-            enable_multimodal and multimodal_config.is_multimodal_pruning_enabled()
-        )
-        self.video_pruning_rate = (
-            multimodal_config.video_pruning_rate if enable_multimodal else None
-        )
+        if enable_multimodal:
+            self._init_video_pruning(multimodal_config)
+        else:
+            self.is_multimodal_pruning_enabled = False
+            self.video_pruning_method = None
+            self.video_pruning_rate = None
 
         if self.is_multimodal_pruning_enabled:
             self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)

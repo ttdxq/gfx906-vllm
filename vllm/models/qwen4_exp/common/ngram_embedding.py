@@ -357,17 +357,15 @@ class Qwen4ExpPLEUnquantizedEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         **extra_weight_attrs,
     ) -> None:
         del input_size, output_size
-        weight = nn.Parameter(
-            layer.allocate_embedding_weight(
-                sum(output_partition_sizes),
-                input_size_per_partition,
-                params_dtype,
-            ),
-            requires_grad=False,
+        data = layer.allocate_embedding_weight(
+            sum(output_partition_sizes),
+            input_size_per_partition,
+            params_dtype,
         )
+        weight = nn.Parameter(data, requires_grad=False)
         set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
         set_weight_attrs(weight, extra_weight_attrs)
-        layer.register_parameter("weight", weight)
+        layer.register_embedding_weight("weight", weight, data)
 
     def dequantize(
         self,
@@ -558,17 +556,18 @@ class Qwen4ExpPLEFp8EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
     ) -> None:
         del input_size, output_size, params_dtype
         weight_loader = extra_weight_attrs.get("weight_loader")
+        data = layer.allocate_embedding_weight(
+            sum(output_partition_sizes),
+            input_size_per_partition,
+            torch.float8_e4m3fn,
+        )
         weight = ModelWeightParameter(
-            data=layer.allocate_embedding_weight(
-                sum(output_partition_sizes),
-                input_size_per_partition,
-                torch.float8_e4m3fn,
-            ),
+            data=data,
             input_dim=1,
             output_dim=0,
             weight_loader=weight_loader,
         )
-        layer.register_parameter("weight", weight)
+        layer.register_embedding_weight("weight", weight, data)
 
         weight_scale = create_fp8_scale_parameter(
             PerTensorScaleParameter,
@@ -645,13 +644,14 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
                 torch.float8_e4m3fn,
             ),
         ):
+            data = layer.allocate_embedding_weight(num_rows, width, dtype)
             parameter = ModelWeightParameter(
-                data=layer.allocate_embedding_weight(num_rows, width, dtype),
+                data=data,
                 input_dim=1,
                 output_dim=0,
                 weight_loader=weight_loader,
             )
-            layer.register_parameter(name, parameter)
+            layer.register_embedding_weight(name, parameter, data)
         weight_scale_2 = create_fp8_scale_parameter(
             PerTensorScaleParameter,
             output_partition_sizes,
@@ -675,6 +675,10 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
             isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding)
             and is_weights_pre_processed()
         ):
+            if layer.weight_scale.numel() and not layer.weight_scale.is_pinned():
+                raise ValueError(
+                    "A cached host PLE weight scale must be pinned for UVA lookup."
+                )
             self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(
                 layer.weight_scale
             )
@@ -1109,7 +1113,6 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         group = get_engram_dp_group()
         assert group is not None, "dp_shared_memory requires the Engram DP group"
         self._shared_group = group
-        self._shared_ptrs: set[int] = set()
         super().__init__(*args, **kwargs)
 
     def allocate_embedding_weight(
@@ -1118,9 +1121,13 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         embedding_dim: int,
         dtype: torch.dtype,
     ) -> torch.Tensor:
+        if torch.get_default_device().type == "meta":
+            return super().allocate_embedding_weight(
+                num_embeddings, embedding_dim, dtype
+            )
         num_bytes = num_embeddings * embedding_dim * dtype.itemsize
         try:
-            table, _ = DPSharedEngramStorage.share_shm_table(
+            table, _, backing = DPSharedEngramStorage.share_shm_file(
                 num_bytes, self._shared_group
             )
         except RuntimeError as exc:
@@ -1130,7 +1137,7 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 num_embeddings, embedding_dim, dtype
             )
         weight = table.view(dtype).view(num_embeddings, embedding_dim)
-        self._shared_ptrs.add(weight.data_ptr())
+        set_weight_attrs(weight, {"shared_host_file": backing})
         return weight
 
     def weight_loader(
@@ -1139,7 +1146,7 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         loaded_weight: torch.Tensor,
         checkpoint_start: int | None = None,
     ) -> None:
-        if param.data_ptr() not in self._shared_ptrs:
+        if not hasattr(param, "shared_host_file"):
             super().weight_loader(param, loaded_weight, checkpoint_start)
             return
         if self._shared_group.rank_in_group == 0:

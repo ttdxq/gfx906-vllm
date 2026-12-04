@@ -113,6 +113,7 @@ def reshape_and_cache_kernel_flash(
     block_size: tl.constexpr,
     x: tl.constexpr,
     USE_HEAD_MAJOR_LAYOUT: tl.constexpr,
+    INTERLEAVED_V_PACK_FACTOR: tl.constexpr,
     # FP8 flags
     FP8_KV_CACHE: tl.constexpr,
     # tune parameters
@@ -137,13 +138,23 @@ def reshape_and_cache_kernel_flash(
         # Decompose the tile index back into head and dim coordinates.
         cur_head = tile_pos // head_size
         cur_dim = tile_pos % head_size
-        # Value addressing (4D): [Block, Head, Dim, Slot]
-        tgt_idx_v = (
-            block_idx * block_stride
-            + cur_head * head_stride
-            + cur_dim * dim_stride_v
-            + block_offset * 1
-        )
+        # AITER can interleave V as [Block, Head, Slot//kx, Dim, kx].
+        if INTERLEAVED_V_PACK_FACTOR > 0:
+            tgt_idx_v = (
+                block_idx * block_stride
+                + cur_head * head_stride
+                + (block_offset // INTERLEAVED_V_PACK_FACTOR)
+                * (head_size * INTERLEAVED_V_PACK_FACTOR)
+                + cur_dim * INTERLEAVED_V_PACK_FACTOR
+                + (block_offset % INTERLEAVED_V_PACK_FACTOR)
+            )
+        else:
+            tgt_idx_v = (
+                block_idx * block_stride
+                + cur_head * head_stride
+                + cur_dim * dim_stride_v
+                + block_offset
+            )
         # Key addressing (5D): [Block, Head, Dim//8, Slot, 8]
         tgt_idx_k = (
             block_idx * block_stride
@@ -322,6 +333,15 @@ def _reshape_cache_per_token_head(
     )
 
 
+# gfx950: the per-token-head write is faster with one 64-lane wave per
+# (token, head) program than with four. Shared by the INT4 write launch.
+ONE_WAVE_WRITE = False
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx950
+
+    ONE_WAVE_WRITE = on_gfx950()
+
+
 # Mapping from cache torch dtype to (QUANT_MAX, QUANT_MIN) for the
 # per-token-head quantization kernel.
 _PER_TOKEN_HEAD_QUANT_PARAMS: dict[torch.dtype, tuple[float, float]] = {
@@ -382,7 +402,7 @@ def triton_reshape_and_cache_flash_per_token_head_quant(
     block_size = key_cache.shape[1]
 
     if current_platform.is_rocm() or current_platform.is_xpu():
-        num_warps = 4
+        num_warps = 1 if ONE_WAVE_WRITE else 4
     else:
         num_warps = min(16, max(1, head_size_padded // 32))
 
@@ -432,11 +452,14 @@ def triton_reshape_and_cache_flash(
     kv_cache_dtype: str,  # "auto", "fp8"
     k_scale: torch.Tensor,  # float32
     v_scale: torch.Tensor,  # float32
+    interleaved_v_pack_factor: int = 0,
 ):
     num_heads = key.shape[1]
     head_size = key.shape[2]
 
     use_head_major_layout = key_cache.ndim == 5
+    if interleaved_v_pack_factor and not use_head_major_layout:
+        raise NotImplementedError("Interleaved V-cache requires head-major layout")
     if use_head_major_layout:
         block_size = key_cache.shape[3]
         x = key_cache.shape[4]
@@ -532,6 +555,7 @@ def triton_reshape_and_cache_flash(
         block_size=block_size,
         x=x,
         USE_HEAD_MAJOR_LAYOUT=use_head_major_layout,
+        INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,
         FP8_KV_CACHE=FP8_KV_CACHE,
         # autotune parameters
         TILE_SIZE=TILE_SIZE,

@@ -315,7 +315,12 @@ def test_auto_awq_setup_forwards_selected_backend(monkeypatch):
     routing_tables = (None, None, None)
     layer = SimpleNamespace(_expert_routing_tables=lambda: routing_tables)
     captured = {}
-    kernel = object()
+    processed_layers: list[object] = []
+    kernel = SimpleNamespace(
+        fused_experts=SimpleNamespace(
+            process_weights_after_loading=processed_layers.append
+        )
+    )
 
     def fake_make_wna16_moe_kernel(**kwargs):
         captured.update(kwargs)
@@ -332,6 +337,7 @@ def test_auto_awq_setup_forwards_selected_backend(monkeypatch):
     assert captured["moe_config"] is method.moe
     assert captured["experts_cls"] is method.experts_cls
     assert captured["routing_tables"] is routing_tables
+    assert processed_layers == [layer]
 
 
 def test_moe_wna16_humming_adapter_repacks_uint8_tensors():
