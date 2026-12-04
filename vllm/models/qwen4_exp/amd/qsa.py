@@ -12,7 +12,12 @@ from torch import nn
 from transformers import Qwen4ExpTextConfig
 
 from vllm import _custom_ops as ops
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CompilationMode,
+    CUDAGraphMode,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
@@ -23,10 +28,14 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.gguf import (
+    try_gguf_sigmoid_gated_out_proj_mmvq,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx906
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -400,10 +409,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         quant_config: QuantizationConfig | None = None,
         reduce_results: bool = True,
         prefix: str = "",
+        topk_indices_buffer: torch.Tensor | None = None,
     ) -> None:
         from .model import without_modelopt_fp4
 
         nn.Module.__init__(self)
+        compilation_config = vllm_config.compilation_config
+        self._direct_eager_attention = (
+            on_gfx906()
+            and compilation_config.mode == CompilationMode.NONE
+            and compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        )
+        self._fuse_gguf_output_projection = (
+            self._direct_eager_attention and not vllm_config.parallel_config.enable_dbo
+        )
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
         if cache_config is None:
@@ -527,13 +546,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and self.kv_cache_dtype not in _OCTAVE_CACHE_DTYPES
         )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        if topk_indices_buffer is None:
+            topk_indices_buffer = torch.empty(
+                max_tokens, self.indexer.output_width, dtype=torch.int32
+            )
+        if topk_indices_buffer.dtype != torch.int32 or topk_indices_buffer.shape != (
+            max_tokens,
+            self.indexer.output_width,
+        ):
+            raise ValueError(
+                "QSA top-k storage must match its token and index capacity"
+            )
         self.register_buffer(
             "topk_indices_buffer",
-            torch.empty(
-                max_tokens,
-                self.indexer.output_width,
-                dtype=torch.int32,
-            ),
+            topk_indices_buffer,
             persistent=False,
         )
 
@@ -672,6 +698,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             query_positions=query_positions,
         )
 
+    def _project_output(
+        self,
+        output: torch.Tensor,
+        gate: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if gate is not None:
+            if self._fuse_gguf_output_projection and not torch.compiler.is_compiling():
+                projected = try_gguf_sigmoid_gated_out_proj_mmvq(
+                    output, gate, self.o_proj, allow_tp_reduce=True
+                )
+                if projected is not None:
+                    return projected
+            output = output * torch.sigmoid(gate)
+        projected, _ = self.o_proj(output)
+        return projected
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -684,7 +726,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # Norm/RoPE/gate and the K/V cache write happen inside the op.
             attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
             gate = torch.empty_like(attn_output)
-            if current_platform.opaque_attention_op():
+            if current_platform.opaque_attention_op() and not (
+                self._direct_eager_attention
+                and not torch.compiler.is_compiling()
+                and type(qkv) is torch.Tensor
+                and qkv.is_cuda
+                and qkv.is_inference()
+            ):
                 torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
                     hidden_states,
                     positions,
@@ -703,9 +751,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     encoded_layer_name,
                 )
             flat_output = attn_output.view(num_tokens, -1)
-            flat_output = flat_output * torch.sigmoid(gate.view(num_tokens, -1))
-            output, _ = self.o_proj(flat_output)
-            return output
+            return self._project_output(flat_output, gate.view(num_tokens, -1))
 
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         query = q.view(num_tokens, self.num_heads, self.head_dim)
@@ -733,10 +779,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 encoded_layer_name,
             )
         flat_output = attn_output.view(num_tokens, -1)
-        if gate is not None:
-            flat_output = flat_output * torch.sigmoid(gate)
-        output, _ = self.o_proj(flat_output)
-        return output
+        return self._project_output(flat_output, gate)
 
 
 def qwen4_exp_qsa_with_output(

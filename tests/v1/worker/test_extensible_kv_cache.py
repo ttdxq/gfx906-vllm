@@ -267,17 +267,44 @@ def test_sizing_step_measures_torch_reserve_growth():
     assert kv_cache.torch_reserve_growth_bytes == 924 * mib
 
 
-def test_measured_sizing_caps_torch_memory(monkeypatch):
+@requires_cuda
+def test_measured_kv_capacity_probe_keeps_allocator_uncapped(vmm):
+    layout = KVCacheLayout.BLNHC
+    config, _ = _make_config(layout)
+    device = torch.device("cuda")
+    free_memory, _ = torch.accelerator.get_memory_info(device)
+    kv_cache = ExtensibleKVCache(config, device, layout)
+    try:
+        kv_cache.commit(kv_cache.min_committed_blocks)
+        num_blocks = extensible_kv_cache.measure_kv_cache_blocks(
+            kv_cache,
+            VllmConfig(model_config=ModelConfig(max_model_len=16)),
+            device,
+            init_free_memory=free_memory,
+            requested_memory=free_memory,
+            probe_only=True,
+        )
+        assert num_blocks == config.num_blocks
+        assert kv_cache.num_committed_blocks == kv_cache.min_committed_blocks
+        assert kv_cache.torch_memory_limit is None
+    finally:
+        kv_cache.free()
+
+
+@pytest.mark.parametrize("expert_growth", [None, 0, 1])
+def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
     """Torch's caching allocator may grow into what stays free once the cache
     is extended, less multimodal IPC memory and the non-torch reserve,
     rather than caching fragmented segments until other allocations fail."""
     gib = 1 << 30
     limits: list[int | None] = []
+    free_memory = 6 * gib
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=gib,
         torch_reserve_growth_bytes=0,
         physical_bytes=gib,
         bytes_per_block=gib,
+        capacity_blocks=5,
         blocks_within=lambda num_bytes: num_bytes // gib,
         physical_bytes_for=lambda num_blocks: num_blocks * gib,
         set_torch_memory_limit=limits.append,
@@ -285,13 +312,15 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
     accelerator = extensible_kv_cache.torch.accelerator
     monkeypatch.setattr(accelerator, "synchronize", lambda *args: None)
     monkeypatch.setattr(accelerator, "empty_cache", lambda: None)
-    monkeypatch.setattr(accelerator, "get_memory_info", lambda *args: (6 * gib, 0))
+    monkeypatch.setattr(accelerator, "get_memory_info", lambda *args: (free_memory, 0))
     monkeypatch.setattr(
         extensible_kv_cache.current_platform,
         "free_device_memory",
         Platform.free_device_memory,
     )
-    monkeypatch.setattr(accelerator, "memory_reserved", lambda *args: 2 * gib)
+    monkeypatch.setattr(
+        accelerator, "memory_reserved", lambda *args: 8 * gib - free_memory
+    )
     monkeypatch.setattr(
         extensible_kv_cache, "measure_kv_cache_bytes", lambda **kwargs: 5 * gib
     )
@@ -308,18 +337,32 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
         kv_transfer_config=None,
     )
 
+    def reserve_extra_memory(budget):
+        nonlocal free_memory
+        assert budget == gib
+        assert expert_growth is not None
+        growth = expert_growth * gib
+        free_memory -= growth
+        return growth
+
     num_blocks = extensible_kv_cache.measure_kv_cache_blocks(
         kv_cache,  # type: ignore[arg-type]
         vllm_config,  # type: ignore[arg-type]
         torch.device("cpu"),
         init_free_memory=10 * gib,
         requested_memory=10 * gib,
+        expert_cache=(
+            None
+            if expert_growth is None
+            else SimpleNamespace(reserve_extra_memory=reserve_extra_memory)
+        ),
+        reserved_kv_blocks=3,
     )
 
-    assert num_blocks == 4
-    # 6 GiB free, of which extending to 4 blocks takes 3 and IPC keeps 1.
+    assert num_blocks == 4 - (expert_growth or 0)
+    # Extending KV and growing the expert pool together take 3 GiB. IPC keeps 1.
     left_free = 2 * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
-    assert limits == [2 * gib + left_free]
+    assert limits == [(2 + (expert_growth or 0)) * gib + left_free]
 
 
 @pytest.mark.parametrize(

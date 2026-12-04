@@ -11,7 +11,17 @@ import torch.distributed
 
 import vllm.envs as envs
 from tests.utils import ensure_current_vllm_config
-from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  # noqa
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    CUDAGraphMode,
+    VllmConfig,
+    set_current_vllm_config,
+)
+from vllm.distributed.communication_op import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.device_communicators.pynccl_wrapper import NCCLLibrary
 from vllm.distributed.parallel_state import (
@@ -21,6 +31,8 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     init_distributed_environment,
 )
+from vllm.platforms import current_platform
+from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
 from vllm.utils.system_utils import update_environment_variables
 
 mp.set_start_method("spawn", force=True)
@@ -79,6 +91,38 @@ def worker_fn():
 )
 def test_pynccl():
     distributed_run(worker_fn, 2)
+
+
+@worker_fn_wrapper
+def memory_profile_allreduce_worker_fn():
+    """Peer-mapped activations must be released before the profile snapshot."""
+    device = get_world_group().device
+    comm = PyNcclCommunicator(get_world_group().cpu_group, device=device)
+    torch._C._accelerator_setAllocatorSettings(
+        "expandable_segments:False,max_split_size_mb:21"
+    )
+    # Initialize the large-collective scratch before measuring activations.
+    warmup = torch.ones(250 << 19, dtype=torch.float16, device=device)
+    warmup_result = comm.all_reduce(warmup)
+    torch.accelerator.synchronize()
+    baseline = MemorySnapshot(device=device)
+    with memory_profiling(baseline) as result:
+        for size_mb in (64, 80, 250, 64, 80, 250):
+            x = torch.full(
+                (size_mb << 19,), comm.rank + 1, dtype=torch.float16, device=device
+            )
+            y = comm.all_reduce(x)
+            torch.accelerator.synchronize()
+            assert y[0].item() == 3 and y[-1].item() == 3
+            del x, y
+    assert result.after_profile.torch_allocated == baseline.torch_allocated
+    assert abs(result.non_torch_increase) < 16 << 20, result
+    assert abs(result.total_consumed) < 16 << 20, result
+    del warmup, warmup_result
+
+
+def test_pynccl_memory_profile_releases_activations():
+    distributed_run(memory_profile_allreduce_worker_fn, 2)
 
 
 @worker_fn_wrapper
@@ -145,6 +189,63 @@ def test_pynccl_multiple_allreduce_with_vllm():
     # this tests pynccl for multiple tp groups, together with vllm
     # i.e. call `tensor_model_parallel_all_reduce`
     distributed_run(multiple_allreduce_with_vllm_worker_fn, 4)
+
+
+@worker_fn_wrapper
+def eager_tp_all_reduce_worker_fn():
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+        )
+    )
+    with set_current_vllm_config(config):
+        ensure_model_parallel_initialized(2, 1)
+    tp_group = get_tp_group()
+    device = tp_group.device
+    gfx906 = current_platform.is_rocm() and (
+        torch.cuda.get_device_properties(device).gcnArchName.partition(":")[0]
+        == "gfx906"
+    )
+
+    compiled_targets = set()
+
+    def record_compiled_graph(graph, _):
+        compiled_targets.update(node.target for node in graph.graph.nodes)
+        return graph.forward
+
+    with torch.inference_mode():
+        local_value = tp_group.rank_in_group + 1
+        shard = torch.full((1, 2560), local_value, dtype=torch.float16, device=device)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as profile:
+            result = tensor_model_parallel_all_reduce(shard)
+        torch.testing.assert_close(result, torch.full_like(shard, 3), rtol=0, atol=0)
+        took_custom_op = "vllm::all_reduce" in {e.key for e in profile.key_averages()}
+        expects_custom_op = tp_group.use_custom_op_call and not gfx906
+        if took_custom_op != expects_custom_op:
+            raise AssertionError(
+                f"Eager all-reduce dispatch: {took_custom_op=}, {expects_custom_op=}"
+            )
+        compiled = torch.compile(
+            tensor_model_parallel_all_reduce,
+            backend=record_compiled_graph,
+            fullgraph=True,
+        )
+        torch.testing.assert_close(compiled(shard), result, rtol=0, atol=0)
+        all_reduce_op = torch.ops.vllm.all_reduce
+        if compiled_targets.isdisjoint((all_reduce_op, all_reduce_op.default)):
+            raise AssertionError(f"Missing all-reduce custom op in {compiled_targets}")
+        torch.testing.assert_close(
+            shard, torch.full_like(shard, local_value), rtol=0, atol=0
+        )
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs to run the test."
+)
+def test_eager_tp_all_reduce():
+    distributed_run(eager_tp_all_reduce_worker_fn, 2)
 
 
 @worker_fn_wrapper
@@ -244,6 +345,54 @@ def cuda_communicator_all_gather_dim_worker_fn():
 )
 def test_cuda_communicator_all_gather_dim_not_zero():
     distributed_run(cuda_communicator_all_gather_dim_worker_fn, 2)
+
+
+@worker_fn_wrapper
+def single_row_all_gather_worker_fn():
+    with ensure_current_vllm_config():
+        ensure_model_parallel_initialized(2, 1)
+
+    tp_group = get_tp_group()
+    device = tp_group.device
+    shard = torch.arange(1000, dtype=torch.float32, device=device).view(1, -1)
+    expected = torch.cat((shard, shard + 1000), dim=1)
+    tensor = shard + tp_group.rank_in_group * 1000
+    torch.testing.assert_close(
+        tensor_model_parallel_all_gather(tensor), expected, rtol=0, atol=0
+    )
+
+    if not current_platform.is_rocm():
+        return
+    gfx906 = torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx906")
+    supported = torch.tensor(int(gfx906), device="cpu")
+    torch.distributed.all_reduce(
+        supported, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
+    )
+    if not supported.item():
+        return
+
+    # Different local strides must still select the same collective.
+    if tp_group.rank_in_group == 1:
+        strided = torch.empty((1, 2000), dtype=tensor.dtype, device=device)[:, ::2]
+        strided.copy_(tensor)
+        tensor = strided
+    torch.testing.assert_close(
+        tensor_model_parallel_all_gather(tensor, dim=1), expected, rtol=0, atol=0
+    )
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = tensor_model_parallel_all_gather(tensor)
+    tensor.add_(1)
+    graph.replay()
+    torch.testing.assert_close(result, expected + 1, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs to run the test."
+)
+def test_tensor_parallel_all_gather_single_row():
+    distributed_run(single_row_all_gather_worker_fn, 2)
 
 
 @worker_fn_wrapper

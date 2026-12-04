@@ -42,6 +42,7 @@ from vllm.multimodal.cache import (
     MultiModalCacheMissError,
     engine_receiver_cache_from_config,
 )
+from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.outputs import RequestError
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
@@ -78,7 +79,11 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.prefill_budget import prefill_probe_sizes
+from vllm.v1.core.sched.prefill_budget import (
+    PREFILL_RUNTIME_HEADROOM,
+    next_prefill_probe,
+    prefill_probe_sizes,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     get_kv_cache_kind,
@@ -115,9 +120,9 @@ from vllm.v1.fault_tolerance.engine_core_sentinel import (
     fault_tolerant_wrapper,
 )
 from vllm.v1.kv_cache_interface import (
-    KVCacheLayerConfig,
-    KVCacheGroup,
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
 )
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
@@ -360,6 +365,38 @@ class EngineCore:
 
         assert len(layer_configs) == len(available_gpu_memory)
 
+        if (
+            has_kv_cache
+            and vllm_config.model_config.quantization == "gguf"
+            and vllm_config.offload_config.uva.cpu_offload_gb > 0
+            and vllm_config.cache_config.kv_cache_memory_bytes is None
+            and vllm_config.cache_config.num_gpu_blocks_override is None
+            and not vllm_config.cache_config.enable_extensible_kv_cache
+        ):
+            demand = self.collective_rpc("get_gguf_expert_cache_demand")
+            if any(demand):
+                required = get_kv_cache_memory_requirements(
+                    vllm_config,
+                    layer_configs,
+                    global_kv_cache_groups,
+                    reserve_concurrency=True,
+                )
+                # Keep the KV for every admitted sequence at full context,
+                # including admission watermark, before lending excess bytes.
+                budget = available_gpu_memory
+                available_gpu_memory = [
+                    free - min(want, max(0, free - need))
+                    for free, want, need in zip(budget, demand, required, strict=True)
+                ]
+                if available_gpu_memory != budget:
+                    logger.info(
+                        "KV budget gives up to %s GiB per GPU to the expert pool",
+                        format_gib(
+                            max(a - b for a, b in zip(budget, available_gpu_memory))
+                        ),
+                    )
+                self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
+
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
@@ -423,6 +460,20 @@ class EngineCore:
         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
             compilation_times = self.model_executor.compile_or_warm_up_model()
         if extensible:
+            live_prefill_tokens = (
+                compilation_times[0].prefill_tokens if compilation_times else None
+            )
+            scheduler = vllm_config.scheduler_config
+            if (
+                live_prefill_tokens is not None
+                and live_prefill_tokens != scheduler.max_num_scheduled_tokens
+            ):
+                scheduler.max_num_scheduled_tokens = live_prefill_tokens
+                logger.info(
+                    "Auto prefill selected %d scheduled tokens per step "
+                    "after live KV sizing",
+                    live_prefill_tokens,
+                )
             num_blocks = finalize_extensible_kv_cache(
                 vllm_config,
                 kv_cache_configs,
@@ -475,44 +526,157 @@ class EngineCore:
     ) -> list[int]:
         config = self.vllm_config
         scheduler = config.scheduler_config
-        free_memory = min(self.collective_rpc("get_prefill_profile_free_memory"))
-        candidates = prefill_probe_sizes(
-            scheduler.max_num_batched_tokens, scheduler.max_num_seqs, free_memory
-        )
-        if not candidates:
-            raise ValueError(
-                f"Auto prefill has only {format_gib(free_memory)} GiB free on its "
-                "most memory-constrained GPU after loading weights. Increase "
-                "expert offload or set --max-num-batched-tokens explicitly."
-            )
-
         fixed_kv_bytes = config.cache_config.kv_cache_memory_bytes or None
+        fixed_kv_after_mm = (
+            None
+            if fixed_kv_bytes is None
+            else reserve_mm_ipc_gpu_memory(
+                fixed_kv_bytes,
+                config.model_config.multimodal_config,
+                getattr(config.parallel_config, "_api_process_count", 1),
+            )
+        )
         required = (
-            [fixed_kv_bytes] * len(layer_configs)
-            if fixed_kv_bytes is not None
+            [fixed_kv_after_mm] * len(layer_configs)
+            if fixed_kv_after_mm is not None
             else get_kv_cache_memory_requirements(
                 config, layer_configs, kv_cache_groups
             )
         )
+        free_memory = self.collective_rpc("get_prefill_profile_free_memory")
+        workspace_memory = min(
+            free - need for free, need in zip(free_memory, required, strict=True)
+        )
+        if fixed_kv_bytes is not None:
+            workspace_memory = min(free_memory) - fixed_kv_bytes
+        candidates = prefill_probe_sizes(
+            scheduler.max_num_batched_tokens,
+            scheduler.max_num_seqs,
+            workspace_memory,
+            reserved_memory=PREFILL_RUNTIME_HEADROOM,
+        )
+        if (
+            not candidates
+            and fixed_kv_bytes is None
+            and config.model_config.original_max_model_len == -1
+        ):
+            # Let the KV planner auto-fit context after the smallest probe.
+            candidates = prefill_probe_sizes(
+                scheduler.max_num_batched_tokens,
+                scheduler.max_num_seqs,
+                min(free_memory),
+                reserved_memory=PREFILL_RUNTIME_HEADROOM,
+            )[-1:]
+        if not candidates:
+            raise ValueError(
+                "Auto prefill has only "
+                f"{format_gib(workspace_memory - PREFILL_RUNTIME_HEADROOM)} GiB "
+                "for profiling after reserving KV cache and runtime headroom "
+                "on its most memory-constrained GPU. Increase expert offload, "
+                "reduce --max-model-len or reduce --kv-cache-memory-bytes."
+            )
 
         # Use one size for every rank before any forward using collectives.
-        for tokens in candidates:
-            available: list[int] = self.collective_rpc(
+        def profile(tokens: int) -> tuple[list[int], list[int]]:
+            memory: list[int] = self.collective_rpc(
                 "determine_available_memory", args=(tokens,)
             )
-            margin = min(
-                free - need for free, need in zip(available, required, strict=True)
-            )
+            margins = [free - need for free, need in zip(memory, required, strict=True)]
             logger.info(
                 "Auto prefill profiled %d tokens: minimum per-GPU KV margin %s GiB",
                 tokens,
-                format_gib(margin),
+                format_gib(min(margins)),
             )
-            if margin >= 0:
+            return memory, margins
+
+        for tokens in candidates:
+            available, margins = profile(tokens)
+            if min(margins) >= 0:
                 break
 
-        if fixed_kv_bytes is not None:
-            if min(available) < fixed_kv_bytes:
+        # Use the admission estimate to find a safe starting point. Compare
+        # warmed rates and climb using the observed workspace of each rank.
+        if min(margins) >= 0:
+            sizes = prefill_probe_sizes(
+                scheduler.max_num_batched_tokens, scheduler.max_num_seqs
+            )
+            first_tokens = tokens
+            expert_kv = None
+            if (
+                config.model_config.quantization == "gguf"
+                and config.offload_config.uva.cpu_offload_gb > 0
+                and any(self.collective_rpc("get_gguf_expert_cache_demand"))
+            ):
+                expert_kv = (
+                    required
+                    if fixed_kv_after_mm is not None
+                    else get_kv_cache_memory_requirements(
+                        config, layer_configs, kv_cache_groups, reserve_concurrency=True
+                    )
+                )
+
+            def sample(tokens: int, memory: list[int]) -> tuple[list[int], float]:
+                expert_margins = (
+                    None
+                    if expert_kv is None
+                    else [
+                        free - need
+                        for free, need in zip(memory, expert_kv, strict=True)
+                    ]
+                )
+                samples = self.collective_rpc(
+                    "sample_prefill_profile", args=(tokens, expert_margins)
+                )
+                peaks, seconds, coverages = zip(*samples, strict=True)
+                rate = tokens / max(seconds)
+                logger.info(
+                    "Auto prefill warmed %d tokens at %.1f tokens/s", tokens, rate
+                )
+                coverage = min((c for c in coverages if c is not None), default=0.0)
+                # Favor covering host reads when prefill throughput is close.
+                # Use the most constrained rank that actually offloads experts.
+                score = rate * (1 + coverage)
+                if expert_margins is not None:
+                    logger.info(
+                        "Auto prefill with %d tokens can cover %.1f%% of "
+                        "sampled host expert reads (score %.1f)",
+                        tokens,
+                        100 * coverage,
+                        score,
+                    )
+                return list(peaks), score
+
+            best_tokens, best_score = tokens, 0.0
+            while True:
+                peaks, score = sample(tokens, available)
+                # Kernel dispatch and padding can make throughput nonmonotonic.
+                if score > best_score:
+                    best_tokens, best_score = tokens, score
+                larger = next_prefill_probe(tokens, sizes, margins, peaks)
+                if larger is None:
+                    break
+                tokens = larger
+                available, margins = profile(tokens)
+                if min(margins) < 0:
+                    break
+            if expert_kv is not None:
+                # A smaller chunk may leave a larger expert pool.
+                smaller = next((size for size in sizes if size < first_tokens), None)
+                if smaller is not None:
+                    tokens = smaller
+                    available, margins = profile(tokens)
+                    if min(margins) >= 0 and sample(tokens, available)[1] > best_score:
+                        best_tokens = tokens
+            if tokens != best_tokens:
+                # A larger probe can retain workspace. Recheck the winner
+                # with the current allocator state before committing KV.
+                for tokens in (size for size in sizes if size <= best_tokens):
+                    available, margins = profile(tokens)
+                    if min(margins) >= 0:
+                        break
+
+        if fixed_kv_after_mm is not None:
+            if min(margins) < 0:
                 raise ValueError(
                     f"Auto prefill with {tokens} tokens leaves only "
                     f"{format_gib(min(available))} GiB for KV on its most "

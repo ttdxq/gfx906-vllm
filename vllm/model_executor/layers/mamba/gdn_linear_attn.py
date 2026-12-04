@@ -13,6 +13,8 @@ from typing import Any
 
 from vllm import envs
 from vllm.config import (
+    CompilationMode,
+    CUDAGraphMode,
     VllmConfig,
     get_current_vllm_config,
 )
@@ -60,6 +62,7 @@ from vllm.attention.backends.utils import PAD_SLOT_ID
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx906
 from transformers import Qwen3NextConfig
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
@@ -426,6 +429,11 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         self.use_transposed_state_for_packed_decode = False
 
         compilation_config = get_current_vllm_config().compilation_config
+        self._direct_eager_core = (
+            on_gfx906()
+            and compilation_config.mode == CompilationMode.NONE
+            and compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        )
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
@@ -691,13 +699,22 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                 device=hidden_states.device,
             )
 
-        torch.ops.vllm.gdn_attention_core(
-            mixed_qkv,
-            b,
-            a,
-            core_attn_out,
-            self.prefix,
-        )
+        if (
+            self._direct_eager_core
+            and not torch.compiler.is_compiling()
+            and type(mixed_qkv) is torch.Tensor
+            and mixed_qkv.is_cuda
+            and mixed_qkv.is_inference()
+        ):
+            self._forward_core(mixed_qkv, b, a, core_attn_out)
+        else:
+            torch.ops.vllm.gdn_attention_core(
+                mixed_qkv,
+                b,
+                a,
+                core_attn_out,
+                self.prefix,
+            )
 
         if ENABLE_QWEN35_FORCE_Z_ONES:
             z = torch.ones_like(z)

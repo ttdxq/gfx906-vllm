@@ -12,6 +12,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.tile import tile_pointers
 
 from .index import prepare_chunk_indices
 from .op import exp
@@ -121,37 +122,36 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
 
-    p_beta = tl.make_block_ptr(
-        beta + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,)
+    p_beta, p_beta_mask = tile_pointers(
+        beta + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,)
     )
-    b_beta = tl.load(p_beta, boundary_check=(0,))
+    b_beta = tl.load(p_beta, mask=p_beta_mask, other=0)
 
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
     for i_k in range(tl.cdiv(K, BK)):
-        p_k = tl.make_block_ptr(
+        p_k, p_k_mask = tile_pointers(
             k + (bos * Hg + i_h // (H // Hg)) * K,
             (T, K),
             (Hg * K, 1),
             (i_t * BT, i_k * BK),
             (BT, BK),
-            (1, 0),
         )
-        b_k = tl.load(p_k, boundary_check=(0, 1))
+        b_k = tl.load(p_k, mask=p_k_mask, other=0)
         b_kb = b_k * b_beta[:, None]
         b_A += tl.dot(b_kb.to(b_k.dtype), tl.trans(b_k))
 
     if USE_G:
-        p_g = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
-        b_g = tl.load(p_g, boundary_check=(0,))
+        p_g, p_g_mask = tile_pointers(g + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,))
+        b_g = tl.load(p_g, mask=p_g_mask, other=0)
         b_g_diff = b_g[:, None] - b_g[None, :]
         b_A = b_A * exp(b_g_diff)
 
     m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t)
     b_A = tl.where(m_A, b_A, 0)
-    p_A = tl.make_block_ptr(
-        A + (bos * H + i_h) * BT, (T, BT), (BT * H, 1), (i_t * BT, 0), (BT, BT), (1, 0)
+    p_A, p_A_mask = tile_pointers(
+        A + (bos * H + i_h) * BT, (T, BT), (BT * H, 1), (i_t * BT, 0), (BT, BT)
     )
-    tl.store(p_A, b_A.to(p_A.dtype.element_ty), boundary_check=(0, 1))
+    tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=p_A_mask)
 
 
 def chunk_scaled_dot_kkt_fwd(

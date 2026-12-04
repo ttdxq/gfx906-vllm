@@ -16,6 +16,7 @@ import torch
 
 from tests.v1.core.test_prefix_caching import make_kv_cache_manager
 from tests.v1.core.utils import create_requests, new_kv_cache_group
+from vllm.config.scheduler import SchedulerConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.platforms import current_platform
@@ -110,7 +111,12 @@ def _make_runner(
         max_model_len=MAX_MODEL_LEN,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
         model_state=SimpleNamespace(max_encoder_len=0),
-        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=2048),
+        scheduler_config=SchedulerConfig(
+            max_model_len=MAX_MODEL_LEN,
+            is_encoder_decoder=False,
+            max_num_seqs=4,
+            max_num_batched_tokens=2048,
+        ),
         kv_cache_config=SimpleNamespace(
             kv_cache_groups=kv_cache_groups, num_blocks=1024
         ),
@@ -680,20 +686,26 @@ def test_sizing_warmup_waits_for_each_step(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "max_num_reqs, committable_blocks, expected_prefill_lens",
+    "max_num_reqs, committable_blocks, scheduled_tokens, expected_prefill_lens",
     [
         # Two full-length prompts plus the remainder fill the 2048-token budget.
-        (4, None, [MAX_MODEL_LEN - 1, MAX_MODEL_LEN - 1, 1]),
+        (4, None, None, [MAX_MODEL_LEN - 1, MAX_MODEL_LEN - 1, 1]),
         # Two request slots go to prefills rather than to a decode request.
-        (2, None, [MAX_MODEL_LEN - 1, MAX_MODEL_LEN - 1]),
+        (2, None, None, [MAX_MODEL_LEN - 1, MAX_MODEL_LEN - 1]),
         # 1 decode + 64 prefill blocks fit; a second 64-block prompt does not.
-        (4, 100, [MAX_MODEL_LEN - 1]),
+        (4, 100, None, [MAX_MODEL_LEN - 1]),
         # A single-request runner measures the prefill alone.
-        (1, None, [MAX_MODEL_LEN - 1]),
+        (1, None, None, [MAX_MODEL_LEN - 1]),
+        # Auto prefill schedules below the runner's allocated batch capacity.
+        (1, None, 768, [768]),
     ],
 )
 def test_sizing_warmup_fills_token_budget_beyond_max_model_len(
-    monkeypatch, max_num_reqs, committable_blocks, expected_prefill_lens
+    monkeypatch,
+    max_num_reqs,
+    committable_blocks,
+    scheduled_tokens,
+    expected_prefill_lens,
 ):
     """max_num_batched_tokens can exceed max_model_len, so the scheduler can
     pack several prompts into one step. The sizing step must reach that
@@ -705,6 +717,8 @@ def test_sizing_warmup_fills_token_budget_beyond_max_model_len(
         get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
     )
     runner.max_num_reqs = max_num_reqs
+    runner.scheduler_config.auto_prefill_chunk_size = scheduled_tokens is not None
+    runner.scheduler_config.max_num_scheduled_tokens = scheduled_tokens
     if committable_blocks is not None:
         runner.extensible_kv_cache = _StubExtensibleCache(committable_blocks)
         monkeypatch.setattr(

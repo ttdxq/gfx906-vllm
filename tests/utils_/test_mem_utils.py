@@ -16,6 +16,27 @@ from ..utils import create_new_process_for_each_test
 
 
 @create_new_process_for_each_test()
+def test_memory_profiling_does_not_charge_released_activations():
+    """A transient allocation must not become non-torch or persistent memory."""
+    warmup = torch.zeros(1 << 20, dtype=torch.uint8, device="cuda")
+    torch.accelerator.synchronize()
+    del warmup
+    torch.accelerator.empty_cache()
+    baseline = MemorySnapshot()
+
+    with memory_profiling(baseline) as result:
+        activation = torch.zeros(1 << 30, dtype=torch.uint8, device="cuda")
+        torch.accelerator.synchronize()
+        del activation
+
+    # Context/page-table bookkeeping is small; the 1 GiB activation is gone.
+    assert abs(result.non_torch_increase) < 16 << 20, result
+    assert abs(result.total_consumed) < 16 << 20, result
+    assert result.torch_peak_increase == 1 << 30
+    assert result.transient_peak_headroom == 1 << 30
+
+
+@create_new_process_for_each_test()
 def test_memory_profiling():
     # Fake out some model loading + inference memory usage to test profiling
     # Memory used by other processes will show up as cuda usage outside of torch

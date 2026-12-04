@@ -60,7 +60,7 @@ static __global__ void moe_vec_q(const void* __restrict__ vx,
 }
 
 template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr,
-          vec_dot_q_cuda_t vec_dot_q_cuda>
+          vec_dot_q_cuda_t vec_dot_q_cuda, bool INDIRECT = false>
 static bool try_moe_vec_small_k(
     const void* vx, const void* vy, scalar_t* dst, const int* topk_ids,
     int top_k, int tokens, int ncols, int nrows, int token_stride,
@@ -82,13 +82,15 @@ static bool try_moe_vec_small_k(
   const dim3 grid((nrows + rows - 1) / rows, 1, tokens * top_k);
   const dim3 block(lanes, rows, 1);
   if (lanes == 16) {
-    moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 16>
+    moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 16, INDIRECT>
         <<<grid, block, 0, stream>>>(
-            vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+            vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride,
+            INDIRECT ? static_cast<const int64_t*>(vx) : nullptr);
   } else {
-    moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 32>
+    moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 32, INDIRECT>
         <<<grid, block, 0, stream>>>(
-            vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+            vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride,
+            INDIRECT ? static_cast<const int64_t*>(vx) : nullptr);
   }
   return true;
 #else
@@ -97,23 +99,24 @@ static bool try_moe_vec_small_k(
 }
 
 template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr,
-          vec_dot_q_cuda_t dot>
+          vec_dot_q_cuda_t dot, bool INDIRECT = false>
 static void launch_moe_vec(
     const void* vx, const void* vy, scalar_t* dst, const int* topk_ids,
     int top_k, int tokens, int ncols, int nrows, int token_stride,
     cudaStream_t stream) {
-  if (try_moe_vec_small_k<scalar_t, qk, qi, block_q_t, vdr, dot>(
+  if (try_moe_vec_small_k<scalar_t, qk, qi, block_q_t, vdr, dot, INDIRECT>(
           vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride,
           stream)) {
     return;
   }
-  moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, dot>
+  moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, dot, 0, INDIRECT>
       <<<dim3((nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y, 1,
                tokens * top_k), dim3(WARP_SIZE, GGML_CUDA_MMV_Y), 0, stream>>>(
-          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+          vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride,
+            INDIRECT ? static_cast<const int64_t*>(vx) : nullptr);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q4_0_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
                                    const int top_k, const int tokens,
@@ -121,11 +124,11 @@ static void moe_vec_q4_0_q8_1_cuda(const void* vx, const void* vy,
                                    const int token_stride,
                                    cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK4_0, QI4_0, block_q4_0, VDR_Q4_0_Q8_1_MMVQ,
-                 vec_dot_q4_0_q8_1>(
+                 vec_dot_q4_0_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q4_1_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
                                    const int top_k, const int tokens,
@@ -133,11 +136,11 @@ static void moe_vec_q4_1_q8_1_cuda(const void* vx, const void* vy,
                                    const int token_stride,
                                    cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK4_0, QI4_1, block_q4_1, VDR_Q4_1_Q8_1_MMVQ,
-                 vec_dot_q4_1_q8_1>(
+                 vec_dot_q4_1_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q5_0_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
                                    const int top_k, const int tokens,
@@ -145,11 +148,11 @@ static void moe_vec_q5_0_q8_1_cuda(const void* vx, const void* vy,
                                    const int token_stride,
                                    cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK5_0, QI5_0, block_q5_0, VDR_Q5_0_Q8_1_MMVQ,
-                 vec_dot_q5_0_q8_1>(
+                 vec_dot_q5_0_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q5_1_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
                                    const int top_k, const int tokens,
@@ -157,11 +160,11 @@ static void moe_vec_q5_1_q8_1_cuda(const void* vx, const void* vy,
                                    const int token_stride,
                                    cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK5_1, QI5_1, block_q5_1, VDR_Q5_1_Q8_1_MMVQ,
-                 vec_dot_q5_1_q8_1>(
+                 vec_dot_q5_1_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q8_0_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
                                    const int top_k, const int tokens,
@@ -169,11 +172,11 @@ static void moe_vec_q8_0_q8_1_cuda(const void* vx, const void* vy,
                                    const int token_stride,
                                    cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ,
-                 vec_dot_q8_0_q8_1>(
+                 vec_dot_q8_0_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q2_0_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
                                    const int top_k, const int tokens,
@@ -181,11 +184,11 @@ static void moe_vec_q2_0_q8_1_cuda(const void* vx, const void* vy,
                                    const int token_stride,
                                    cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK2_0, QI2_0, block_q2_0, VDR_Q2_0_Q8_1_MMVQ,
-                 vec_dot_q2_0_q8_1>(
+                 vec_dot_q2_0_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q2_K_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
                                    const int top_k, const int tokens,
@@ -193,11 +196,11 @@ static void moe_vec_q2_K_q8_1_cuda(const void* vx, const void* vy,
                                    const int token_stride,
                                    cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK_K, QI2_K, block_q2_K, VDR_Q2_K_Q8_1_MMVQ,
-                 vec_dot_q2_K_q8_1>(
+                 vec_dot_q2_K_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q3_K_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
                                    const int top_k, const int tokens,
@@ -205,11 +208,11 @@ static void moe_vec_q3_K_q8_1_cuda(const void* vx, const void* vy,
                                    const int token_stride,
                                    cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK_K, QI3_K, block_q3_K, VDR_Q3_K_Q8_1_MMVQ,
-                 vec_dot_q3_K_q8_1>(
+                 vec_dot_q3_K_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q4_K_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
                                    const int top_k, const int tokens,
@@ -217,11 +220,11 @@ static void moe_vec_q4_K_q8_1_cuda(const void* vx, const void* vy,
                                    const int token_stride,
                                    cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ,
-                 vec_dot_q4_K_q8_1>(
+                 vec_dot_q4_K_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q5_K_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
                                    const int top_k, const int tokens,
@@ -229,11 +232,11 @@ static void moe_vec_q5_K_q8_1_cuda(const void* vx, const void* vy,
                                    const int token_stride,
                                    cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
-                 vec_dot_q5_K_q8_1>(
+                 vec_dot_q5_K_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q6_K_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
                                    const int top_k, const int tokens,
@@ -241,77 +244,77 @@ static void moe_vec_q6_K_q8_1_cuda(const void* vx, const void* vy,
                                    const int token_stride,
                                    cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
-                 vec_dot_q6_K_q8_1>(
+                 vec_dot_q6_K_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_iq2_xxs_q8_1_cuda(const void* vx, const void* vy,
                                       scalar_t* dst, const int* topk_ids,
                                       const int top_k, const int tokens,
                                       const int ncols, const int nrows,
                                       const int token_stride,
                                       cudaStream_t stream) {
-  launch_moe_vec<scalar_t, QK_K, QI2_XXS, block_iq2_xxs, 1, vec_dot_iq2_xxs_q8_1>(
+  launch_moe_vec<scalar_t, QK_K, QI2_XXS, block_iq2_xxs, 1, vec_dot_iq2_xxs_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_iq2_xs_q8_1_cuda(const void* vx, const void* vy,
                                      scalar_t* dst, const int* topk_ids,
                                      const int top_k, const int tokens,
                                      const int ncols, const int nrows,
                                      const int token_stride,
                                      cudaStream_t stream) {
-  launch_moe_vec<scalar_t, QK_K, QI2_XS, block_iq2_xs, 1, vec_dot_iq2_xs_q8_1>(
+  launch_moe_vec<scalar_t, QK_K, QI2_XS, block_iq2_xs, 1, vec_dot_iq2_xs_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_iq2_s_q8_1_cuda(const void* vx, const void* vy,
                                     scalar_t* dst, const int* topk_ids,
                                     const int top_k, const int tokens,
                                     const int ncols, const int nrows,
                                     const int token_stride,
                                     cudaStream_t stream) {
-  launch_moe_vec<scalar_t, QK_K, QI2_S, block_iq2_s, 1, vec_dot_iq2_s_q8_1>(
+  launch_moe_vec<scalar_t, QK_K, QI2_S, block_iq2_s, 1, vec_dot_iq2_s_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_iq3_xxs_q8_1_cuda(const void* vx, const void* vy,
                                       scalar_t* dst, const int* topk_ids,
                                       const int top_k, const int tokens,
                                       const int ncols, const int nrows,
                                       const int token_stride,
                                       cudaStream_t stream) {
-  launch_moe_vec<scalar_t, QK_K, QI3_XXS, block_iq3_xxs, 1, vec_dot_iq3_xxs_q8_1>(
+  launch_moe_vec<scalar_t, QK_K, QI3_XXS, block_iq3_xxs, 1, vec_dot_iq3_xxs_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_iq1_s_q8_1_cuda(const void* vx, const void* vy,
                                     scalar_t* dst, const int* topk_ids,
                                     const int top_k, const int tokens,
                                     const int ncols, const int nrows,
                                     const int token_stride,
                                     cudaStream_t stream) {
-  launch_moe_vec<scalar_t, QK_K, QI1_S, block_iq1_s, 1, vec_dot_iq1_s_q8_1>(
+  launch_moe_vec<scalar_t, QK_K, QI1_S, block_iq1_s, 1, vec_dot_iq1_s_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_iq1_m_q8_1_cuda(const void* vx, const void* vy,
                                     scalar_t* dst, const int* topk_ids,
                                     const int top_k, const int tokens,
                                     const int ncols, const int nrows,
                                     const int token_stride,
                                     cudaStream_t stream) {
-  launch_moe_vec<scalar_t, QK_K, QI1_M, block_iq1_m, 1, vec_dot_iq1_m_q8_1>(
+  launch_moe_vec<scalar_t, QK_K, QI1_M, block_iq1_m, 1, vec_dot_iq1_m_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_iq4_nl_q8_1_cuda(const void* vx, const void* vy,
                                      scalar_t* dst, const int* topk_ids,
                                      const int top_k, const int tokens,
@@ -319,11 +322,11 @@ static void moe_vec_iq4_nl_q8_1_cuda(const void* vx, const void* vy,
                                      const int token_stride,
                                      cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK4_NL, QI4_NL, block_iq4_nl, VDR_Q4_0_Q8_1_MMVQ,
-                 vec_dot_iq4_nl_q8_1>(
+                 vec_dot_iq4_nl_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_iq4_xs_q8_1_cuda(const void* vx, const void* vy,
                                      scalar_t* dst, const int* topk_ids,
                                      const int top_k, const int tokens,
@@ -331,11 +334,11 @@ static void moe_vec_iq4_xs_q8_1_cuda(const void* vx, const void* vy,
                                      const int token_stride,
                                      cudaStream_t stream) {
   launch_moe_vec<scalar_t, QK_K, QI4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ,
-                 vec_dot_iq4_xs_q8_1>(
+                 vec_dot_iq4_xs_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_iq3_s_q8_1_cuda(const void* vx, const void* vy,
                                     scalar_t* dst, const int* topk_ids,
                                     const int top_k, const int tokens,
@@ -348,13 +351,14 @@ static void moe_vec_iq3_s_q8_1_cuda(const void* vx, const void* vy,
       std::string(at::cuda::getCurrentDeviceProperties()->gcnArchName)
               .find("gfx906") == 0) {
     const dim3 grid((nrows + 3) / 4, 1, tokens * top_k);
-    mul_mat_vec_iq_lut<scalar_t, 1, 3, true, true>
+    mul_mat_vec_iq_lut<scalar_t, 1, 3, true, true, INDIRECT>
         <<<grid, 256, 0, stream>>>(
             (const uint8_t*)vx, (const block_q8_1*)vy, dst, ncols,
-            nrows, nrows, topk_ids, top_k, token_stride);
+            nrows, nrows, topk_ids, top_k, token_stride,
+            INDIRECT ? static_cast<const int64_t*>(vx) : nullptr);
     return;
   }
 #endif
-  launch_moe_vec<scalar_t, QK_K, QI3_XS, block_iq3_s, 1, vec_dot_iq3_s_q8_1>(
+  launch_moe_vec<scalar_t, QK_K, QI3_XS, block_iq3_s, 1, vec_dot_iq3_s_q8_1, INDIRECT>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }

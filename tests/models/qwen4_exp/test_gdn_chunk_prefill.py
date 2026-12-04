@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from transformers import Qwen3NextConfig
 
+from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fla.ops.fused_recurrent import (
     fused_recurrent_gated_delta_rule_packed_decode,
@@ -15,6 +16,7 @@ from vllm.model_executor.layers.fla.ops.fused_sigmoid_gating import (
 )
 from vllm.model_executor.layers.mamba.gdn_linear_attn import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.models import qwen3_next as _qwen3_next  # noqa: F401
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
@@ -202,8 +204,9 @@ def test_kv_cache_recurrent_decode_and_mixed_batch(
     mixed = torch.randn(tokens, (2 * heads + hv) * width, device="cuda").half() * 0.1
     a = torch.randn(tokens, hv, device="cuda").half()
     b = torch.randn_like(a)
-    state = torch.randn(2, hv, width, width, device="cuda") * 0.01
-    indices = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    state = torch.randn(3, hv, width, width, device="cuda") * 0.01
+    # Slot 0 is the reserved null block in causal convolution.
+    indices = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     mask = torch.ones(2, device="cuda", dtype=torch.bool)
     metadata = GDNAttentionMetadata(
         num_prefills=int(mixed_batch),
@@ -232,7 +235,7 @@ def test_kv_cache_recurrent_decode_and_mixed_batch(
     for kv_state in (False, True):
         layer.use_transposed_state_for_packed_decode = kv_state
         cached = state.transpose(-1, -2).contiguous() if kv_state else state.clone()
-        conv_state = mixed.new_zeros(2, mixed.shape[1], 3)
+        conv_state = mixed.new_zeros(state.shape[0], mixed.shape[1], 3)
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2).contiguous()
         layer.kv_cache = (conv_state, cached)
@@ -242,3 +245,94 @@ def test_kv_cache_recurrent_decode_and_mixed_batch(
         results.append((output, cached.transpose(-1, -2) if kv_state else cached))
     for got, ref in zip(results[1], results[0]):
         torch.testing.assert_close(got, ref, atol=5e-4, rtol=2e-3)
+
+
+@pytest.mark.parametrize("mixed_batch", [False, True])
+@torch.inference_mode()
+def test_eager_gdn_forward_preserves_output_and_persistent_state(
+    default_vllm_config, dist_init, mixed_batch
+):
+    """The eager entry preserves convolution and recurrent state across steps."""
+    torch.manual_seed(7323)
+    heads, value_heads, width = 2, 6, 128
+    tokens = 66 if mixed_batch else 2
+    config = Qwen3NextConfig(
+        hidden_size=64,
+        linear_num_key_heads=heads,
+        linear_num_value_heads=value_heads,
+        linear_key_head_dim=width,
+        linear_value_head_dim=width,
+    )
+    compilation = default_vllm_config.compilation_config
+    compilation.cudagraph_mode = CUDAGraphMode.NONE
+    with torch.device("cuda"), set_default_torch_dtype(torch.float16):
+        compilation.mode = CompilationMode.STOCK_TORCH_COMPILE
+        reference = GatedDeltaNetAttention(
+            config, default_vllm_config, prefix="model.layers.0.linear_attn"
+        )
+        compilation.mode = CompilationMode.NONE
+        candidate = GatedDeltaNetAttention(
+            config, default_vllm_config, prefix="model.layers.1.linear_attn"
+        )
+    for parameter in reference.parameters():
+        parameter.normal_(std=0.01)
+    candidate.load_state_dict(reference.state_dict())
+    conv = torch.randn(3, (2 * heads + value_heads) * width, 3, device="cuda").half()
+    if not is_conv_state_dim_first():
+        conv = conv.transpose(-1, -2).contiguous()
+    state = torch.randn(3, value_heads, width, width, device="cuda") * 0.01
+    for layer in (reference, candidate):
+        layer.kv_cache = (conv.clone(), state.clone())
+    indices = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    metadata = GDNAttentionMetadata(
+        num_prefills=int(mixed_batch),
+        num_prefill_tokens=tokens - 1 if mixed_batch else 0,
+        num_decodes=1 if mixed_batch else 2,
+        num_decode_tokens=1 if mixed_batch else 2,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=tokens,
+        has_initial_state=torch.ones(2, device="cuda", dtype=torch.bool),
+        non_spec_query_start_loc=indices.new_tensor([0, 1, tokens]),
+        non_spec_state_indices_tensor=indices,
+        prefill_query_start_loc=indices.new_tensor([0, tokens - 1]),
+        prefill_state_indices=indices[1:],
+        prefill_has_initial_state=torch.ones(1, device="cuda", dtype=torch.bool),
+    )
+    if mixed_batch:
+        (
+            metadata.nums_dict,
+            metadata.batch_ptr,
+            metadata.token_chunk_offset_ptr,
+        ) = compute_causal_conv1d_metadata(
+            torch.tensor([0, 1, tokens], dtype=torch.int32), device=indices.device
+        )
+    for _ in range(2):
+        hidden = torch.randn(tokens, 64, device="cuda", dtype=torch.float16)
+        outputs = []
+        for layer in (reference, candidate):
+            with set_forward_context({layer.prefix: metadata}, default_vllm_config):
+                outputs.append(layer(hidden))
+        torch.testing.assert_close(outputs[1], outputs[0], atol=0, rtol=0)
+        for actual, expected in zip(candidate.kv_cache, reference.kv_cache):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    compiled = torch.compile(candidate, backend=backend, fullgraph=True)
+    with set_forward_context({reference.prefix: metadata}, default_vllm_config):
+        expected = reference(hidden)
+    with set_forward_context({candidate.prefix: metadata}, default_vllm_config):
+        actual = compiled(hidden)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    for actual, expected in zip(candidate.kv_cache, reference.kv_cache):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert graphs
+    assert all(
+        any("gdn_attention_core" in str(node.target) for node in graph.graph.nodes)
+        for graph in graphs
+    )

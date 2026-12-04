@@ -46,6 +46,8 @@ class CompilationTimes(NamedTuple):
     num_kv_blocks: int | None = None
     """KV cache blocks that fit in the memory measured after warmup, reported
     by workers with an extensible KV cache."""
+    prefill_tokens: int | None = None
+    """Auto-selected scheduled tokens per step after sizing the live KV cache."""
 
 
 class WorkerBase:

@@ -97,6 +97,78 @@ def test_qsa_post_load_refreshes_checkpoint_scales(tmp_path, dist_init) -> None:
     assert layer._v_scale_float == 0.25
 
 
+@pytest.mark.parametrize("indexer_budget", [16, 32])
+def test_qsa_model_reuses_topk_storage_without_aliasing_draft(
+    tmp_path, dist_init, indexer_budget: int
+) -> None:
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import (
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpModel
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
+
+    config = Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        vocab_size=128,
+        hidden_size=128,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        num_hidden_layers=2,
+        layer_types=["indexed_attention", "indexed_attention"],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=indexer_budget,
+        indexer_compress_ratio=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        hc_count=2,
+        hc_lowrank=16,
+        max_position_embeddings=128,
+        eos_token_id=1,
+        ple_layer_ids=[],
+    )
+    config.save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="half", max_model_len=128, enforce_eager=True
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            max_num_seqs=1,
+            is_encoder_decoder=False,
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        model = Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
+        draft = Qwen4ExpQSAAttention(
+            vllm_config=vllm_config,
+            config=config,
+            layer_id=2,
+            prefix="draft.layers.2.self_attn",
+        )
+    buffers = [layer.self_attn.topk_indices_buffer for layer in model.layers]
+    assert buffers[0] is buffers[1]
+    assert draft.topk_indices_buffer is not buffers[0]
+    expected = 128 * (indexer_budget + 4 - 1) * torch.int32.itemsize
+    storage_bytes = sum(
+        {buffer.data_ptr(): buffer.nbytes for buffer in buffers}.values()
+    )
+    assert storage_bytes == expected
+    buffers[0].fill_(7)
+    assert torch.equal(buffers[0], torch.full_like(buffers[0], 7))
+    assert torch.equal(buffers[1], buffers[0])
+
+
 def test_ple_ngram_embedding_custom_op_uses_resident_weight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -505,7 +577,7 @@ def test_qsa_mqa_paged_matches_reference(
     # lengths ending mid-page; up to the profile's max rows use the one-row
     # kernel with that profile's tile, one more uses the tiled kernel. The
     # profile is forced for this GPU's CDNA version, so the tiled kernel's
-    # dot dtype still follows the hardware.
+    # dot dtype still follows the hardware. gfx906 uses row scoring here.
     profile = qsa_ops._ROWS_KERNEL_PROFILES[rows_profile]
     monkeypatch.setattr(
         qsa_ops, "_ROWS_KERNEL_PROFILES", {qsa_ops.get_cdna_version(): profile}
@@ -556,7 +628,8 @@ def test_qsa_mqa_paged_matches_reference(
         single_row_decode=case != "mixed",
     )
 
-    assert spy.launches == (case in ("decode1", "decode_max"))
+    expect_row_kernel = qsa_ops.on_gfx906() or case in ("decode1", "decode_max")
+    assert spy.launches == int(expect_row_kernel)
     expected_visible = torch.minimum(
         (query_positions + 1) // compress_ratio,
         lengths[token_to_req.long()] // compress_ratio,
@@ -569,6 +642,77 @@ def test_qsa_mqa_paged_matches_reference(
         q, k_cache, page_table, token_to_req, expected_visible
     )
     torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-5)
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("num_requests", [1, 2], ids=["single", "mixed"])
+def test_qsa_long_fp16_prefill_shares_keys_within_each_request(
+    monkeypatch: pytest.MonkeyPatch,
+    num_requests: int,
+) -> None:
+    set_random_seed(0)
+    page_size, page_count, ratio, dim = 400, 6, 4, 128
+    length = page_count * page_size * ratio
+    q = _indexer_tensor((259, 4, dim), "fp16")
+    num_pages = num_requests * page_count
+    keys = _indexer_tensor((num_pages, page_size, 1, dim), "fp16")
+    pages = torch.randperm(num_pages, device="cuda", dtype=torch.int32)
+    pages = pages.view(num_requests, page_count)
+    requests = torch.zeros(q.shape[0], device="cuda", dtype=torch.int32)
+    positions = torch.arange(length - q.shape[0], length, device="cuda")
+    lengths = torch.full((num_requests,), length, device="cuda", dtype=torch.int32)
+    if num_requests == 2:
+        # One tile straddles the request boundary and the final tile is partial.
+        requests[253:] = 1
+        positions[:253] += 6
+        positions[253:] = torch.arange(93, 99, device="cuda")
+        lengths[1] = 99
+    rows = _KernelSpy(qsa_ops._qsa_mqa_paged_rows_kernel)
+    monkeypatch.setattr(qsa_ops, "_qsa_mqa_paged_rows_kernel", rows)
+
+    logits, visible = qsa_ops.qsa_mqa_paged(
+        q, keys, pages, requests, positions, lengths, ratio
+    )
+
+    assert rows.launches == 0
+    assert logits.shape == (q.shape[0], page_count * page_size)
+    expected_padding = 16 if qsa_ops.on_gfx906() else 0
+    assert logits.stride(0) == logits.shape[1] + expected_padding
+    expected_visible = ((positions + 1) // ratio).to(torch.int32)
+    torch.testing.assert_close(visible, expected_visible, rtol=0, atol=0)
+    selected_rows = torch.tensor([0, 251, 252, 253, 258], device="cuda")
+    expected = _qsa_mqa_paged_reference(
+        q[selected_rows],
+        keys,
+        pages,
+        requests[selected_rows],
+        expected_visible[selected_rows],
+    )
+    columns = torch.arange(logits.shape[1], device="cuda")
+    actual = logits[selected_rows].masked_fill(
+        columns >= expected_visible[selected_rows, None], -torch.inf
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+
+    token_topk = 64
+    chosen = qsa_ops.qsa_select_paged_tokens(
+        q, keys, pages, requests, positions, lengths, token_topk, ratio
+    )
+    expected_blocks = expected.topk(token_topk // ratio, dim=1).indices.to(torch.int32)
+    expected_tokens = qsa_ops.expand_qsa_block_indices_cuda(
+        expected_blocks,
+        positions[selected_rows],
+        lengths,
+        requests[selected_rows],
+        ratio,
+        token_topk,
+    )
+    torch.testing.assert_close(
+        chosen[selected_rows].sort(dim=1).values,
+        expected_tokens.sort(dim=1).values,
+        rtol=0,
+        atol=0,
+    )
 
 
 @requires_qsa_kernels
@@ -648,6 +792,38 @@ def test_qsa_select_bounds_columns_to_max_seq_len(
         )
     else:
         assert not top_block_selected(actual[0])
+
+
+@requires_qsa_kernels
+def test_qsa_prefill_peak_fits_one_score_slice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_random_seed(0)
+    rows, page_size, pages, ratio = 1024, 400, 6, 4
+    columns = page_size * pages
+    workspace_bytes = rows * (columns + 16) * torch.float32.itemsize // 2
+    q = _indexer_tensor((rows, 4, 128), "fp16")
+    keys = _indexer_tensor((pages, page_size, 1, 128), "fp16")
+    table = torch.randperm(pages, device=q.device, dtype=torch.int32)[None, :]
+    requests = torch.zeros(rows, device=q.device, dtype=torch.int32)
+    length = columns * ratio
+    positions = torch.arange(length - rows, length, device=q.device)
+    lengths = torch.tensor([length], device=q.device, dtype=torch.int32)
+    output = torch.empty((rows, 67), device=q.device, dtype=torch.int32)
+    args = (q, keys, table, requests, positions, lengths, 64, ratio, output)
+    expected = qsa_ops.qsa_select_paged_tokens(*args).sort(dim=1).values
+
+    monkeypatch.setattr(qsa_ops, "_LOGITS_WORKSPACE_BYTES", workspace_bytes)
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated(q.device)
+    torch.cuda.reset_peak_memory_stats(q.device)
+    actual = qsa_ops.qsa_select_paged_tokens(*args)
+    peak = torch.cuda.max_memory_allocated(q.device) - before
+
+    # The score matrix dominates the temporary memory. Allow space for top-k
+    # scratch, but require adjacent score slices not to overlap.
+    assert peak < workspace_bytes * 3 // 2
+    torch.testing.assert_close(actual.sort(dim=1).values, expected, rtol=0, atol=0)
 
 
 @requires_qsa_kernels

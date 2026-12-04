@@ -1087,11 +1087,9 @@ def _max_memory_usage_bytes_from_groups(
     bytes_per_block = _pool_bytes_per_block_from_builder(
         builder, vllm_config, kv_cache_groups
     )
-    total_blocks = sum(
-        group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
+    return bytes_per_block * (
+        get_kv_cache_block_requirement(vllm_config, kv_cache_groups) - 1
     )
-
-    return bytes_per_block * total_blocks
 
 
 def _estimate_max_model_len_from_groups(
@@ -1336,19 +1334,42 @@ def get_pipeline_stages(
     )
 
 
+def get_kv_cache_block_requirement(
+    vllm_config: VllmConfig,
+    groups: list[KVCacheGroup],
+    *,
+    reserve_concurrency: bool = False,
+) -> int:
+    """Number of device blocks to retain when sharing memory with other caches."""
+    blocks = sum(
+        group.max_allocated_blocks_per_request(vllm_config)
+        for group in groups
+        if not group.host_resident
+    )
+    if reserve_concurrency:
+        config = vllm_config.scheduler_config
+        concurrency = config.max_num_active_seqs or config.max_num_seqs
+        return math.ceil((blocks * concurrency + 1) / (1 - config.watermark))
+    return blocks + 1
+
+
 def get_kv_cache_memory_requirements(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     global_kv_cache_groups: list[KVCacheGroup],
+    *,
+    reserve_concurrency: bool = False,
 ) -> list[int]:
-    """Return the bytes each rank needs for a full-length request and null block."""
+    """Return each rank's device KV requirement, including the null block."""
     builder = get_kv_cache_config_builder(vllm_config)
     requirements = []
     for worker_spec in layer_configs:
         groups = _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
         requirements.append(
-            _max_memory_usage_bytes_from_groups(builder, vllm_config, groups)
-            + _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+            get_kv_cache_block_requirement(
+                vllm_config, groups, reserve_concurrency=reserve_concurrency
+            )
+            * _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
         )
     return requirements
 

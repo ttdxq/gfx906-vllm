@@ -18,6 +18,7 @@ from vllm.distributed.device_communicators.pynccl_allocator import (
     is_symmetric_memory_enabled,
     is_symmetric_memory_tensor,
 )
+from vllm.distributed.device_communicators.pynccl_wrapper import ncclDataTypeEnum
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -54,7 +55,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_all2all=use_all2all,
         )
         # Match the group name exactly so ETP does not enable TP-only backends.
-        if unique_name.split(":")[0] != "tp":
+        is_tp = unique_name.split(":")[0] == "tp"
+        if not is_tp:
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
             use_torch_symm_mem = False
@@ -111,6 +113,27 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
+
+        self.use_pynccl_single_row_all_gather = False
+        if (
+            is_tp
+            and self.world_size == 2
+            and current_platform.is_rocm()
+            and tcp_store_group is None
+        ):
+            # Both ranks must choose the same communicator for each collective.
+            pynccl_comm = self.pynccl_comm
+            arch = torch.cuda.get_device_properties(self.device).gcnArchName
+            supported = (
+                arch.partition(":")[0] == "gfx906"
+                and pynccl_comm is not None
+                and not pynccl_comm.disabled
+            )
+            enabled = torch.tensor(int(supported), device="cpu")
+            torch.distributed.all_reduce(
+                enabled, op=torch.distributed.ReduceOp.MIN, group=self.cpu_group
+            )
+            self.use_pynccl_single_row_all_gather = bool(enabled.item())
 
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
@@ -498,14 +521,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if pynccl_comm is None or pynccl_comm.disabled:
             return super().all_gather(input_, dim)
 
-        # On ROCm, the base-class all_gather (all_gather_into_tensor) is faster
-        # than the manual pynccl + torch.empty + movedim + reshape path below,
-        # which adds a per-call output allocation and (for dim != 0) an extra
-        # copy on every step. This is on the hot path for TP forward passes, so
-        # keep ROCm on the base-class collective to avoid a decode regression.
         if current_platform.is_rocm():
             out = self._maybe_aiter_all_gather(input_, dim)
             if out is not None:
+                return out
+            if (
+                self.use_pynccl_single_row_all_gather
+                and dim == 1
+                and input_.ndim == 2
+                and input_.size(0) == 1
+                and input_.size(1) > 0
+                and ncclDataTypeEnum.supports_torch_dtype(input_.dtype)
+            ):
+                # Rank-major output is already the final layout for one row.
+                out = input_.new_empty((1, self.world_size * input_.size(1)))
+                pynccl_comm.all_gather(out, input_.contiguous())
                 return out
             return super().all_gather(input_, dim)
 

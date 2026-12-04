@@ -1036,42 +1036,44 @@ template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinlin
     const void * __restrict__ vx, int * __restrict__ x_ql, half2 * __restrict__ x_dm, int * __restrict__ x_qh,
     int * __restrict__ x_sc, const int & i_offset, const int & i_max, const int & k, const int & blocks_per_row,
     const int & blocks_left) {
-    const int kbx  = k / QI8_0;
+    const int kbx = k / QI8_0;
     const int kqsx = k % QI8_0;
     float * x_dmf = (float *) x_dm;
-
     const block_q8_0 * bx0 = (const block_q8_0 *) vx;
 
+    if (kbx < blocks_left) {
 #pragma unroll
-    for (int i0 = 0; i0 < mmq_y; i0 += nwarps) {
-        int i = i0 + i_offset;
-
-        if (need_check) {
-            i = min(i, i_max);
-        }
-        if (kbx < blocks_left) {
-            const block_q8_0 * bxi = bx0 + i*blocks_per_row + kbx;
+        for (int i0 = 0; i0 < mmq_y; i0 += nwarps) {
+            int i = i0 + i_offset;
+            if (need_check) i = min(i, i_max);
+            const block_q8_0 * bxi = bx0 + i * blocks_per_row + kbx;
             x_ql[i * (WARP_SIZE_GGUF + 1) + k] = get_int_from_int8(bxi->qs, kqsx);
-        } else {
+        }
+    } else {
+#pragma unroll
+        for (int i0 = 0; i0 < mmq_y; i0 += nwarps) {
+            int i = i0 + i_offset;
+            if (need_check) i = min(i, i_max);
             x_ql[i * (WARP_SIZE_GGUF + 1) + k] = 0;
         }
     }
 
     const int blocks_per_tile_x_row = WARP_SIZE_GGUF / QI8_0;
     const int kbxd = k % blocks_per_tile_x_row;
-
+    if (kbxd < blocks_left) {
 #pragma unroll
-    for (int i0 = 0; i0 < mmq_y; i0 += nwarps * QI8_0) {
-        int i = i0 + i_offset * QI8_0 + k / blocks_per_tile_x_row;
-
-        if (need_check) {
-            i = min(i, i_max);
+        for (int i0 = 0; i0 < mmq_y; i0 += nwarps * QI8_0) {
+            int i = i0 + i_offset * QI8_0 + k / blocks_per_tile_x_row;
+            if (need_check) i = min(i, i_max);
+            const block_q8_0 * bxi = bx0 + i * blocks_per_row + kbxd;
+            x_dmf[i * (WARP_SIZE_GGUF/QI8_0) + i/QI8_0 + kbxd] = __half2float(bxi->d);
         }
-        if (kbxd < blocks_left) {
-            const block_q8_0 * bxi = bx0 + i*blocks_per_row + kbxd;
-            x_dmf[i * (WARP_SIZE_GGUF/QI8_0) + i / QI8_0 + kbxd] = __half2float(bxi->d);
-        } else {
-            x_dmf[i * (WARP_SIZE_GGUF/QI8_0) + i / QI8_0 + kbxd] = 0.0f;
+    } else {
+#pragma unroll
+        for (int i0 = 0; i0 < mmq_y; i0 += nwarps * QI8_0) {
+            int i = i0 + i_offset * QI8_0 + k / blocks_per_tile_x_row;
+            if (need_check) i = min(i, i_max);
+            x_dmf[i * (WARP_SIZE_GGUF/QI8_0) + i/QI8_0 + kbxd] = 0.0f;
         }
     }
 }
@@ -2307,6 +2309,19 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     return d * ((0.5f + ls1) * sumi1 + (0.5f + ls2) * sumi2);
 }
 
+static __device__ __forceinline__ uint32_t iq_sign_positive_grid(
+    uint32_t grid, uint32_t signs) {
+#ifdef USE_ROCM
+    // Place the four sign bits in the low bit of each byte. The grid
+    // magnitudes are nonzero, so the per-byte negation cannot carry.
+    const uint32_t bits = (signs * 0x00204081u) & 0x01010101u;
+    return (grid ^ (bits * 0xffu)) + bits;
+#else
+    const uint32_t mask = __vcmpeq4((signs * 0x01010101u) & 0x08040201u, 0x08040201u);
+    return __vsub4(grid ^ mask, mask);
+#endif
+}
+
 static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
 #if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM
@@ -2320,10 +2335,8 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     int sumi1 = 0;
     for (int l = 0; l < 2; ++l) {
         const uint32_t * grid = (const uint32_t *)(iq2s_grid + (bq2->qs[4*ib32+l] | ((bq2->qh[ib32] << (8-2*l)) & 0x300)));
-        const uint32_t signs0 = __vcmpeq4(((signs[l] & 0xf) * 0x01010101) & 0x08040201, 0x08040201);
-        const uint32_t signs1 = __vcmpeq4(((signs[l] >>  4) * 0x01010101) & 0x08040201, 0x08040201);
-        const int grid_l = __vsub4(grid[0] ^ signs0, signs0);
-        const int grid_h = __vsub4(grid[1] ^ signs1, signs1);
+        const int grid_l = iq_sign_positive_grid(grid[0], signs[l] & 0xf);
+        const int grid_h = iq_sign_positive_grid(grid[1], signs[l] >> 4);
         sumi1 = __dp4a(grid_l, *((const int *)q8 + 0), sumi1);
         sumi1 = __dp4a(grid_h, *((const int *)q8 + 1), sumi1);
         q8 += 8;
@@ -2331,10 +2344,8 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     int sumi2 = 0;
     for (int l = 2; l < 4; ++l) {
         const uint32_t * grid = (const uint32_t *)(iq2s_grid + (bq2->qs[4*ib32+l] | ((bq2->qh[ib32] << (8-2*l)) & 0x300)));
-        const uint32_t signs0 = __vcmpeq4(((signs[l] & 0xf) * 0x01010101) & 0x08040201, 0x08040201);
-        const uint32_t signs1 = __vcmpeq4(((signs[l] >>  4) * 0x01010101) & 0x08040201, 0x08040201);
-        const int grid_l = __vsub4(grid[0] ^ signs0, signs0);
-        const int grid_h = __vsub4(grid[1] ^ signs1, signs1);
+        const int grid_l = iq_sign_positive_grid(grid[0], signs[l] & 0xf);
+        const int grid_h = iq_sign_positive_grid(grid[1], signs[l] >> 4);
         sumi2 = __dp4a(grid_l, *((const int *)q8 + 0), sumi2);
         sumi2 = __dp4a(grid_h, *((const int *)q8 + 1), sumi2);
         q8 += 8;
@@ -2383,10 +2394,9 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
     for (int l = 0; l < 4; ++l) {
         const uint32_t * grid1 = iq3xs_grid + (qs[2*l+0] | ((bq2->qh[ib32] << (8 - 2*l)) & 256));
         const uint32_t * grid2 = iq3xs_grid + (qs[2*l+1] | ((bq2->qh[ib32] << (7 - 2*l)) & 256));
-        uint32_t signs0 = __vcmpeq4(((bq2->signs[4*ib32+l] & 0xf) * 0x01010101) & 0x08040201, 0x08040201);
-        uint32_t signs1 = __vcmpeq4(((bq2->signs[4*ib32+l] >>  4) * 0x01010101) & 0x08040201, 0x08040201);
-        const int grid_l = __vsub4(grid1[0] ^ signs0, signs0);
-        const int grid_h = __vsub4(grid2[0] ^ signs1, signs1);
+        const uint8_t signs = bq2->signs[4*ib32+l];
+        const int grid_l = iq_sign_positive_grid(grid1[0], signs & 0xf);
+        const int grid_h = iq_sign_positive_grid(grid2[0], signs >> 4);
         sumi = __dp4a(grid_l, *((int *)q8+0), sumi);
         sumi = __dp4a(grid_h, *((int *)q8+1), sumi);
         q8 += 8;
@@ -2706,7 +2716,8 @@ static __device__ __forceinline__ float vec_dot_iq_v4_mul_mat(
 #pragma unroll
     for (int l = 0; l < 8; ++l) {
         const int w = w0 + 2*l;
-        sumi[l >> 2] += __dp4a(ql[w+1], yq[w+1], __dp4a(ql[w], yq[w], 0));
+        int & sum = sumi[l >> 2];
+        sum = __dp4a(ql[w+1], yq[w+1], __dp4a(ql[w], yq[w], sum));
     }
 
     return y_df[j*(WARP_SIZE_GGUF/QI8_1) + b0 + 0] * (scf[i*8 + (k>>4)*4 + b0 + 0] * (float)sumi[0])
@@ -2731,7 +2742,8 @@ static __device__ __forceinline__ float vec_dot_iq_v8_mul_mat(
 #pragma unroll
     for (int l = 0; l < 8; ++l) {
         const int w = w0 + 2*l;
-        sumi[2*(l >> 2) + ((l >> 1) & 1)] += __dp4a(ql[w+1], yq[w+1], __dp4a(ql[w], yq[w], 0));
+        int & sum = sumi[2*(l >> 2) + ((l >> 1) & 1)];
+        sum = __dp4a(ql[w+1], yq[w+1], __dp4a(ql[w], yq[w], sum));
     }
 
     const float * row = scf + i*16 + (k >> 4)*8;

@@ -48,8 +48,8 @@ def _stage_resident_experts(
         tl.store(output + expert * EXPERT_ELEMENTS + offsets, values, valid)
 
 
-def use_gfx906_qwen4exp_decode_defaults(config) -> bool:
-    """Use measured decode policies only for the validated serving workload."""
+def use_gfx906_gguf_expert_cache(config) -> bool:
+    """Packed expert pointers and route observations share one eager stream."""
     if config is None:
         return False
     from vllm.platforms import current_platform
@@ -60,17 +60,24 @@ def use_gfx906_qwen4exp_decode_defaults(config) -> bool:
     if model is None:
         return False
     if (
-        model.hf_text_config.model_type not in ("qwen4_exp", "qwen4_exp_text")
-        or model.quantization != "gguf"
+        model.quantization != "gguf"
         or model.dtype != torch.float16
         or not model.enforce_eager
-        or config.scheduler_config.max_num_seqs != 1
-        or config.parallel_config.enable_dbo
+        or config.parallel_config.use_ubatching
     ):
         return False
     from vllm.platforms.rocm import on_gfx906
 
     return on_gfx906()
+
+
+def use_gfx906_qwen4exp_decode_defaults(config) -> bool:
+    return (
+        use_gfx906_gguf_expert_cache(config)
+        and config.scheduler_config.max_num_seqs == 1
+        and config.model_config.hf_text_config.model_type
+        in ("qwen4_exp", "qwen4_exp_text")
+    )
 
 
 class GGUFMoEStaging:
@@ -102,15 +109,6 @@ class GGUFMoEStaging:
             stream = torch.cuda.current_stream(self.device)
             if self.done is not None:
                 stream.wait_event(self.done)
-            sources = (
-                cache.prepare_staging(scratch_bytes)
-                if cache is not None and cache.pool is self
-                else None
-            )
-            if sources is None:
-                self.generation += 1
-            self._resident_sources = sources or {}
-            self._scratch_bytes = scratch_bytes if sources is not None else 0
             self._route_ids = None
             self._route_index = None
             self._route_count = 0
@@ -124,6 +122,24 @@ class GGUFMoEStaging:
                     self._route_ids = route_ids
                     self._route_index = route_index.to(topk_ids.dtype).view_as(topk_ids)
                     self._route_count = route_ids.numel()
+                    # Both compact projections have one packed row per expert.
+                    scratch_bytes = (scratch_bytes // expert_count) * self._route_count
+            if scratch_bytes and not self._ensure_capacity(scratch_bytes):
+                # UVA fallback must use original expert IDs, not compact IDs
+                # indexing a matrix we could not stage.
+                self._route_ids = None
+                self._route_index = None
+                self._route_count = 0
+                scratch_bytes = 0
+            sources = (
+                cache.prepare_staging(scratch_bytes)
+                if cache is not None and cache.pool is self
+                else None
+            )
+            if sources is None:
+                self.generation += 1
+            self._resident_sources = sources or {}
+            self._scratch_bytes = scratch_bytes if sources is not None else 0
             try:
                 yield self
             finally:
@@ -159,34 +175,44 @@ class GGUFMoEStaging:
     def effective_expert_count(self, default: int) -> int:
         return self._route_count or default
 
+    def _ensure_capacity(self, size: int) -> bool:
+        """Allocate only the current lease's matrix capacity, within the limit."""
+        if not 0 < size <= self.max_bytes:
+            return False
+        current = self.buffer.numel() if self.buffer is not None else 0
+        if size <= current:
+            return True
+        alignment = 64 << 20
+        target = min(self.max_bytes, (size + alignment - 1) // alignment * alignment)
+        try:
+            buffer = torch.empty(target, dtype=torch.uint8, device=self.device)
+        except torch.cuda.OutOfMemoryError:
+            self.max_bytes = current
+            logger.warning_once(
+                "Insufficient memory to grow GGUF MoE prefill staging; "
+                "retaining its current capacity and using UVA for larger matrices."
+            )
+            return False
+        if self.buffer is not None:
+            # The lease waited on the last consumer. Keep the old allocation
+            # alive until that wait has completed even when streams differ.
+            self.buffer.record_stream(torch.cuda.current_stream(self.device))
+        self.buffer = buffer
+        self.generation += 1
+        self._resident_sources = {}
+        self._scratch_bytes = 0
+        return True
+
     def stage(self, weight: torch.Tensor, offloaded: bool) -> torch.Tensor:
         size = weight.numel() * weight.element_size()
         if not offloaded or not weight.is_contiguous() or size > self.max_bytes:
             return weight
-        if self.buffer is None:
-            try:
-                self.buffer = torch.empty(
-                    self.max_bytes, dtype=torch.uint8, device=self.device
-                )
-            except torch.cuda.OutOfMemoryError:
-                self.max_bytes = 0
-                logger.warning_once(
-                    "Insufficient memory for GGUF MoE prefill staging; "
-                    "using UVA expert reads. Increase CPU offload or reduce "
-                    "VLLM_GGUF_MOE_PREFILL_STAGING_MB."
-                )
-                return weight
-        if self._scratch_bytes and size > self._scratch_bytes:
-            # A caller exceeding its declared prefix loses residency before
-            # any copy can overwrite a protected source.
-            self.generation += 1
-            self._resident_sources = {}
-            self._scratch_bytes = 0
         if self._route_ids is not None:
             row_shape = weight.shape[1:]
             size = self._route_count * weight[0].numel() * weight.element_size()
-            if size > self.max_bytes:
-                return weight
+        if not self._ensure_capacity(size):
+            return weight
+        if self._route_ids is not None:
             staged = (
                 self.buffer[:size]
                 .view(weight.dtype)
@@ -194,6 +220,11 @@ class GGUFMoEStaging:
             )
         else:
             staged = self.buffer[:size].view(weight.dtype).view(weight.shape)
+        if self._scratch_bytes and size > self._scratch_bytes:
+            # Discard protected pointers before writing past the declared prefix.
+            self.generation += 1
+            self._resident_sources = {}
+            self._scratch_bytes = 0
         source = self._resident_sources.get(weight.data_ptr())
         if source is not None:
             pointers, alignment = source

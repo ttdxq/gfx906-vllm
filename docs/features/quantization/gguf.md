@@ -74,10 +74,13 @@ two images or one video per request. Set pixel and frame limits through
 `--mm-processor-kwargs` to fit the available memory. Device-side input
 normalization uses the same GGUF processor metadata as CPU preprocessing.
 Use `--language-model-only` to select the text architecture and omit the
-vision tower even when a projector file is present; this also preserves
-automatic text prefill sizing.
+vision tower even when a projector file is present.
 
 The AMD QSA backend supports FP16 activations and FP16 main and indexer caches.
+On gfx906, long prefills with four 128-wide FP16 indexer heads reuse paged keys
+across query rows while scoring the full visible history of each row.
+The scorer specializes single-request tiles and pads aligned score rows to
+spread writes across memory partitions within the same workspace budget.
 Native single-token QSA decode reuses submission plans within bounded workspace
 capacity buckets. Exact visible lengths remain GPU inputs, preserving sparse
 selection as the context grows and rebuilding at capacity or layout changes.
@@ -90,11 +93,15 @@ For the IQ2_XS checkpoint, the Q4_0 PLE table occupies about 26.8 GiB of host
 memory across the tensor-parallel ranks, rather than about 95.4 GiB as FP16.
 GGUF checkpoints with more than one PLE table are currently unsupported.
 
-Single-request eager FP16 serving on gfx906 also caches supported CPU-offloaded
-GGUF experts in the prefill staging allocation. Profiling starts with a
-512 MiB allocation. For text serving without speculative decoding, startup
-can grow it after KV allocation and warmup using measured free memory, while
-reserving the profiled activation peak and 512 MiB for runtime workspaces.
+On gfx906, eager FP16 GGUF MoE can cache CPU-offloaded expert projections in
+the prefill staging allocation. Profiling starts with a 512 MiB allocation.
+Without speculative decoding or microbatching, startup can grow it using
+per-rank free memory after reserving KV and measured execution workspaces.
+Automatic KV sizing keeps room for the configured context and concurrency
+before assigning excess memory to the expert pool. A fixed KV reservation
+keeps its specified budget.
+For static KV, startup measures a prefill step with the KV cache in place
+and accounts for allocator reservation growth before expanding the pool.
 An explicit `VLLM_GGUF_MOE_PREFILL_STAGING_MB` fixes the capacity and disables
 automatic growth. The cache uses actual packed expert sizes and route frequencies
 to distribute space across layers, changing partitions only when predicted
@@ -126,16 +133,10 @@ vllm serve /path/to/Swift-1.5-Qwen3.8-Flash-Next-IQ2_XS-00001-of-00002.gguf \
 ```
 
 The FP32 recurrent cache is independent of the FP16 QSA caches. On gfx906,
-eager text-only Qwen4Exp GGUF serving with local single-GPU or tensor-parallel
-execution automatically chooses a batch token budget when both
-`--max-num-batched-tokens` and `--max-num-scheduled-tokens` are omitted. This
-mode applies to chunked prefill without speculative decoding or LoRA. The
-engine profiles candidates up to 4,096 tokens and uses the largest one that
-leaves enough memory on every rank for KV, recurrent state, and runtime
-attention scratch. A fixed `--kv-cache-memory-bytes` takes precedence over
-the utilization target for KV sizing. The scheduler still aligns prefill
-chunks to recurrent cache boundaries. The startup log reports the selected
-budget. Set `--max-num-batched-tokens` to use a fixed value.
+[automatic prefill sizing](../../configuration/optimization.md#performance-tuning-with-chunked-prefill)
+applies to local text generation and chunkable multimodal models without
+speculative decoding or LoRA. The scheduler aligns chunks to recurrent cache
+boundaries where required. Set `--max-num-batched-tokens` to use a fixed value.
 
 On gfx906, Qwen4Exp uses the parallel FLA chunk algorithm for GDN prefill,
 including continuation from FP32 recurrent state. Packed recurrent decode

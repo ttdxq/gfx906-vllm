@@ -58,6 +58,7 @@ from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
+from vllm.utils.mem_constants import MiB_bytes
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -68,9 +69,8 @@ from vllm.v1.core.sched.diffusion_scheduler import (
     diffusion_canvas_width,
 )
 from vllm.v1.core.sched.interface import PauseState
-from vllm.utils.mem_constants import MiB_bytes
-from vllm.v1.core.sched.prefill_budget import prefill_probe_sizes
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.prefill_budget import next_prefill_probe, prefill_probe_sizes
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -9959,6 +9959,11 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
 @pytest.mark.parametrize(
     ("capacity", "max_seqs", "free_mib", "expected"),
     [
+        (16384, 1, 6656, [12288, 8192, 4096, 2048, 768, 256]),
+        (16384, 1, 4608, [8192, 4096, 2048, 768, 256]),
+        (8192, 1, 4608, [8192, 4096, 2048, 768, 256]),
+        (8192, 1, 4607, [4096, 2048, 768, 256]),
+        (8192, 1, 2560, [4096, 2048, 768, 256]),
         (4096, 32, 2560, [4096, 2048, 768, 256]),
         (4096, 32, 2559, [2048, 768, 256]),
         (4096, 32, 895, [256]),
@@ -9969,6 +9974,33 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
 )
 def test_prefill_probe_sizes(capacity, max_seqs, free_mib, expected):
     assert prefill_probe_sizes(capacity, max_seqs, free_mib * MiB_bytes) == expected
+
+
+@pytest.mark.parametrize(
+    ("free_mib", "reserved_mib", "expected"),
+    [
+        (4096, 1536, [4096, 2048, 768, 256]),
+        (4095, 1536, [2048, 768, 256]),
+        (2175, 1536, []),
+        (1024, 1536, []),
+    ],
+)
+def test_prefill_probe_sizes_reserves_live_cache(free_mib, reserved_mib, expected):
+    assert (
+        prefill_probe_sizes(
+            4096,
+            1,
+            free_mib * MiB_bytes,
+            reserved_memory=reserved_mib * MiB_bytes,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(("margin", "expected"), [(1023, None), (1024, 8192)])
+def test_next_prefill_probe_respects_the_tightest_rank(margin, expected):
+    sizes = prefill_probe_sizes(16384, 1)
+    assert next_prefill_probe(4096, sizes, [2048, margin], [512, 1024]) == expected
 
 
 @pytest.mark.parametrize(

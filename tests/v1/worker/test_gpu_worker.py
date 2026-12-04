@@ -271,6 +271,70 @@ def test_scoped_max_split_ignores_async_allocator(monkeypatch):
     set_settings.assert_not_called()
 
 
+@pytest.mark.parametrize("budget", ["fits", "reservation", "peak"])
+@create_new_process_for_each_test("spawn")
+def test_fixed_kv_cache_preserves_profile_and_runtime_headroom(tmp_path, budget):
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import cleanup_dist_env_and_memory
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.network_utils import get_open_port
+    from vllm.v1.core.sched.prefill_budget import PREFILL_RUNTIME_HEADROOM
+
+    LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=128,
+            hidden_size=256,
+            intermediate_size=256,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            max_position_embeddings=128,
+        )
+    ).save_pretrained(tmp_path)
+    config = EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="half",
+        attention_config={"backend": "TRITON_ATTN"},
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.1,
+        kv_cache_memory_bytes=1 << 20,
+    ).create_engine_config()
+    worker = gpu_worker.Worker(
+        config,
+        local_rank=0,
+        rank=0,
+        distributed_init_method=f"tcp://127.0.0.1:{get_open_port()}",
+    )
+    try:
+        with set_current_vllm_config(config):
+            worker.init_device()
+            worker.load_model()
+        if budget == "fits":
+            assert worker.determine_available_memory() == 1 << 20
+            assert worker._gguf_cache_profile_headroom >= 0
+        else:
+            free = worker.get_prefill_profile_free_memory()
+            # No large allocation is needed: only the reservation is changed.
+            config.cache_config.kv_cache_memory_bytes = (
+                free if budget == "reservation" else free - PREFILL_RUNTIME_HEADROOM
+            )
+            message = (
+                "Fixed KV cache requires"
+                if budget == "reservation"
+                else "Startup profiling leaves only"
+            )
+            with pytest.raises(ValueError, match=message):
+                worker.determine_available_memory()
+    finally:
+        cleanup_dist_env_and_memory()
+
+
 @pytest.mark.parametrize("kv_cache_memory_bytes", [None, 1])
 def test_memory_profile_bounds_decode_logits_rows(tmp_path, kv_cache_memory_bytes):
     """ROCm decode workspace uses max_num_seqs during startup profiling."""

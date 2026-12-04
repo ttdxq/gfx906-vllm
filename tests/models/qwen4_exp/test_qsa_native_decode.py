@@ -64,10 +64,11 @@ def test_native_qsa_replay_revalidates_aliases_offsets_strides_and_dtype():
     stream.synchronize()
 
 
-def _attention(tmp_path, mrope, token_topk, context_length):
+def _attention(tmp_path, mrope, token_topk, context_length, compilation_config=None):
     from transformers import Qwen4ExpTextConfig
 
     from vllm.config import (
+        CompilationConfig,
         ModelConfig,
         SchedulerConfig,
         VllmConfig,
@@ -103,6 +104,7 @@ def _attention(tmp_path, mrope, token_topk, context_length):
     config.save_pretrained(tmp_path)
     vllm_config = VllmConfig(
         model_config=ModelConfig(model=str(tmp_path), dtype="half", max_model_len=8192),
+        compilation_config=compilation_config or CompilationConfig(),
         scheduler_config=SchedulerConfig(
             max_model_len=8192,
             max_num_batched_tokens=8192,
@@ -137,7 +139,7 @@ def _attention(tmp_path, mrope, token_topk, context_length):
     attn.indexer.compressed_key_cache.kv_cache = torch.randn(
         pages, 4, 1, 128, device="cuda", dtype=torch.float16
     )
-    return attn
+    return attn, vllm_config
 
 
 @pytest.mark.parametrize("mrope", [False, True])
@@ -149,8 +151,8 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
 ):
     """Replay exact kernels over advancing state with freshly allocated inputs."""
     torch.manual_seed(4047)
-    attn = _attention(tmp_path, mrope, token_topk, context_length)
-    reference = _attention(tmp_path, mrope, token_topk, context_length)
+    attn, _ = _attention(tmp_path, mrope, token_topk, context_length)
+    reference, _ = _attention(tmp_path, mrope, token_topk, context_length)
     reference.load_state_dict(attn.state_dict())
     for step, position in enumerate(range(context_length - 1, context_length + 7)):
         reference.kv_cache = attn.kv_cache.clone()
@@ -271,3 +273,45 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
     builds = 2 if context_length in (4096, 4608) else 1
     assert attn._native_decode_plans.builds == builds
     assert attn._native_decode_plans.replays == 8 - builds
+
+
+@torch.inference_mode()
+def test_eager_qsa_forward_preserves_compiled_boundary(tmp_path, dist_init):
+    """Eager profile calls and Dynamo graphs use their intended QSA entry."""
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+    from vllm.forward_context import set_forward_context
+    from vllm.platforms.rocm import on_gfx906
+
+    attn, config = _attention(
+        tmp_path,
+        False,
+        32,
+        3,
+        CompilationConfig(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE),
+    )
+    hidden = torch.randn(1, 640, device="cuda", dtype=torch.float16)
+    positions = torch.tensor([0], device="cuda", dtype=torch.int64)
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    with set_forward_context(None, config):
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as profile:
+            expected = attn(positions, hidden)
+        opaque = any(
+            event.key == "vllm::qwen4_exp_qsa_prepare_with_output"
+            for event in profile.key_averages()
+        )
+        assert opaque == (not on_gfx906())
+        compiled = torch.compile(attn, backend=backend, fullgraph=True)
+        actual = compiled(positions, hidden)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert graphs
+    assert all(
+        any("qwen4_exp_qsa_prepare_with_output" in str(n.target) for n in g.graph.nodes)
+        for g in graphs
+    )

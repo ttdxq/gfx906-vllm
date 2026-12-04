@@ -14,6 +14,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.tile import tile_pointers
 
 from .index import prepare_chunk_indices
 from .op import make_tensor_descriptor
@@ -123,11 +124,11 @@ def solve_tril_16x16_kernel(
 
     offset = (i_t * 16) % BT
     if not USE_TMA:
-        p_A = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * 16, offset), (16, 16), (1, 0)
+        p_A, p_A_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * 16, offset), (16, 16)
         )
         # [16, 16]
-        b_A = tl.load(p_A, boundary_check=(0, 1)).to(tl.float32)
+        b_A = tl.load(p_A, mask=p_A_mask, other=0).to(tl.float32)
     else:
         desc = make_tensor_descriptor(A, [T, BT], [H * BT, 1], [16, 16])
         desc_o = make_tensor_descriptor(Ai, [T, 16], [H * 16, 1], [16, 16])
@@ -141,13 +142,13 @@ def solve_tril_16x16_kernel(
         b_A = tl.where((o_i == i)[:, None], b_a, b_A)
     b_A += m_I
     if not USE_TMA:
-        p_Ai = tl.make_block_ptr(
-            Ai, (T, 16), (H * 16, 1), (i_t * 16, 0), (16, 16), (1, 0)
+        p_Ai, p_Ai_mask = tile_pointers(
+            Ai, (T, 16), (H * 16, 1), (i_t * 16, 0), (16, 16)
         )
         tl.store(
             p_Ai,
             b_A.to(p_Ai.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_mask,
         )
     else:
         desc_o.store([i_t * 16, 0], b_A.to(desc_o.dtype, fp_downcast_rounding="rtne"))
@@ -197,14 +198,14 @@ def merge_16x16_to_32x32_inverse_kernel(
     Ai += (bos * H + i_h) * BT
 
     if not USE_TMA:
-        p_A_11 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT, 0), (16, 16), (1, 0)
+        p_A_11, p_A_11_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT, 0), (16, 16)
         )
-        p_A_22 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT + 16, 16), (16, 16), (1, 0)
+        p_A_22, p_A_22_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT + 16, 16), (16, 16)
         )
-        b_Ai_11 = tl.load(p_A_11, boundary_check=(0, 1)).to(tl.float32)
-        b_Ai_22 = tl.load(p_A_22, boundary_check=(0, 1)).to(tl.float32)
+        b_Ai_11 = tl.load(p_A_11, mask=p_A_11_mask, other=0).to(tl.float32)
+        b_Ai_22 = tl.load(p_A_22, mask=p_A_22_mask, other=0).to(tl.float32)
     else:
         desc = make_tensor_descriptor(A, [T, BT], [H * BT, 1], [16, 16])
         desc_o = make_tensor_descriptor(Ai, [T, BT], [H * BT, 1], [16, 16])
@@ -228,10 +229,10 @@ def merge_16x16_to_32x32_inverse_kernel(
     b_Ai_22 += m_I
 
     if not USE_TMA:
-        p_A_21 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT + 16, 0), (16, 16), (1, 0)
+        p_A_21, p_A_21_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT + 16, 0), (16, 16)
         )
-        b_A_21 = tl.load(p_A_21, boundary_check=(0, 1)).to(tl.float32)
+        b_A_21 = tl.load(p_A_21, mask=p_A_21_mask, other=0).to(tl.float32)
     else:
         b_A_21 = desc.load([i_t * BT + 16, 0]).to(tl.float32)
 
@@ -242,29 +243,29 @@ def merge_16x16_to_32x32_inverse_kernel(
     )
 
     if not USE_TMA:
-        p_Ai_11 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT, 0), (16, 16), (1, 0)
+        p_Ai_11, p_Ai_11_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT, 0), (16, 16)
         )
-        p_Ai_21 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT + 16, 0), (16, 16), (1, 0)
+        p_Ai_21, p_Ai_21_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT + 16, 0), (16, 16)
         )
-        p_Ai_22 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT + 16, 16), (16, 16), (1, 0)
+        p_Ai_22, p_Ai_22_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT + 16, 16), (16, 16)
         )
         tl.store(
             p_Ai_11,
             b_Ai_11.to(p_Ai_11.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_11_mask,
         )
         tl.store(
             p_Ai_22,
             b_Ai_22.to(p_Ai_22.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_22_mask,
         )
         tl.store(
             p_Ai_21,
             b_Ai_21.to(p_Ai_21.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_21_mask,
         )
     else:
         desc_o.store(
@@ -322,22 +323,22 @@ def merge_16x16_to_64x64_inverse_kernel(
     Ai += (bos * H + i_h) * BT
 
     if not USE_TMA:
-        p_A_11 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT, 0), (16, 16), (1, 0)
+        p_A_11, p_A_11_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT, 0), (16, 16)
         )
-        p_A_22 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT + 16, 16), (16, 16), (1, 0)
+        p_A_22, p_A_22_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT + 16, 16), (16, 16)
         )
-        p_A_33 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT + 32, 32), (16, 16), (1, 0)
+        p_A_33, p_A_33_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT + 32, 32), (16, 16)
         )
-        p_A_44 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT + 48, 48), (16, 16), (1, 0)
+        p_A_44, p_A_44_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT + 48, 48), (16, 16)
         )
-        b_Ai_11 = tl.load(p_A_11, boundary_check=(0, 1)).to(tl.float32)
-        b_Ai_22 = tl.load(p_A_22, boundary_check=(0, 1)).to(tl.float32)
-        b_Ai_33 = tl.load(p_A_33, boundary_check=(0, 1)).to(tl.float32)
-        b_Ai_44 = tl.load(p_A_44, boundary_check=(0, 1)).to(tl.float32)
+        b_Ai_11 = tl.load(p_A_11, mask=p_A_11_mask, other=0).to(tl.float32)
+        b_Ai_22 = tl.load(p_A_22, mask=p_A_22_mask, other=0).to(tl.float32)
+        b_Ai_33 = tl.load(p_A_33, mask=p_A_33_mask, other=0).to(tl.float32)
+        b_Ai_44 = tl.load(p_A_44, mask=p_A_44_mask, other=0).to(tl.float32)
     else:
         desc = make_tensor_descriptor(A, [T, BT], [H * BT, 1], [16, 16])
         desc_o = make_tensor_descriptor(Ai, [T, BT], [H * BT, 1], [16, 16])
@@ -374,30 +375,30 @@ def merge_16x16_to_64x64_inverse_kernel(
     b_Ai_44 += m_I
 
     if not USE_TMA:
-        p_A_21 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT + 16, 0), (16, 16), (1, 0)
+        p_A_21, p_A_21_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT + 16, 0), (16, 16)
         )
-        p_A_31 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT + 32, 0), (16, 16), (1, 0)
+        p_A_31, p_A_31_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT + 32, 0), (16, 16)
         )
-        p_A_32 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT + 32, 16), (16, 16), (1, 0)
+        p_A_32, p_A_32_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT + 32, 16), (16, 16)
         )
-        p_A_41 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT + 48, 0), (16, 16), (1, 0)
+        p_A_41, p_A_41_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT + 48, 0), (16, 16)
         )
-        p_A_42 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT + 48, 16), (16, 16), (1, 0)
+        p_A_42, p_A_42_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT + 48, 16), (16, 16)
         )
-        p_A_43 = tl.make_block_ptr(
-            A, (T, BT), (H * BT, 1), (i_t * BT + 48, 32), (16, 16), (1, 0)
+        p_A_43, p_A_43_mask = tile_pointers(
+            A, (T, BT), (H * BT, 1), (i_t * BT + 48, 32), (16, 16)
         )
-        b_A_21 = tl.load(p_A_21, boundary_check=(0, 1)).to(tl.float32)
-        b_A_31 = tl.load(p_A_31, boundary_check=(0, 1)).to(tl.float32)
-        b_A_32 = tl.load(p_A_32, boundary_check=(0, 1)).to(tl.float32)
-        b_A_41 = tl.load(p_A_41, boundary_check=(0, 1)).to(tl.float32)
-        b_A_42 = tl.load(p_A_42, boundary_check=(0, 1)).to(tl.float32)
-        b_A_43 = tl.load(p_A_43, boundary_check=(0, 1)).to(tl.float32)
+        b_A_21 = tl.load(p_A_21, mask=p_A_21_mask, other=0).to(tl.float32)
+        b_A_31 = tl.load(p_A_31, mask=p_A_31_mask, other=0).to(tl.float32)
+        b_A_32 = tl.load(p_A_32, mask=p_A_32_mask, other=0).to(tl.float32)
+        b_A_41 = tl.load(p_A_41, mask=p_A_41_mask, other=0).to(tl.float32)
+        b_A_42 = tl.load(p_A_42, mask=p_A_42_mask, other=0).to(tl.float32)
+        b_A_43 = tl.load(p_A_43, mask=p_A_43_mask, other=0).to(tl.float32)
     else:
         b_A_21 = desc.load([i_t * BT + 16, 0]).to(tl.float32)
         b_A_31 = desc.load([i_t * BT + 32, 0]).to(tl.float32)
@@ -443,85 +444,85 @@ def merge_16x16_to_64x64_inverse_kernel(
     )
 
     if not USE_TMA:
-        p_Ai_11 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT, 0), (16, 16), (1, 0)
+        p_Ai_11, p_Ai_11_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT, 0), (16, 16)
         )
-        p_Ai_22 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT + 16, 16), (16, 16), (1, 0)
+        p_Ai_22, p_Ai_22_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT + 16, 16), (16, 16)
         )
-        p_Ai_33 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT + 32, 32), (16, 16), (1, 0)
+        p_Ai_33, p_Ai_33_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT + 32, 32), (16, 16)
         )
-        p_Ai_44 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 48), (16, 16), (1, 0)
+        p_Ai_44, p_Ai_44_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 48), (16, 16)
         )
-        p_Ai_21 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT + 16, 0), (16, 16), (1, 0)
+        p_Ai_21, p_Ai_21_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT + 16, 0), (16, 16)
         )
-        p_Ai_31 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT + 32, 0), (16, 16), (1, 0)
+        p_Ai_31, p_Ai_31_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT + 32, 0), (16, 16)
         )
-        p_Ai_32 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT + 32, 16), (16, 16), (1, 0)
+        p_Ai_32, p_Ai_32_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT + 32, 16), (16, 16)
         )
-        p_Ai_41 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 0), (16, 16), (1, 0)
+        p_Ai_41, p_Ai_41_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 0), (16, 16)
         )
-        p_Ai_42 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 16), (16, 16), (1, 0)
+        p_Ai_42, p_Ai_42_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 16), (16, 16)
         )
-        p_Ai_43 = tl.make_block_ptr(
-            Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 32), (16, 16), (1, 0)
+        p_Ai_43, p_Ai_43_mask = tile_pointers(
+            Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 32), (16, 16)
         )
         tl.store(
             p_Ai_11,
             b_Ai_11.to(p_Ai_11.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_11_mask,
         )
         tl.store(
             p_Ai_22,
             b_Ai_22.to(p_Ai_22.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_22_mask,
         )
         tl.store(
             p_Ai_33,
             b_Ai_33.to(p_Ai_33.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_33_mask,
         )
         tl.store(
             p_Ai_44,
             b_Ai_44.to(p_Ai_44.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_44_mask,
         )
         tl.store(
             p_Ai_21,
             b_Ai_21.to(p_Ai_21.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_21_mask,
         )
         tl.store(
             p_Ai_31,
             b_Ai_31.to(p_Ai_31.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_31_mask,
         )
         tl.store(
             p_Ai_32,
             b_Ai_32.to(p_Ai_32.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_32_mask,
         )
         tl.store(
             p_Ai_41,
             b_Ai_41.to(p_Ai_41.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_41_mask,
         )
         tl.store(
             p_Ai_42,
             b_Ai_42.to(p_Ai_42.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_42_mask,
         )
         tl.store(
             p_Ai_43,
             b_Ai_43.to(p_Ai_43.dtype.element_ty, fp_downcast_rounding="rtne"),
-            boundary_check=(0, 1),
+            mask=p_Ai_43_mask,
         )
     else:
         desc_o.store(

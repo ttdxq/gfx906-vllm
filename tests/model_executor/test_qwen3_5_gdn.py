@@ -399,6 +399,7 @@ def test_shared_gdn_calls_registered_core_op(monkeypatch):
     module = object.__new__(GatedDeltaNetAttention)
     torch.nn.Module.__init__(module)
 
+    module._direct_eager_core = False
     module.gqa_interleaved_layout = False
     module.key_dim = 4
     module.value_dim = 4

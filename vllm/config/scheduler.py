@@ -41,7 +41,7 @@ class SchedulerConfig:
     DEFAULT_MAX_NUM_BATCHED_TOKENS: ClassVar[int] = 2048
     DEFAULT_MAX_NUM_BATCHED_TOKENS_FOR_BATCHED_DP: ClassVar[int] = 256
     DEFAULT_MAX_NUM_SEQS: ClassVar[int] = 128
-    MAX_AUTO_PREFILL_TOKENS: ClassVar[int] = 4096
+    MAX_AUTO_PREFILL_TOKENS: ClassVar[int] = 16384
 
     runner_type: RunnerType = "generate"
     """The runner type to launch for the model."""

@@ -670,7 +670,7 @@ __global__ void moe_weighted_sum_kernel(
     scalar_t* __restrict__ out,          // [..., d]
     const scalar_t* __restrict__ input,  // [..., topk, d]
     const weight_t* __restrict__ weights,
-    const int d) {
+    const int d, const int64_t output_stride) {
   const int64_t token_idx = blockIdx.x;
   for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
     scalar_t x = 0.0;
@@ -682,7 +682,7 @@ __global__ void moe_weighted_sum_kernel(
           static_cast<float>(VLLM_LDG(&weights[token_idx * TOPK + k]));
       x += static_cast<scalar_t>(static_cast<float>(value) * weight);
     }
-    out[token_idx * d + idx] = x;
+    out[token_idx * output_stride + idx] = x;
   }
 }
 
@@ -692,7 +692,7 @@ __global__ void moe_weighted_sum_dynamic_kernel(
     scalar_t* __restrict__ out,          // [..., d]
     const scalar_t* __restrict__ input,  // [..., topk, d]
     const weight_t* __restrict__ weights,
-    const int d, const int topk) {
+    const int d, const int topk, const int64_t output_stride) {
   const int64_t token_idx = blockIdx.x;
   for (int64_t idx = blockIdx.y * blockDim.x + threadIdx.x; idx < d;
        idx += gridDim.y * blockDim.x) {
@@ -704,7 +704,7 @@ __global__ void moe_weighted_sum_dynamic_kernel(
           static_cast<float>(VLLM_LDG(&weights[token_idx * topk + k]));
       x += static_cast<scalar_t>(static_cast<float>(value) * weight);
     }
-    out[token_idx * d + idx] = x;
+    out[token_idx * output_stride + idx] = x;
   }
 }
 
@@ -1226,6 +1226,9 @@ void moe_weighted_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidd
       "weights must be float32 or match input dtype");
 
   const int hidden_size = input.size(-1);
+  STD_TORCH_CHECK(output.stride(1) == 1 && output.stride(0) >= hidden_size,
+                  "output must have contiguous hidden rows without overlap");
+  const int64_t output_stride = output.stride(0);
   const int64_t num_tokens = output.numel() / hidden_size;
   const int topk = input.size(1);
 
@@ -1248,7 +1251,7 @@ void moe_weighted_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidd
                       input.const_data_ptr()),                            \
                   reinterpret_cast<const float*>(                        \
                       weights.const_data_ptr()),                          \
-                  hidden_size);                                           \
+                  hidden_size, output_stride);                            \
         } else {                                                          \
           vllm::moe::moe_weighted_sum_kernel<scalar_t, scalar_t,          \
                                               TOPK_VALUE>                 \
@@ -1258,7 +1261,7 @@ void moe_weighted_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidd
                       input.const_data_ptr()),                            \
                   reinterpret_cast<const scalar_t*>(                      \
                       weights.const_data_ptr()),                          \
-                  hidden_size);                                           \
+                  hidden_size, output_stride);                            \
         }                                                                 \
       })
 
@@ -1291,7 +1294,7 @@ void moe_weighted_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidd
                           input.const_data_ptr()),
                       reinterpret_cast<const float*>(
                           weights.const_data_ptr()),
-                      hidden_size, topk);
+                      hidden_size, topk, output_stride);
             } else {
               vllm::moe::moe_weighted_sum_dynamic_kernel<scalar_t, scalar_t>
                   <<<grid, block, 0, stream>>>(
@@ -1300,7 +1303,7 @@ void moe_weighted_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidd
                           input.const_data_ptr()),
                       reinterpret_cast<const scalar_t*>(
                           weights.const_data_ptr()),
-                      hidden_size, topk);
+                      hidden_size, topk, output_stride);
             }
           });
       break;

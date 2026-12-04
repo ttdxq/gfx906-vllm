@@ -18,6 +18,7 @@ from torch.nn.parameter import Parameter, UninitializedParameter
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config_or_none
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEMethodBase,
@@ -41,7 +42,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
     GGUFMoEStaging,
     get_gguf_moe_staging,
-    use_gfx906_qwen4exp_decode_defaults,
+    use_gfx906_gguf_expert_cache,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -1093,6 +1094,14 @@ def _fused_mul_mat_gguf(
             from vllm.platforms.rocm import on_gfx906
 
             if on_gfx906():
+                if (
+                    not torch.compiler.is_compiling()
+                    and type(x) is torch.Tensor
+                    and x.is_inference()
+                ):
+                    from vllm.models.qwen4_exp.amd.low_latency_gemm import _hc_gemv
+
+                    return _hc_gemv(x, qweight)
                 return torch.ops.vllm.qwen4_exp_gemv_gfx906(x, qweight)
         if ENABLE_GGUF_LINEAR_PROFILE:
             _gguf_linear_profile_hit("single_unquantized", x, [qweight], [qweight_type])
@@ -1968,6 +1977,8 @@ def try_gguf_sigmoid_gated_out_proj_mmvq(
     gate: torch.Tensor,
     out_layer: torch.nn.Module,
     bias: torch.Tensor | None = None,
+    *,
+    allow_tp_reduce: bool = False,
 ) -> torch.Tensor | None:
     if not ENABLE_GGUF_SIGMOID_GATED_OUT_PROJ_MMVQ:
         return None
@@ -1993,7 +2004,12 @@ def try_gguf_sigmoid_gated_out_proj_mmvq(
     if (
         getattr(out_layer, "reduce_results", False)
         and getattr(out_layer, "tp_size", 1) > 1
+        and not allow_tp_reduce
     ):
+        return None
+    if type(getattr(out_layer, "quant_method", None)) is not GGUFLinearMethod:
+        return None
+    if getattr(out_layer, "bias", None) is not None:
         return None
     if getattr(out_layer, "return_bias", True) is not True:
         return None
@@ -2036,6 +2052,13 @@ def try_gguf_sigmoid_gated_out_proj_mmvq(
     )
     if bias is not None:
         out.add_(bias)
+    if (
+        getattr(out_layer, "reduce_results", False)
+        and getattr(out_layer, "tp_size", 1) > 1
+    ):
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        out = tensor_model_parallel_all_reduce(out)
     return out
 
 
@@ -2056,10 +2079,9 @@ def _fused_moe_gguf(
     expert_cache = None
     if (
         os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE", str(int(expert_cache_default))) == "1"
-        and w1_offloaded
-        and w2_offloaded
-        and qweight_type in (6, 8, 18, 20, 21, 23)
-        and qweight_type2 in (6, 8, 18, 20, 21, 23)
+        and (w1_offloaded or w2_offloaded)
+        and qweight_type in MOE_MMVQ_QUANT_TYPES
+        and qweight_type2 in MOE_MMVQ_QUANT_TYPES
         and activation == "silu"
         and w1.is_contiguous()
         and w2.is_contiguous()
@@ -2073,12 +2095,29 @@ def _fused_moe_gguf(
         from vllm.platforms.rocm import on_gfx906
 
         if on_gfx906():
-            expert_cache = get_gguf_expert_cache(x.device)
-            entry = expert_cache.observe(
-                w1, w2, topk_ids, expert_cache_decode_tokens
+            num_tokens = x.shape[0]
+            is_decode = (
+                get_forward_context().is_decode
+                if is_forward_context_available()
+                else None
             )
+            if is_decode is None:
+                is_decode = 0 < num_tokens <= expert_cache_decode_tokens
+            entry = None
+            # Preserve grouped MMQ when a large decode batch can reuse experts.
+            if not is_decode or not (
+                _gguf_moe_use_mmq(qweight_type, num_tokens)
+                or _gguf_moe_use_mmq(qweight_type2, num_tokens)
+            ):
+                expert_cache = get_gguf_expert_cache(x.device)
+                entry = expert_cache.observe(
+                    w1,
+                    w2,
+                    topk_ids,
+                    offloaded=(w1_offloaded, w2_offloaded),
+                    is_decode=is_decode,
+                )
             if entry is not None:
-                num_tokens = x.shape[0]
                 top_k = topk_ids.shape[1]
                 if (
                     x.is_contiguous()
@@ -2180,6 +2219,21 @@ def _fused_moe_gguf(
         )
 
 
+def _gguf_moe_down_rows(x: torch.Tensor, rows: int, top_k: int) -> int:
+    # A long prompt can need hundreds of MiB for [tokens, top_k, hidden].
+    # Bound the live routed output when UVA weights compete for staging space.
+    bytes_per_row = x.shape[0] * top_k * x.element_size()
+    if bytes_per_row * rows <= 256 * (1 << 20) or not current_platform.is_rocm():
+        return rows
+    from vllm.model_executor.offloader import UVAOffloader, get_offloader
+    from vllm.platforms.rocm import on_gfx906
+
+    offloader = get_offloader()
+    if not isinstance(offloader, UVAOffloader) or not on_gfx906():
+        return rows
+    return min(rows, 1024, max(64, (256 * (1 << 20) // bytes_per_row // 64) * 64))
+
+
 def _fused_moe_gguf_impl(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -2265,6 +2319,7 @@ def _fused_moe_gguf_impl(
             product_top_k,
             tokens,
             fused_silu=False,
+            quant_x=None,
         ):
             dispatch_input = inp[:, : inp.shape[1] // 2] if fused_silu else inp
             token_tile = _gguf_moe_prefill_token_tile(
@@ -2285,6 +2340,7 @@ def _fused_moe_gguf_impl(
                 tokens,
                 block_size=token_tile,
                 fused_silu=fused_silu,
+                quant_x=quant_x,
             )
 
         out = timer.record(
@@ -2311,6 +2367,43 @@ def _fused_moe_gguf_impl(
         )
         if not fused_silu:
             out = timer.record("act", lambda: act(out))
+        down_rows = w2.shape[1]
+        band_rows = _gguf_moe_down_rows(x, down_rows, top_k) if w2_mmq else down_rows
+        if band_rows < down_rows:
+            staged = staging.stage(w2, w2_offloaded) if staging is not None else w2
+            quant_x = timer.record(
+                "quant_w2",
+                lambda: (
+                    ops.ggml_silu_and_mul_quantize_row_q8_1(out)
+                    if fused_silu
+                    else ops.ggml_quantize_row_q8_1(out)
+                ),
+            )
+            result = torch.empty_like(x)
+            for start in range(0, down_rows, band_rows):
+                weight = staged[:, start : start + band_rows]
+                width = weight.shape[1]
+                routed = mmq(
+                    out,
+                    weight,
+                    qweight_type2,
+                    False,
+                    1,
+                    num_tokens * top_k,
+                    fused_silu=fused_silu,
+                    quant_x=quant_x,
+                )
+                reduced = (
+                    result[:, start : start + width]
+                    if use_weighted_sum
+                    else x.new_empty((num_tokens, width))
+                )
+                reduce_expert_outputs(routed.view(num_tokens, top_k, width), reduced)
+                if not use_weighted_sum:
+                    result[:, start : start + width].copy_(reduced)
+                del routed, reduced
+            timer.report()
+            return result
         out = timer.record(
             "w2",
             lambda: (
@@ -3234,7 +3327,7 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         super().__init__(moe)
         self.quant_config = quant_config
         vllm_config = get_current_vllm_config_or_none()
-        self._expert_cache_default = use_gfx906_qwen4exp_decode_defaults(vllm_config)
+        self._expert_cache_default = use_gfx906_gguf_expert_cache(vllm_config)
         self._expert_cache_decode_tokens = 1
         if vllm_config is not None:
             self._expert_cache_decode_tokens = (

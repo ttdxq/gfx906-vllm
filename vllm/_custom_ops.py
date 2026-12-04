@@ -899,6 +899,9 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna3
             (a.size(0), b_q_weight.size(1)), dtype=a.dtype, device=a.device
         )
 
+
+if hasattr(torch.ops._C, "ggml_mul_mat_vec_a8"):
+
     @register_fake("_C::ggml_mul_mat_vec_a8")
     def _ggml_mul_mat_vec_a8_fake(
         W: torch.Tensor,
@@ -1137,9 +1140,10 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna3
         tokens: torch.SymInt,
         block_size: int = 0,
         fused_silu: bool = False,
+        quant_x: torch.Tensor | None = None,
     ) -> torch.Tensor:
         tokens = X.size(0)
-        return torch.empty((tokens * top_k, row), dtype=torch.float16, device=W.device)
+        return torch.empty((tokens * top_k, row), dtype=X.dtype, device=W.device)
 
 
 def moe_gptq_gemm_rdna3(
@@ -2764,6 +2768,7 @@ def ggml_moe_a8(
     tokens: int,
     block_size: int = 0,
     fused_silu: bool = False,
+    quant_x: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.ops._C.ggml_moe_a8(
         X,
@@ -2777,6 +2782,7 @@ def ggml_moe_a8(
         tokens,
         block_size,
         fused_silu,
+        quant_x,
     )
 
 

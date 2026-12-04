@@ -30,6 +30,7 @@ from vllm.utils.vmm_driver import (
     MEM_HANDLE_TYPE_FABRIC,
     MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
 )
+from vllm.v1.core.sched.prefill_budget import PREFILL_RUNTIME_HEADROOM
 from vllm.v1.hisparse.binding import rebind_hisparse_device_caches
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -43,6 +44,9 @@ from vllm.v1.worker.utils import layer_kernel_block_size, layer_spec_for_tensor
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+        GGUFMoEExpertCache,
+    )
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
@@ -632,6 +636,9 @@ def measure_kv_cache_blocks(
     *,
     init_free_memory: int,
     requested_memory: int,
+    expert_cache: "GGUFMoEExpertCache | None" = None,
+    reserved_kv_blocks: int = 0,
+    probe_only: bool = False,
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
 
@@ -640,20 +647,41 @@ def measure_kv_cache_blocks(
     first: its blocks may not fit the large workspaces the first real steps
     allocate. Then caps torch's caching allocator to leave
     KV_CACHE_NON_TORCH_RESERVE_BYTES free for allocations outside it.
+    A probe reports capacity before growing the expert cache or setting a cap.
     """
     torch.accelerator.synchronize()
     gc.collect()
     torch.accelerator.empty_cache()
     free_memory = current_platform.free_device_memory(device)
     transient_peak = kv_cache.reserved_headroom_bytes
+    margin_floor = KV_CACHE_MARGIN_FLOOR_BYTES
+    if expert_cache is not None:
+        # Allocator growth measured during real warmup already includes
+        # fragmentation. Preserve the untracked ROCm and attention reserves.
+        measured_fragmentation = max(
+            0, kv_cache.torch_reserve_growth_bytes - transient_peak
+        )
+        margin_floor = max(
+            KV_CACHE_NON_TORCH_RESERVE_BYTES + PREFILL_RUNTIME_HEADROOM,
+            margin_floor - measured_fragmentation,
+        )
     measured = dict(
         init_free_memory=init_free_memory,
         free_memory=free_memory,
         committed_bytes=kv_cache.physical_bytes,
         transient_peak_bytes=transient_peak,
         torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
+        margin_floor_bytes=margin_floor,
     )
     available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
+    kv_cache_bytes = reserve_mm_ipc_gpu_memory(
+        available,
+        vllm_config.model_config.multimodal_config,
+        getattr(vllm_config.parallel_config, "_api_process_count", 1),
+    )
+    if probe_only:
+        return kv_cache.blocks_within(kv_cache_bytes)
+
     utilization = vllm_config.cache_config.gpu_memory_utilization
     # Explicit values just under 1.0 are mostly habits from estimate-based
     # sizing, which needed that headroom; this sizing measures it instead. Some
@@ -681,18 +709,25 @@ def measure_kv_cache_blocks(
                 format_gib(requested_memory),
                 format_gib(withheld),
             )
-    kv_cache_bytes = reserve_mm_ipc_gpu_memory(
-        available,
-        vllm_config.model_config.multimodal_config,
-        getattr(vllm_config.parallel_config, "_api_process_count", 1),
-    )
+    mm_reserve = available - kv_cache_bytes
+    if expert_cache is not None and reserved_kv_blocks <= kv_cache.capacity_blocks:
+        required_bytes = max(
+            kv_cache.physical_bytes_for(reserved_kv_blocks), kv_cache.physical_bytes
+        )
+        cache_bytes = expert_cache.reserve_extra_memory(
+            max(0, kv_cache_bytes - required_bytes)
+        )
+        if cache_bytes:
+            kv_cache_bytes -= cache_bytes
+            torch.accelerator.empty_cache()
+            free_memory = current_platform.free_device_memory(device)
     num_blocks = kv_cache.blocks_within(kv_cache_bytes)
     # Torch may grow into what stays free once the cache is extended, less the
     # memory kept for multimodal IPC and for allocations outside torch.
     left_free = (
         free_memory
         - (kv_cache.physical_bytes_for(num_blocks) - kv_cache.physical_bytes)
-        - (available - kv_cache_bytes)
+        - mm_reserve
         - KV_CACHE_NON_TORCH_RESERVE_BYTES
     )
     torch_memory_limit = torch.accelerator.memory_reserved(device) + max(left_free, 0)

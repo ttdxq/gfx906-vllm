@@ -85,55 +85,101 @@ This is a modified version of [vLLM](https://github.com/vllm-project/vllm) for A
 
 ## Requirements
 
-- **Hardware**: AMD gfx906 GPU (Radeon VII, Radeon Pro VII, Instinct MI50, or Instinct MI60)
-- **ROCm**: One of the following community-supported combinations; both require the kernel-mode driver:
-  - ROCm 6.3 + PyTorch 2.9 + triton-gfx906 v3.5.0+gfx906 (original compatibility stack)
-  - ROCm 7.2 + PyTorch 2.11 + Triton 3.8.0 (currently validated stack, using the native PyPI `triton` package)
-- **Python**: 3.11+
-- **Operating system**: Linux (tested on Ubuntu)
+The project now targets **ROCm 10.2** for builds and runtime.
 
-For the ROCm 6.3 Triton setup, see the
-[triton-gfx906 installation guide](https://github.com/nlzy/triton-gfx906/tree/v3.5.0+gfx906).
-The current dependency files default to the ROCm 7.2 stack. This stack requires
-rocBLAS Tensile files compatible with gfx906. Set `ROCBLAS_TENSILE_LIBPATH` when
-the files are stored outside the default search path.
+| Component | Requirement |
+| --- | --- |
+| GPU | AMD gfx906, including Radeon VII, Radeon Pro VII, Instinct MI50, and MI60 |
+| System | Linux x86_64, tested on Ubuntu 26.04 LTS. Requires a working AMDGPU kernel driver and access to `/dev/kfd` |
+| ROCm | 10.2 with the HIP development toolchain and rocBLAS 5.8 with gfx906 Tensile files |
+| Python | 3.11. The PyTorch and Triton wheels used here are tagged `cp311` |
+| PyTorch | Custom `2.15.0+rocm10.2.0.gfx906` build with TorchVision `0.29.2` and TorchAudio `2.11.1` built for the same stack |
+| Triton | AMD Triton `3.9.0+git0a6e13e6.rocm10.2.0` |
+| AMD SMI | `27.2.0` |
+| RCCL | `2.32.3` with `gfx906` device kernels built using ROCm 10.2 |
+
+vLLM built from the current source may be incompatible with older ROCm, PyTorch, or Triton environments. For earlier requirements and installation steps, see the [ROCm 7.2.4 README](https://github.com/ttdxq/gfx906-vllm/blob/rocm7.2.4/README_EN.md).
 
 ## Installation
 
-### Build from Source
+Run this command from the cloned repository. First install [uv](https://docs.astral.sh/uv/getting-started/installation/), the ROCm 10.2 development components, and the system build tools (`build-essential git pkg-config` on Ubuntu). Have the four wheels and the RCCL archive ready. Download them from [GitHub Releases](https://github.com/ttdxq/gfx906-vllm/releases) once published.
 
 ```bash
-# Install system dependencies
-sudo apt install python3-venv python3-dev
-
-# Clone the repository
-git clone https://github.com/ttdxq/gfx906-vllm.git
-cd gfx906-vllm
-
-# Create a virtual environment
-uv venv --python 3.12 .venv
-source .venv/bin/activate
-
-# Install the current ROCm 7.2 build and runtime dependencies
-uv pip install -r requirements/rocm-build.txt -r requirements/rocm.txt
-
-# Build and install vLLM
-MAX_JOBS=$(nproc) CMAKE_BUILD_PARALLEL_LEVEL=$(nproc) \
-  uv pip install --no-build-isolation -e .
+bash tools/install-gfx906.sh
 ```
 
-The commands above use the current ROCm 7.2 + PyTorch 2.11 dependency stack.
-To continue using the original ROCm 6.3 stack, prepare the matching PyTorch and
-Triton environment according to the triton-gfx906 installation guide. Do not
-mix the two ROCm/PyTorch/Triton dependency stacks.
+Press Enter to use the default ROCm path, `/opt/rocm/core-10.2`. When prompted, enter the directory containing the four wheels. You can store them anywhere. The installer finds the RCCL archive in that directory or asks for its path. If gfx906 Tensile files are missing from the standard location, it asks where they are installed.
+
+After installation, use `./.venv/bin/vllm-gfx906` from the repository directory. The launcher sets the library paths when you run it in a new terminal.
+
+<details>
+<summary>Advanced installation: manual build and custom dependencies</summary>
+
+The custom PyTorch build used here needs a compatible RCCL library even on a single GPU.
+
+```bash
+sudo apt update
+sudo apt install build-essential git ninja-build pkg-config
+
+git clone https://github.com/ttdxq/gfx906-vllm.git
+cd gfx906-vllm
+uv venv --python 3.11 .venv
+```
+
+Run this environment setup from the repository directory. You can use the entire block as written with the default paths. If you installed ROCm elsewhere, change only `ROCM_HOME`. If you installed the gfx906 Tensile files separately, also set `ROCBLAS_TENSILE_LIBPATH` to their directory. Run this block again from the repository directory before starting vLLM in a new terminal.
+
+```bash
+source .venv/bin/activate
+
+export ROCM_HOME=/opt/rocm/core-10.2
+RCCL_PREFIX="$HOME/.local/rccl-2.32.3-gfx906"
+export ROCM_PATH="$ROCM_HOME"
+export PATH="$ROCM_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$RCCL_PREFIX/lib:$ROCM_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export TRITON_LIBHIP_PATH="$ROCM_HOME/lib/libamdhip64.so"
+export ROCBLAS_TENSILE_LIBPATH="$ROCM_HOME/lib/rocblas/library"
+export VLLM_NCCL_SO_PATH="$RCCL_PREFIX/lib/librccl.so"
+```
+
+Set `ASSET_DIR` to the directory containing the prebuilt packages and run the following commands.
+
+```bash
+ASSET_DIR=/path/to/rocm102-packages
+mkdir -p "$RCCL_PREFIX"
+tar -xzf "$ASSET_DIR/rccl-gfx906-2.32.3-rocm10.2.tar.gz" --strip-components=1 -C "$RCCL_PREFIX"
+
+uv pip install -r requirements/rocm.txt "$ASSET_DIR"/*.whl \
+  'amdsmi==27.2.0' 'cmake==4.2.3' ninja 'setuptools-scm>=8' wheel jinja2
+PYTORCH_ROCM_ARCH=gfx906 MAX_JOBS="$(nproc)" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
+  uv pip install --no-build-isolation --no-deps -e .
+```
+
+The `--no-build-isolation --no-deps` flags let vLLM use the custom dependencies already installed in the active environment. When building PyTorch from source, set `PYTORCH_ROCM_ARCH=gfx906`, `USE_ROCM=1`, `USE_NCCL=1`, `USE_SYSTEM_NCCL=1`, `USE_FLASH_ATTENTION=0`, and `USE_MEM_EFF_ATTENTION=0`.
+
+To build RCCL from source, install CMake, run the environment setup above, and set `ASSET_DIR`. After installing RCCL from the `therock-10.2` tag, run the two `uv pip install` commands above. [RCCL source](https://github.com/ROCm/rocm-systems/tree/therock-10.2/projects/rccl)
+
+```bash
+git clone --depth 1 --branch therock-10.2 https://github.com/ROCm/rocm-systems.git
+cmake -S rocm-systems/projects/rccl -B rccl-build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$ROCM_HOME" \
+  -DCMAKE_C_COMPILER="$ROCM_HOME/lib/llvm/bin/amdclang" \
+  -DCMAKE_CXX_COMPILER="$ROCM_HOME/lib/llvm/bin/amdclang++" \
+  -DCMAKE_INSTALL_PREFIX="$RCCL_PREFIX" -DGPU_TARGETS=gfx906 -DBUILD_TESTS=OFF
+cmake --build rccl-build --parallel
+cmake --install rccl-build
+```
+
+</details>
 
 ## Usage
 
 ### Start the Server
 
+For a manual installation, replace `./.venv/bin/vllm-gfx906` in the examples with `vllm` and run them in the configured terminal.
+
 ```bash
 # Explicitly disable multimodal inputs for a text model or text-only workload
-VLLM_USE_MODELSCOPE=true vllm serve Qwen/Qwen3.5-0.8B \
+./.venv/bin/vllm-gfx906 serve Qwen/Qwen3.5-0.8B \
   --port 8000 \
   --tensor-parallel-size 1 \
   --max-model-len 8192 \
@@ -141,7 +187,7 @@ VLLM_USE_MODELSCOPE=true vllm serve Qwen/Qwen3.5-0.8B \
   --limit-mm-per-prompt '{"image": 0, "video": 0}'
 
 # Set the GPU memory utilization explicitly
-vllm serve Qwen/Qwen3.5-0.8B \
+./.venv/bin/vllm-gfx906 serve Qwen/Qwen3.5-0.8B \
   --port 8000 \
   --max-model-len 8192 \
   --gpu-memory-utilization 0.85 \
@@ -150,54 +196,7 @@ vllm serve Qwen/Qwen3.5-0.8B \
 
 ### Dual-GPU Tensor Parallelism (TP=2)
 
-> Prerequisite: `--tensor-parallel-size 2` requires replacing RCCL. The official AMD RCCL
-> (including the one in the ROCm 7.2 repository) contains no gfx906 device kernels, so
-> startup fails during initialization with `invalid kernel file` / `invalid device
-> function` and similar errors. Install the gfx906-built RCCL drop-in (same 2.27.7
-> source as official, built for gfx906 only); it targets torch `+rocm7.2` wheels.
-
-**1. Install the gfx906 RCCL** (download `rccl-gfx906-2.27.7-rocm7.2.4.tar.gz` from Releases and extract):
-
-```bash
-# conda / venv environment (activate it first)
-conda activate <your-env>
-./install.sh
-HIP_VISIBLE_DEVICES=0,1 python rccl_probe.py
-# Expected output ALLREDUCE_OK: [2.0, 2.0, 2.0, 2.0] means success; roll back with ./install.sh --rollback
-
-# uv project environment (--no-sync is mandatory: an implicit sync can break the custom torch)
-uv run --no-sync ./install.sh
-```
-
-If no prebuilt package is available, build it yourself (~25 minutes):
-
-```bash
-git clone --depth 1 --branch rocm-7.2.4 https://github.com/ROCm/rccl
-cd rccl && mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm -DGPU_TARGETS="gfx906" -G Ninja
-ninja -j$(nproc)
-# Replace the librccl inside torch/lib with build/librccl.so.1.0 the same way install.sh does
-```
-
-**2. Start the TP=2 server**:
-
-```bash
-HIP_VISIBLE_DEVICES=0,1 \
-vllm serve /path/to/Qwen3.8-27B-UD-Q6_K_XL.gguf \
-  --port 8000 \
-  --tensor-parallel-size 2 \
-  --max-model-len 32768 \
-  --reasoning-parser qwen3_5 \
-  --limit-mm-per-prompt '{"image": 0, "video": 0}'
-```
-
-Notes:
-
-- TP=1 does not go through RCCL at all; single-GPU deployments need none of the above
-  and are unaffected.
-- Under TP=2, greedy output may diverge from TP=1 at occasional near-tie tokens
-  (floating-point summation order differences). This is expected and not an
-  installation or weight problem.
+Dual-GPU tensor parallelism uses the RCCL library configured during installation. Prefix the server command with `HIP_VISIBLE_DEVICES=0,1` and set `--tensor-parallel-size 2`. Adjust the device IDs to select a different pair.
 
 ### Qwen3.5 Family Multimodal GGUF Support
 

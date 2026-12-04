@@ -65,7 +65,7 @@ def test_flash_gguf_default_policy_uses_text_config(tmp_path, variant):
 
 
 @pytest.mark.parametrize("top_k", [2, 10])
-@pytest.mark.parametrize("num_tokens", [1, 2, 3])
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 5])
 @pytest.mark.parametrize("cache_env", [None, "1"])
 @torch.inference_mode()
 def test_cached_fused_moe_matches_original(monkeypatch, top_k, num_tokens, cache_env):
@@ -113,7 +113,7 @@ def test_cached_fused_moe_matches_original(monkeypatch, top_k, num_tokens, cache
         from vllm.platforms.rocm import on_gfx906
 
         cache_supported = on_gfx906()
-    assert cache.steps == (3 if cache_supported else 0)
+    assert cache.steps == (3 if cache_supported and num_tokens < 5 else 0)
 
 
 @pytest.mark.parametrize("interval", [1, 4])
@@ -318,9 +318,11 @@ def test_prefill_reuses_uncovered_residents_and_refills_overwritten_slots(
                     staged = pool.stage(weight, True)
                     expected = weight[torch.unique(routes)] if compact else weight
                     torch.testing.assert_close(staged, expected, rtol=0, atol=0)
-    # The first layer is covered completely, two slots in the second survive.
-    assert entries[0].resident.sum().item() == 0
-    assert entries[1].resident.sum().item() == 2
+    # A three-row compact write only touches the first three W1 slots.
+    # A full write reaches the second layer's W1 slots as well.
+    assert [entry.resident.sum().item() for entry in entries] == (
+        [1, 4] if compact else [0, 2]
+    )
     retained = [entry.resident.clone() for entry in entries]
     pointers = [tuple(p.clone() for p in entry.pointers) for entry in entries]
     for layer, entry, keep, old_pointers in zip(layers, entries, retained, pointers):
@@ -346,6 +348,113 @@ def test_prefill_reuses_uncovered_residents_and_refills_overwritten_slots(
     with pool.lease(cache=cache, scratch_bytes=scratch // 2):
         torch.testing.assert_close(pool.stage(layers[1].w1, True), layers[1].w1)
         assert pool.generation == generation + 1
+
+
+@pytest.mark.parametrize("host_index", [0, 1])
+def test_only_host_projection_uses_expert_pool(host_index):
+    device = torch.device("cuda", torch.cuda.current_device())
+    weights = tuple(
+        torch.arange(64, dtype=torch.uint8, device=device).reshape(4, 4, 4)
+        for _ in range(2)
+    )
+    cache = GGUFMoEExpertCache(device, GGUFMoEStaging(device, 32))
+    ids = torch.tensor([[0, 3]], dtype=torch.int32, device=device)
+    flags = (host_index == 0, host_index == 1)
+    assert cache.observe(*weights, ids, offloaded=flags, is_decode=False) is None
+    assert cache.steps == 0
+    entry = cache.observe(*weights, ids, offloaded=flags, is_decode=True)
+    assert entry.pair_bytes == 16 and entry.slots == 2
+    resident = weights[1 - host_index]
+    expected = torch.arange(4, device=device) * 16 + resident.data_ptr()
+    torch.testing.assert_close(entry.pointers[1 - host_index], expected)
+    assert entry.stats[3].item() == 32
+
+
+def test_expert_cache_prefers_saved_bytes_to_hit_count():
+    from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+        _allocate_slots,
+        estimate_saved_read_fraction,
+    )
+
+    # One large expert saves 1.5 units of host reads per step. The three
+    # smaller ones yield more hits but only save 0.8 units per step.
+    rates = [[0.28, 0.27, 0.25], [0.50]]
+    assert _allocate_slots(rates, [1, 3], 3, [3, 0], 32) == [0, 1]
+    assert _allocate_slots(rates, [1, 3], 3, [3, 0], 1) == [3, 0]
+    assert estimate_saved_read_fraction(rates, [1, 3], 3) == pytest.approx(1.5 / 2.3)
+
+
+@torch.inference_mode()
+def test_expert_cache_refresh_reuses_plan_across_packed_sizes():
+    """Changing packed expert size must not compile another refresh plan."""
+    from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+        _plan_cache_update,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    selected = torch.arange(2, device=device, dtype=torch.int64)
+    resident = torch.ones(2, device=device, dtype=torch.bool)
+    slot_experts = torch.empty(2, device=device, dtype=torch.int32)
+    old_slots = torch.full((2,), -1, device=device, dtype=torch.int32)
+    new_slots = torch.empty_like(old_slots)
+    pending = torch.empty(5, device=device, dtype=torch.int32)
+    stats = torch.zeros(4, device=device, dtype=torch.int64)
+    kernels = []
+    for pair_bytes in (64, 96):
+        kernels.append(
+            _plan_cache_update[(1,)](
+                selected,
+                resident,
+                slot_experts,
+                old_slots,
+                new_slots,
+                pending,
+                stats,
+                SLOTS=2,
+                PAIR_BYTES=pair_bytes,
+                REUSE=False,
+                BLOCK=2,
+            )
+        )
+    assert kernels[0] is kernels[1]
+    assert stats[3].item() == 2 * (64 + 96)
+
+
+@torch.inference_mode()
+def test_expert_cache_spreads_refresh_and_invalidates_pending_pointers():
+    """Read weights through host pointers until each layer's refresh completes."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    layers = [
+        tuple(
+            torch.full((2, 1024, 32768), value, dtype=torch.uint8, device=device)
+            for value in (i + 1, i + 2)
+        )
+        for i in (0, 2)
+    ]
+    layer_bytes = sum(w.nbytes for w in layers[0])
+    pool = GGUFMoEStaging(device, 2 * layer_bytes)
+    cache = GGUFMoEExpertCache(device, pool)
+    prompt = torch.tensor([[0, 1]] * 32, dtype=torch.int32, device=device)
+    routes = prompt[:1]
+    for weights in layers:
+        cache.observe(*weights, prompt)
+
+    for expected_copied in (0, layer_bytes):
+        first, second = [cache.observe(*weights, routes) for weights in layers]
+        assert first is not None and second is not None
+        assert first.resident.all() and not second.resident.any()
+        assert second.stats[3].item() == expected_copied
+        for pointers, weight in zip(second.pointers, second.weights, strict=True):
+            expected = torch.arange(2, device=device) * weight[0].nbytes
+            torch.testing.assert_close(pointers, expected + weight.data_ptr())
+        cache.observe(*layers[0], routes)
+        cache.observe(*layers[1], routes)
+        assert second.resident.all()
+        assert second.stats[3].item() == expected_copied + layer_bytes
+        assert pool.buffer is not None
+        assert pool.buffer[0].item() == 1 and pool.buffer[layer_bytes].item() == 3
+        with pool.lease():
+            pool.buffer.fill_(255)
 
 
 @pytest.mark.parametrize("interval,expected_slots", [(1, [4, 2]), (256, [6, 1])])
@@ -379,6 +488,39 @@ def test_expert_cache_allocates_bytes_to_hot_layers(
     assert sum(e.slots * e.pair_bytes for e in entries) <= pool.buffer.numel()
 
 
+@pytest.mark.parametrize(
+    ("current", "spare", "free", "limit", "expected"),
+    [
+        (64, 64, 96, None, 64),
+        (64, 64, 128, None, 128),
+        (128, 64, 64, None, 128),
+        (64, 0, 512, None, 64),
+        (64, -64, 512, None, 64),
+        (64, 512, 512, 128, 128),
+        (64, 512, 1024, None, 512),
+    ],
+)
+def test_expert_cache_growth_accounts_for_old_and_new_storage(
+    current, spare, free, limit, expected
+):
+    from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+        _cache_growth_target,
+    )
+
+    mib = 1 << 20
+    target = _cache_growth_target(
+        current * mib,
+        512 * mib,
+        spare * mib,
+        free * mib,
+        capacity_limit=None if limit is None else limit * mib,
+    )
+    assert target == expected * mib
+    if target > current * mib:
+        assert target <= free * mib
+        assert target - current * mib <= spare * mib
+
+
 @torch.inference_mode()
 def test_expert_cache_growth_respects_spare_bytes_and_rebuilds():
     device = torch.device("cuda", torch.cuda.current_device())
@@ -394,6 +536,7 @@ def test_expert_cache_growth_respects_spare_bytes_and_rebuilds():
     old_storage = pool.buffer.data_ptr()
     assert cache.reserve_extra_memory(0) == 0
     assert cache.reserve_extra_memory(16 << 20) == 0
+    assert cache.reserve_extra_memory(1 << 30, capacity_limit=64 << 20) == 0
     assert pool.buffer.data_ptr() == old_storage
     assert cache.reserve_extra_memory(64 << 20) == 64 << 20
     assert pool.buffer.numel() == 128 << 20

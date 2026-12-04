@@ -3217,16 +3217,14 @@ class EngineArgs:
             or self.max_num_scheduled_tokens is not None
             or self.num_gpu_blocks_override is not None
             or not self.enable_chunked_prefill
-            or model_config.quantization != "gguf"
-            or model_config.hf_text_config.model_type
-            not in ("qwen4_exp", "qwen4_exp_text")
-            or not model_config.enforce_eager
-            or model_config.is_multimodal_model
+            or model_config.runner_type != "generate"
+            or model_config.is_encoder_decoder
+            or model_config.is_mm_prefix_lm
+            or (model_config.is_multimodal_model and self.disable_chunked_mm_input)
             or self.enable_lora
             or parallel_config.use_ubatching
             or parallel_config.enable_elastic_ep
             or parallel_config.data_parallel_size > 1
-            or parallel_config.pipeline_parallel_size > 1
             or parallel_config.prefill_context_parallel_size > 1
             or parallel_config.decode_context_parallel_size > 1
             or parallel_config.distributed_executor_backend not in (None, "mp", "uni")
