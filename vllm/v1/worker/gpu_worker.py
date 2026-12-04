@@ -1635,11 +1635,15 @@ class Worker(WorkerBase):
             use_gfx906_gguf_expert_cache,
         )
 
+        spec = self.vllm_config.speculative_config
         return (
             "VLLM_GGUF_MOE_PREFILL_STAGING_MB" not in os.environ
             and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE", "1") != "0"
             and use_gfx906_gguf_expert_cache(self.vllm_config)
-            and not self.vllm_config.num_speculative_tokens
+            and (
+                not self.vllm_config.num_speculative_tokens
+                or (spec is not None and spec.method == "mtp")
+            )
         )
 
     def _get_auto_gguf_expert_cache(self) -> "GGUFMoEExpertCache | None":
@@ -1693,7 +1697,13 @@ class Worker(WorkerBase):
                     or self.scheduler_config.max_num_batched_tokens,
                     prefill_only_fallback=True,
                 )
-                reserved_peak = torch.cuda.max_memory_reserved(self.device)
+                if warmed and self.vllm_config.num_speculative_tokens:
+                    # Measure a full decode batch with the live KV cache.
+                    # Mixed warmup uses at most one verification request.
+                    warmup_kernels(
+                        self.model_runner, self.execute_model, self.sample_tokens
+                    )
+                reserved_peak = torch.accelerator.max_memory_reserved(self.device)
             if not warmed:
                 return
             # The allocation peak misses segments acquired by the
@@ -1704,14 +1714,14 @@ class Worker(WorkerBase):
                 reserved_peak - profile.after_profile.torch_memory,
             )
             logger.info(
-                "Measured %s GiB of prefill workspace before expert cache growth",
+                "Measured %s GiB of workspace before expert cache growth",
                 format_gib(headroom),
             )
         if cache is None or not cache.entries or headroom is None:
             return
-        torch.cuda.synchronize(self.device)
-        torch.cuda.empty_cache()
-        free, total = torch.cuda.mem_get_info(self.device)
+        torch.accelerator.synchronize(self.device)
+        torch.accelerator.empty_cache()
+        free, total = torch.accelerator.get_memory_info(self.device)
         if self.cache_config.kv_cache_memory_bytes is None:
             free = min(free, int(self.requested_memory) - (total - free))
         # Keep additional space for long-context attention and multimodal IPC.
