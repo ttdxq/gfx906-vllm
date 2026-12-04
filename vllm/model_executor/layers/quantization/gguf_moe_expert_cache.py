@@ -6,14 +6,13 @@ Enabled by default for eager FP16 GGUF MoE on gfx906 without microbatching.
 Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. An explicit
 VLLM_GGUF_MOE_PREFILL_STAGING_MB caps residency capacity; otherwise eligible
 workers can grow the shared allocation within profiled memory headroom.
-VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH controls
-the maximum refresh interval (256 decode steps by default). Early decode
-refreshes back off from 16 steps as route estimates accumulate. Filling the
-cache can outweigh savings on short outputs; other configurations retain opt-in.
+VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH caps the refresh backoff (256 decode
+steps by default). Each refresh spreads packed expert copies across steps.
 """
 
 import heapq
 import os
+from collections import deque
 from dataclasses import dataclass
 from math import gcd
 
@@ -28,6 +27,8 @@ from vllm.model_executor.layers.quantization.gguf_moe_staging import (
 )
 
 logger = init_logger(__name__)
+
+_REFRESH_BYTES_PER_STEP = 128 << 20
 
 
 def _cache_growth_target(
@@ -245,10 +246,9 @@ def _copy_pending_experts(
 class GGUFMoEExpertCache:
     """One eager stream owns the shared staging/cache storage on this device.
 
-    Prefill invalidates residents covered by its staging prefix. The first
-    decode fills the hottest experts seen in prefill, then retains them across
-    tokens. Periodic refresh retains selected residents and copies only incoming
-    experts. Route counts are read back only when budgeting a refresh.
+    Prefill invalidates residents covered by its staging prefix. Decode uses
+    prefill routes to seed residency and updates it as decode routes accumulate.
+    Refresh retains selected residents and limits incoming copies per step.
     """
 
     def __init__(self, device: torch.device, pool: GGUFMoEStaging):
@@ -262,6 +262,8 @@ class GGUFMoEExpertCache:
         self.generation = -1
         self.stream: int | None = None
         self.next_refresh = 1
+        self._pending_refresh: deque[tuple[ExpertCacheEntry, int, int]] = deque()
+        self._decay_on_refresh = True
         self.staging_prefix = 0
         self.staging_sources: dict[int, tuple[torch.Tensor, int]] = {}
         self.refresh_interval = max(
@@ -311,6 +313,7 @@ class GGUFMoEExpertCache:
         )
         if not decode:
             if self.phase == "decode":
+                self._pending_refresh.clear()
                 for value in self.entries.values():
                     value.counts.zero_()
                     value.stats.zero_()
@@ -319,14 +322,19 @@ class GGUFMoEExpertCache:
             self.phase = "prefill"
             self.ready = False
         else:
+            first_decode = self.phase == "prefill"
             self.phase = "decode"
             if self.generation != self.pool.generation:
                 self.ready = False
-            if key == next(iter(self.entries)):
+            new_step = key == next(iter(self.entries))
+            if new_step:
                 self.steps += 1
-                if self.steps >= self.next_refresh:
-                    self.ready = False
             if not self.ready:
+                self._fill(stream, first_decode)
+            elif new_step and self._pending_refresh:
+                with self.pool.lock:
+                    self._refresh_layers()
+            elif new_step and self.steps >= self.next_refresh:
                 self._fill(stream)
         _observe_routes[(triton.cdiv(ids.numel(), 256),)](
             ids,
@@ -439,7 +447,20 @@ class GGUFMoEExpertCache:
         )
         return max(0, weights - current)
 
-    def _fill(self, stream: torch.cuda.Stream) -> None:
+    def sample_routes(self) -> tuple[list[list[float]], list[int]]:
+        entries = list(self.entries.values())
+        counts = torch.cat([entry.counts for entry in entries]).cpu().tolist()
+        rates = []
+        start = 0
+        for entry in entries:
+            end = start + entry.counts.numel()
+            values = counts[start:end]
+            scale = entry.routes_per_token / max(sum(values), 1)
+            rates.append([value * scale for value in values])
+            start = end
+        return rates, [entry.pair_bytes for entry in entries]
+
+    def _fill(self, stream: torch.cuda.Stream, first_decode: bool = False) -> None:
         # A short decode sample must not freeze the prompt's expert selection
         # for a full steady-state interval. Double the observation window until
         # reaching the configured limit, without per-token host readbacks.
@@ -464,114 +485,143 @@ class GGUFMoEExpertCache:
             budget = storage.numel() // len(self.entries)
             entries = list(self.entries.values())
             capacities = [entry.slots for entry in entries]
-            if sum(
+            new_layout = sum(
                 n * entry.pair_bytes for n, entry in zip(capacities, entries)
-            ) > storage.numel() or any(entry.layout is None for entry in entries):
+            ) > storage.numel() or any(entry.layout is None for entry in entries)
+            if new_layout:
                 capacities = [
                     min(entry.counts.numel(), budget // entry.pair_bytes)
                     for entry in entries
                 ]
             if len(entries) > 1:
-                # One small readback per refresh, never per decode token.
-                counts = torch.cat([entry.counts for entry in entries]).cpu().tolist()
-                rates = []
-                start = 0
-                for entry in entries:
-                    values = counts[start : start + entry.counts.numel()]
-                    scale = entry.routes_per_token / max(sum(values), 1)
-                    rates.append([value * scale for value in values])
-                    start += len(values)
+                rates, pair_bytes = self.sample_routes()
                 capacities = _allocate_slots(
                     rates,
-                    [entry.pair_bytes for entry in entries],
+                    pair_bytes,
                     storage.numel(),
                     capacities,
                     refresh_after,
                 )
+            self._pending_refresh.clear()
+            self._decay_on_refresh = not first_decode
             offset = 0
-            for entry, slots in zip(entries, capacities):
-                entry.slots = slots
-                selected = torch.topk(entry.counts, entry.slots, sorted=False).indices
-                entry.resident.zero_()
-                entry.resident.scatter_(0, selected, True)
-                layout = (storage.data_ptr() + offset, entry.slots)
-                reuse = (
-                    entry.layout == layout and self.generation == self.pool.generation
-                )
-                if entry.layout != layout:
-                    entry.slot_experts = torch.empty(
-                        entry.slots, device=self.device, dtype=torch.int32
-                    )
-                    entry.pending = torch.empty(
-                        2 * entry.slots + 1, device=self.device, dtype=torch.int32
-                    )
-                if entry.slots:
-                    new_slots = torch.full_like(entry.expert_slots, -1)
-                    _plan_cache_update[(1,)](
-                        selected,
-                        entry.resident,
-                        entry.slot_experts,
-                        entry.expert_slots,
-                        new_slots,
-                        entry.pending,
-                        entry.stats,
-                        SLOTS=entry.slots,
-                        PAIR_BYTES=entry.pair_bytes,
-                        REUSE=reuse,
-                        # Capacity changes during refresh and after KV sizing.
-                        # Keep the launch shape tied to the layer's expert count.
-                        BLOCK=triton.next_power_of_2(entry.counts.numel()),
-                    )
-                    entry.expert_slots = new_slots
-                for weight, pointers, offloaded in zip(
-                    entry.weights, entry.pointers, entry.offloaded
+            new_generation = self.generation != self.pool.generation
+            for entry, slots in zip(entries, capacities, strict=True):
+                if (
+                    entry.layout != (storage.data_ptr() + offset, slots)
+                    or new_generation
                 ):
-                    if not offloaded:
-                        continue
-                    expert_bytes = weight[0].numel() * weight.element_size()
-                    pointers.copy_(
-                        torch.arange(
-                            weight.shape[0], device=self.device, dtype=torch.int64
-                        )
-                        * expert_bytes
-                        + weight.data_ptr()
-                    )
-                    if not entry.slots:
-                        continue
-                    size = entry.slots * expert_bytes
-                    cached = (
-                        storage[offset : offset + size]
-                        .view(weight.dtype)
-                        .view(entry.slots, *weight.shape[1:])
-                    )
-                    blocks = min(triton.cdiv(cached.numel(), 4096), 1024)
-                    _copy_pending_experts[(blocks,)](
-                        weight,
-                        cached,
-                        entry.pending,
-                        SLOTS=entry.slots,
-                        EXPERT_ELEMENTS=weight[0].numel(),
-                        BLOCK=4096,
-                    )
-                    addresses = (
-                        torch.arange(entry.slots, device=self.device, dtype=torch.int64)
-                        * expert_bytes
-                        + cached.data_ptr()
-                    )
-                    pointers.scatter_(0, entry.slot_experts.to(torch.int64), addresses)
-                    offset += size
-                entry.layout = layout
-                if self.steps == 1:
-                    # Keep prefill ordering as a weak prior for unseen experts.
+                    # No layer may retain a pointer into a region that an
+                    # earlier refresh step can overwrite.
+                    entry.resident.zero_()
+                    entry.expert_slots.fill_(-1)
+                    self._reset_pointers(entry)
+                    entry.layout = None if slots else (storage.data_ptr() + offset, 0)
+                entry.slots = slots
+                if first_decode:
+                    # Downweight long prompts before observing decode routes.
                     entry.counts.div_(entry.counts.max().clamp_min(1))
-                else:
+                if slots:
+                    self._pending_refresh.append((entry, offset, slots))
+                elif not first_decode:
                     entry.counts.mul_(0.25)
+                offset += slots * entry.pair_bytes
             self.ready = True
             self.staging_prefix = 0
             self.staging_sources = {}
             self.generation = self.pool.generation
             self.refreshes += 1
             self.next_refresh = self.steps + refresh_after
+            self._refresh_layers()
+
+    @staticmethod
+    def _reset_pointers(entry: ExpertCacheEntry) -> None:
+        for weight, pointers, offloaded in zip(
+            entry.weights, entry.pointers, entry.offloaded, strict=True
+        ):
+            if offloaded:
+                pointers.copy_(
+                    torch.arange(
+                        weight.shape[0], device=weight.device, dtype=torch.int64
+                    )
+                    * (weight.stride(0) * weight.element_size())
+                    + weight.data_ptr()
+                )
+
+    def _refresh_layers(self) -> None:
+        budget = _REFRESH_BYTES_PER_STEP
+        while self._pending_refresh:
+            entry, offset, slots = self._pending_refresh[0]
+            size = slots * entry.pair_bytes
+            if size > budget and budget != _REFRESH_BYTES_PER_STEP:
+                break
+            self._pending_refresh.popleft()
+            self._refresh_layer(entry, offset, slots)
+            if self._decay_on_refresh:
+                entry.counts.mul_(0.25)
+            budget -= size
+
+    def _refresh_layer(self, entry: ExpertCacheEntry, offset: int, slots: int) -> None:
+        storage = self.pool.buffer
+        assert storage is not None
+        layout = (storage.data_ptr() + offset, slots)
+        reuse = entry.layout == layout
+        if not reuse:
+            entry.slot_experts = torch.empty(
+                slots, device=storage.device, dtype=torch.int32
+            )
+            entry.pending = torch.empty(
+                2 * slots + 1, device=storage.device, dtype=torch.int32
+            )
+        assert entry.slot_experts is not None and entry.pending is not None
+        selected = torch.topk(entry.counts, slots, sorted=False).indices
+        entry.resident.zero_()
+        entry.resident.scatter_(0, selected, True)
+        new_slots = torch.full_like(entry.expert_slots, -1)
+        _plan_cache_update[(1,)](
+            selected,
+            entry.resident,
+            entry.slot_experts,
+            entry.expert_slots,
+            new_slots,
+            entry.pending,
+            entry.stats,
+            SLOTS=slots,
+            PAIR_BYTES=entry.pair_bytes,
+            REUSE=reuse,
+            BLOCK=triton.next_power_of_2(entry.counts.numel()),
+        )
+        entry.expert_slots = new_slots
+        self._reset_pointers(entry)
+        for weight, pointers, offloaded in zip(
+            entry.weights, entry.pointers, entry.offloaded, strict=True
+        ):
+            if not offloaded:
+                continue
+            expert_bytes = weight[0].numel() * weight.element_size()
+            size = slots * expert_bytes
+            cached = (
+                storage[offset : offset + size]
+                .view(weight.dtype)
+                .view(slots, *weight.shape[1:])
+            )
+            blocks = min(triton.cdiv(cached.numel(), 4096), 1024)
+            _copy_pending_experts[(blocks,)](
+                weight,
+                cached,
+                entry.pending,
+                SLOTS=slots,
+                EXPERT_ELEMENTS=weight[0].numel(),
+                BLOCK=4096,
+            )
+            addresses = (
+                torch.arange(slots, device=storage.device, dtype=torch.int64)
+                * expert_bytes
+                + cached.data_ptr()
+            )
+            pointers.scatter_(0, entry.slot_experts.to(torch.int64), addresses)
+            offset += size
+        entry.layout = layout
 
 
 _CACHES: dict[torch.device, GGUFMoEExpertCache] = {}

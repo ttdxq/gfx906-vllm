@@ -382,6 +382,43 @@ def test_expert_cache_prefers_saved_bytes_to_hit_count():
     assert _allocate_slots(rates, [1, 3], 3, [3, 0], 1) == [3, 0]
 
 
+@torch.inference_mode()
+def test_expert_cache_spreads_refresh_and_invalidates_pending_pointers():
+    """Read weights through host pointers until each layer's refresh completes."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    layers = [
+        tuple(
+            torch.full((2, 1024, 32768), value, dtype=torch.uint8, device=device)
+            for value in (i + 1, i + 2)
+        )
+        for i in (0, 2)
+    ]
+    layer_bytes = sum(w.nbytes for w in layers[0])
+    pool = GGUFMoEStaging(device, 2 * layer_bytes)
+    cache = GGUFMoEExpertCache(device, pool)
+    prompt = torch.tensor([[0, 1]] * 32, dtype=torch.int32, device=device)
+    routes = prompt[:1]
+    for weights in layers:
+        cache.observe(*weights, prompt)
+
+    for expected_copied in (0, layer_bytes):
+        first, second = [cache.observe(*weights, routes) for weights in layers]
+        assert first is not None and second is not None
+        assert first.resident.all() and not second.resident.any()
+        assert second.stats[3].item() == expected_copied
+        for pointers, weight in zip(second.pointers, second.weights, strict=True):
+            expected = torch.arange(2, device=device) * weight[0].nbytes
+            torch.testing.assert_close(pointers, expected + weight.data_ptr())
+        cache.observe(*layers[0], routes)
+        cache.observe(*layers[1], routes)
+        assert second.resident.all()
+        assert second.stats[3].item() == expected_copied + layer_bytes
+        assert pool.buffer is not None
+        assert pool.buffer[0].item() == 1 and pool.buffer[layer_bytes].item() == 3
+        with pool.lease():
+            pool.buffer.fill_(255)
+
+
 @pytest.mark.parametrize("interval,expected_slots", [(1, [4, 2]), (256, [6, 1])])
 @torch.inference_mode()
 def test_expert_cache_allocates_bytes_to_hot_layers(
