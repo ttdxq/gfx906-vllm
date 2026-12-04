@@ -172,9 +172,11 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
         mapping = torch.tensor(
             [0 if step != 6 else -1], device="cuda", dtype=torch.int32
         )
+        common_slot_mapping = torch.where(mapping >= 0, pos, -1)
         raw = QSAIndexerMetadata(
             num_actual_tokens=1,
             slot_mapping=torch.tensor([4 + position % 4], device="cuda"),
+            common_slot_mapping=common_slot_mapping,
             block_table=torch.tensor([[1]], device="cuda", dtype=torch.int32),
             query_start_loc=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
             logical_positions=pos,
@@ -197,6 +199,7 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
                 [position // 4 if position % 4 == 3 else -1], device="cuda"
             ),
             k_work_metadata=torch.tensor([[0, 0]], device="cuda", dtype=torch.int32),
+            common_slot_mapping=common_slot_mapping,
             block_table=table,
             token_to_req=mapping,
             logical_positions=pos,

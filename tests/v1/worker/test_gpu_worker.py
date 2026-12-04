@@ -427,7 +427,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
     warnings = []
 
     def profile_cudagraph_memory():
-        calls.append(1)
+        calls.append("profile_cudagraph_memory")
         return estimate
 
     worker = SimpleNamespace(
@@ -446,7 +446,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         model_runner=SimpleNamespace(
-            profile_run=lambda **kwargs: None,
+            profile_run=lambda **kwargs: calls.append("profile_run"),
             model_memory_usage=0,
             profile_cudagraph_memory=profile_cudagraph_memory,
         ),
@@ -454,7 +454,10 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
             free_memory=80 * GiB_bytes, total_memory=80 * GiB_bytes
         ),
         requested_memory=72 * GiB_bytes,
+        device=torch.device("cpu"),
+        _reserve_mm_ipc_memory=lambda budget: budget,
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
+        _reserve_dbo_workspaces=lambda: calls.append("reserve_dbo_workspaces"),
     )
     profile_result = SimpleNamespace(
         after_profile=SimpleNamespace(free_memory=60 * GiB_bytes),
@@ -469,6 +472,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         lambda *args, **kwargs: nullcontext(profile_result),
     )
     monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "max_memory_reserved", lambda device: 0)
     monkeypatch.setattr(
         gpu_worker.logger, "warning", lambda msg, *args: warnings.append(msg)
     )
@@ -478,7 +482,10 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
 
     available = gpu_worker.Worker.determine_available_memory(worker)
 
-    assert calls == ([1] if estimate_enabled else [])
+    expected_calls = ["profile_run", "reserve_dbo_workspaces"]
+    if estimate_enabled:
+        expected_calls.append("profile_cudagraph_memory")
+    assert calls == expected_calls
     expected = 52 * GiB_bytes - (estimate if estimate_enabled else 0)
     assert available == expected
     disabled_warnings = [
@@ -731,7 +738,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
         gpu_worker, "enable_gpu_sync_check", lambda: log.append("sync_check")
     )
 
-    def dummy_run(num_tokens, skip_eplb):
+    def dummy_run(num_tokens, skip_eplb, *, skip_attn, is_profile):
         log.append("forward")
         return (None, torch.zeros(num_tokens)) if is_last_rank else (None, None)
 
@@ -750,7 +757,9 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
         ),
         model_config=SimpleNamespace(enforce_eager=True, seed=0),
         parallel_config=SimpleNamespace(data_parallel_index=0),
-        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=4, max_num_batched_tokens=64, auto_prefill_chunk_size=False
+        ),
         compilation_config=compilation_config,
         model_runner=SimpleNamespace(
             is_pooling_model=False,
@@ -760,6 +769,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
         ),
         _maybe_activate_jit_monitor=lambda: None,
+        _reserve_gguf_expert_cache=lambda: None,
     )
 
     gpu_worker.Worker._compile_or_warm_up_model(worker)

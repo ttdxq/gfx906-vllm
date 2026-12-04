@@ -198,6 +198,10 @@ class BaseGGUFWeightsAdapter(ABC):
     def build_name_map(self, model_config: ModelConfig) -> dict[str, str]:
         """Return a GGUF tensor name → HF parameter name map."""
 
+    def transform_weight_types(self, weight_types: dict[str, str]) -> dict[str, str]:
+        """Return the types of the tensors produced by the adapter."""
+        return weight_types
+
     def transform_weights(
         self,
         weights: Generator[tuple[str, torch.Tensor], None, None],

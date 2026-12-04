@@ -4,12 +4,12 @@
 
 import hashlib
 import json
-import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import gguf
+import regex as re
 from gguf.constants import Keys, VisionProjectorType
 from transformers import (
     Gemma3Config,
@@ -145,6 +145,8 @@ def detect_gguf_multimodal(model: str) -> Path | None:
             path for path in model_dir.glob("*.gguf") if "mmproj" in path.stem.lower()
         )
         model_family = _gguf_model_family(model_path)
+        if model_family.startswith("mtp-"):
+            return None
         for mmproj_file in mmproj_files:
             if _gguf_model_family(mmproj_file) == model_family:
                 return mmproj_file
@@ -154,6 +156,7 @@ def detect_gguf_multimodal(model: str) -> Path | None:
             for path in model_dir.glob("*.gguf")
             if "mmproj" not in path.stem.lower()
         }
+        model_families.discard(f"mtp-{model_family}")
         if len(mmproj_files) == 1 and model_family and model_families == {model_family}:
             return mmproj_files[0]
         return None
@@ -303,7 +306,7 @@ def _read_gguf_scalar(
     reader: gguf.GGUFReader,
     key: str,
     default: object | None = None,
-) -> object | None:
+) -> Any:
     field = reader.get_field(key)
     if field is None:
         return default
@@ -468,16 +471,10 @@ def qwen35_gguf_config_dict(model: str) -> dict | None:
 
 
 def qwen4exp_gguf_config_dict(model: str) -> dict | None:
-    """Build a Qwen4Exp config dict from qwen4exp GGUF metadata.
-
-    Hybrid SSM/full-attention checkpoints ("Qwen3.8 Flash Next"): every
-    4th layer is full attention with an indexer (QSA); the rest are gated
-    delta net. Hyper-connections replace the per-layer RMS norms. PLE
-    n-gram tables retain their quantized storage and use the host backend
-    by default.
-    """
+    """Build a Qwen4Exp config from the complete set of GGUF tensor headers."""
+    shards = get_gguf_shard_files(model)
     try:
-        reader = read_gguf(str(model))
+        reader = read_gguf(shards[0])
     except GGUFQ2_0UnsupportedError:
         raise
     except Exception:
@@ -488,23 +485,70 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
         return None
     prefix = "qwen4exp"
 
+    filename = Path(model).name
+    split = _GGUF_SHARD_SUFFIX_RE.search(filename)
+    if split is not None:
+        expected_names = [
+            f"{filename[: split.start()]}-{idx:05d}-of-{split[2]}.gguf"
+            for idx in range(1, int(split[2]) + 1)
+        ]
+        if [Path(shard).name for shard in shards] != expected_names:
+            raise ValueError(f"Incomplete or inconsistent Qwen4Exp GGUF split: {model}")
+
+    tensors = {tensor.name: tensor for tensor in reader.tensors}
+    for shard in shards[1:]:
+        for tensor in read_gguf(shard).tensors:
+            if tensor.name in tensors:
+                raise ValueError(
+                    f"Duplicate Qwen4Exp GGUF tensor {tensor.name} in {shard}"
+                )
+            tensors[tensor.name] = tensor
+
     tokens = _read_gguf_scalar(reader, "tokenizer.ggml.tokens", [])
-    num_hidden_layers = int(_read_gguf_scalar(reader, f"{prefix}.block_count"))
-    # Splits stripe blocks across files: layer typing and lm-head presence
-    # must see every shard's tensors.
-    tensor_names = {tensor.name for tensor in reader.tensors}
-    for shard in get_gguf_shard_files(model)[1:]:
-        tensor_names |= {tensor.name for tensor in read_gguf(shard).tensors}
-    # Full-attention blocks carry attn_q; the GDN blocks use the fused
-    # attn_qkv projection instead.
-    layer_types = [
-        "indexed_attention"
-        if f"blk.{idx}.attn_q.weight" in tensor_names
-        else "linear_attention"
-        for idx in range(num_hidden_layers)
-    ]
-    if "indexed_attention" not in layer_types:
-        return None
+    block_count = int(_read_gguf_scalar(reader, f"{prefix}.block_count"))
+    mtp_blocks = sorted(
+        {
+            int(match[1])
+            for name in tensors
+            if (match := re.match(r"blk\.(\d+)\.nextn\.", name))
+        }
+    )
+    declared_mtp = _read_gguf_scalar(reader, f"{prefix}.nextn_predict_layers")
+    mtp_count = len(mtp_blocks)
+    if declared_mtp is not None and int(declared_mtp) != mtp_count:
+        raise ValueError(
+            f"Qwen4Exp GGUF declares {declared_mtp} MTP blocks, found {mtp_blocks}"
+        )
+    num_hidden_layers = mtp_blocks[0] if mtp_blocks else block_count
+    if (
+        num_hidden_layers < 1
+        or block_count not in (num_hidden_layers, num_hidden_layers + mtp_count)
+        or mtp_blocks != list(range(num_hidden_layers, num_hidden_layers + mtp_count))
+    ):
+        raise ValueError(
+            f"Invalid Qwen4Exp GGUF block_count={block_count}, MTP blocks={mtp_blocks}"
+        )
+
+    qsa_blocks = set()
+    gdn_blocks = set()
+    for idx in range(num_hidden_layers + mtp_count):
+        if f"blk.{idx}.attn_q.weight" in tensors:
+            qsa_blocks.add(idx)
+        if any(
+            f"blk.{idx}.{name}.weight" in tensors
+            for name in ("attn_qkv", "attn_qkv_gate")
+        ):
+            gdn_blocks.add(idx)
+    backbone = set(range(num_hidden_layers))
+    draft_only = bool(mtp_blocks) and not backbone.intersection(qsa_blocks | gdn_blocks)
+    expected_blocks = mtp_blocks if draft_only else range(num_hidden_layers + mtp_count)
+    for idx in expected_blocks:
+        if (idx in qsa_blocks) == (idx in gdn_blocks) or (
+            idx >= num_hidden_layers and idx in gdn_blocks
+        ):
+            raise ValueError(
+                f"Invalid or unsupported Qwen4Exp GGUF attention at blk.{idx}"
+            )
 
     state_size = int(_read_gguf_scalar(reader, f"{prefix}.ssm.state_size", 128))
     group_count = int(_read_gguf_scalar(reader, f"{prefix}.ssm.group_count"))
@@ -529,16 +573,32 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
         raise RuntimeError(
             f"qwen4exp GGUF {model} lacks indexer metadata required by QSA"
         )
-    # Per-layer compress ratios repeat the 8-layer pattern; full-attention
-    # layers carry the non-zero value.
     compress_ratios = _read_gguf_scalar(
         reader, f"{prefix}.attention.compress_ratios", []
     )
-    indexer_compress_ratio = max(
-        (int(r) for r in compress_ratios if int(r) > 0), default=1
-    )
-    if indexer_budget % indexer_compress_ratio != 0:
-        indexer_compress_ratio = 1
+    ratios = compress_ratios if isinstance(compress_ratios, list) else [compress_ratios]
+    nonzero_ratios = {int(ratio) for ratio in ratios if ratio != 0}
+    indexer_compress_ratio = max(nonzero_ratios, default=1)
+    if (
+        len(nonzero_ratios) > 1
+        or indexer_compress_ratio < 1
+        or indexer_budget % indexer_compress_ratio != 0
+    ):
+        raise ValueError(f"Unsupported Qwen4Exp GGUF QSA compression ratios: {ratios}")
+    if draft_only:
+        # Standalone drafts only use the backbone layout to describe the config.
+        if len(ratios) >= num_hidden_layers:
+            qsa_blocks.update(idx for idx in backbone if ratios[idx] > 0)
+    elif len(ratios) >= num_hidden_layers:
+        for idx in range(num_hidden_layers):
+            if (idx in qsa_blocks) != (ratios[idx] > 0):
+                raise ValueError(
+                    f"Qwen4Exp GGUF QSA ratio {ratios[idx]} conflicts with blk.{idx}"
+                )
+    layer_types = [
+        "indexed_attention" if idx in qsa_blocks else "linear_attention"
+        for idx in range(num_hidden_layers)
+    ]
 
     ple_layers = _read_gguf_scalar(reader, f"{prefix}.ple.layers", [])
     if isinstance(ple_layers, int):
@@ -548,8 +608,65 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
     ple_head_dim = int(
         _read_gguf_scalar(reader, f"{prefix}.embedding_length_per_layer_input", 0)
     )
+    ple_sizes = _read_gguf_scalar(reader, f"{prefix}.ple.head_vocab_sizes", [])
+    ple_offsets = _read_gguf_scalar(reader, f"{prefix}.ple.head_offsets", [])
+    ple_multipliers = _read_gguf_scalar(reader, f"{prefix}.ple.layer_multipliers", [])
+    ple_sizes = ple_sizes if isinstance(ple_sizes, list) else [ple_sizes]
+    ple_offsets = ple_offsets if isinstance(ple_offsets, list) else [ple_offsets]
+    if isinstance(ple_multipliers, int):
+        ple_multipliers = [ple_multipliers]
+    ple_heads = (ngram_size - 1) * heads_per_ngram
+    ple_table = tensors.get("per_layer_token_embd.weight")
+    if len(ple_layers) > 1:
+        raise ValueError("Qwen4Exp GGUF supports a single PLE table")
+    if bool(ple_layers) != (ple_table is not None):
+        raise ValueError(
+            "Qwen4Exp GGUF PLE layers and per_layer_token_embd.weight disagree"
+        )
+    if any(not 0 <= layer < num_hidden_layers for layer in ple_layers):
+        raise ValueError(f"Qwen4Exp GGUF PLE layers are out of range: {ple_layers}")
+    if ple_table is not None:
+        if (
+            len(ple_table.shape) != 2
+            or int(ple_table.shape[0]) != ple_head_dim
+            or ple_head_dim <= 0
+            or ple_heads <= 0
+        ):
+            raise ValueError(
+                f"Invalid Qwen4Exp PLE table shape {tuple(ple_table.shape)}"
+            )
+        if ple_sizes or ple_offsets:
+            if len(ple_sizes) != ple_heads or len(ple_offsets) != ple_heads:
+                raise ValueError(f"Qwen4Exp PLE needs {ple_heads} sizes and offsets")
+            end = 0
+            for offset, size in zip(ple_offsets, ple_sizes, strict=True):
+                if size <= 0 or offset < end:
+                    raise ValueError("Qwen4Exp PLE head ranges overlap or are empty")
+                end = offset + size
+            if end > int(ple_table.shape[1]):
+                raise ValueError("Qwen4Exp GGUF PLE head ranges exceed the table")
+        if ple_multipliers and len(ple_multipliers) != ngram_size:
+            raise ValueError(f"Qwen4Exp GGUF PLE needs {ngram_size} multipliers")
 
-    text_config = {
+    rope_parameters: dict[str, Any] = {
+        "rope_type": "default",
+        "rope_theta": float(_read_gguf_scalar(reader, f"{prefix}.rope.freq_base")),
+        "partial_rotary_factor": partial_rotary_factor,
+    }
+    rope_sections = _read_gguf_scalar(reader, f"{prefix}.rope.dimension_sections", [])
+    if rope_sections:
+        sections = rope_sections if isinstance(rope_sections, list) else [rope_sections]
+        if any(sections):
+            if (
+                len(sections) not in (3, 4)
+                or any(sections[3:])
+                or any(section < 0 for section in sections)
+                or sum(sections) * 2 != rope_dim
+            ):
+                raise ValueError(f"Unsupported Qwen4Exp GGUF RoPE sections: {sections}")
+            rope_parameters.update(mrope_section=sections[:3], mrope_interleaved=True)
+
+    text_config: dict[str, Any] = {
         "model_type": "qwen4_exp_text",
         "vocab_size": len(tokens),
         "hidden_size": int(_read_gguf_scalar(reader, f"{prefix}.embedding_length")),
@@ -568,12 +685,9 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
         "rms_norm_eps": float(
             _read_gguf_scalar(reader, f"{prefix}.attention.layer_norm_rms_epsilon")
         ),
-        "rope_parameters": {
-            "rope_type": "default",
-            "rope_theta": float(_read_gguf_scalar(reader, f"{prefix}.rope.freq_base")),
-            "partial_rotary_factor": partial_rotary_factor,
-        },
+        "rope_parameters": rope_parameters,
         "layer_types": layer_types,
+        "mtp_num_hidden_layers": mtp_count,
         "output_gate_type": "sigmoid",
         "linear_conv_kernel_dim": int(
             _read_gguf_scalar(reader, f"{prefix}.ssm.conv_kernel", 4)
@@ -610,27 +724,31 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
         "ngram_size": ngram_size,
         "heads_per_ngram": heads_per_ngram,
         "ple_embed_dim": ple_head_dim * (ngram_size - 1) * heads_per_ngram,
-        "ple_layer_multipliers": _read_gguf_scalar(
-            reader, f"{prefix}.ple.layer_multipliers", []
-        ),
-        "ple_head_offsets": _read_gguf_scalar(reader, f"{prefix}.ple.head_offsets", []),
-        "ple_head_vocab_sizes": _read_gguf_scalar(
-            reader, f"{prefix}.ple.head_vocab_sizes", []
-        ),
+        "ple_layer_multipliers": ple_multipliers,
+        "ple_head_offsets": ple_offsets,
+        "ple_head_vocab_sizes": ple_sizes,
         "ple_conv_kernel_size": int(
             _read_gguf_scalar(reader, f"{prefix}.ple.conv_kernel", 4)
         ),
         "eos_token_id": _read_gguf_scalar(reader, "tokenizer.ggml.eos_token_id"),
         "bos_token_id": _read_gguf_scalar(reader, "tokenizer.ggml.bos_token_id"),
         "pad_token_id": _read_gguf_scalar(reader, "tokenizer.ggml.padding_token_id"),
-        "tie_word_embeddings": "output.weight" not in tensor_names,
+        "tie_word_embeddings": "output.weight" not in tensors,
     }
+    if ple_table is not None:
+        text_config["ple_gguf_table_rows"] = int(ple_table.shape[1])
+        ple_eos = _read_gguf_scalar(reader, f"{prefix}.ple.eos_token_id")
+        if ple_eos is not None:
+            text_config["ple_eos_token_id"] = int(ple_eos)
 
-    config_dict = {
+    config_dict: dict[str, Any] = {
         "architectures": ["Qwen4ExpForCausalLM"],
         "model_type": "qwen4_exp",
         "text_config": text_config,
     }
+    image_token = _read_gguf_scalar(reader, f"{prefix}.ple.image_token_id")
+    if image_token is not None:
+        config_dict["image_token_id"] = int(image_token)
     logger.info("Built Qwen4Exp config from %s GGUF metadata: %s", arch, model)
     return config_dict
 
@@ -1084,6 +1202,9 @@ def _materialize_gguf_tokenizer(
         config_path.write_text(config_json, encoding="utf-8")
     if family == "qwen4exp":
         _write_qwen4exp_gguf_processor(model, tokenizer_dir)
+        # A draft can reuse these tokenizer files and still needs its own
+        # architecture and MTP depth from its GGUF.
+        (tokenizer_dir / ".vllm_gguf_metadata_tokenizer").touch()
     if (tokenizer_dir / "tokenizer.json").is_file():
         return str(tokenizer_dir)
 

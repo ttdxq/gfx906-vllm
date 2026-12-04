@@ -26,6 +26,7 @@ from vllm.models.qwen4_exp.amd.mtp import (
 )
 from vllm.transformers_utils.gguf_utils import (
     GGUFQ2_0UnsupportedError,
+    detect_gguf_multimodal,
     qwen35_gguf_config_dict,
 )
 from vllm.transformers_utils.utils import is_remote_gguf
@@ -217,6 +218,229 @@ def test_qwen4_exp_gguf_processor_preserves_patch_tokens_and_normalization(
     assert norm.image_mean == list(processor.image_processor.image_mean)
     assert norm.image_std == list(processor.image_processor.image_std)
     assert norm.rescale_factor == processor.image_processor.rescale_factor
+
+
+def _write_qwen4_exp_gguf(path, tensors, metadata=None, qtype=None):
+    writer = gguf.GGUFWriter(path, "qwen4exp")
+    for key, value in (metadata or {}).items():
+        if isinstance(value, list):
+            writer.add_array(key, value)
+        elif isinstance(value, float):
+            writer.add_float32(key, value)
+        else:
+            writer.add_uint32(key, value)
+    for name, tensor in tensors.items():
+        writer.add_tensor(name, tensor, raw_dtype=qtype)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+def _qwen4_exp_gguf_metadata(**overrides):
+    fields = {
+        "block_count": 2,
+        "embedding_length": 32,
+        "context_length": 128,
+        "attention.head_count": 2,
+        "attention.head_count_kv": 1,
+        "attention.key_length": 16,
+        "attention.layer_norm_rms_epsilon": 1e-6,
+        "attention.indexer.head_count": 2,
+        "attention.indexer.key_length": 16,
+        "attention.indexer.top_k": 8,
+        "attention.compress_ratios": [0, 2],
+        "ssm.group_count": 2,
+        "ssm.state_size": 4,
+        "ssm.inner_size": 16,
+        "expert_count": 2,
+        "expert_used_count": 1,
+        "expert_feed_forward_length": 32,
+        "expert_shared_feed_forward_length": 32,
+        "hyper_connection.count": 4,
+        "hyper_connection.low_rank": 6,
+        "rope.freq_base": 10000.0,
+        "rope.dimension_sections": [3, 3, 2, 0],
+    }
+    return {f"qwen4exp.{key}": value for key, value in (fields | overrides).items()} | {
+        "tokenizer.ggml.tokens": ["a", "b", "c", "d"],
+        "tokenizer.ggml.eos_token_id": 3,
+    }
+
+
+def test_qwen4_exp_gguf_metadata_reads_ple_and_mtp_across_shards(tmp_path):
+    from vllm.config import SpeculativeConfig
+    from vllm.transformers_utils.config import get_config
+
+    model = tmp_path / "model-00001-of-00002.gguf"
+    second = tmp_path / "model-00002-of-00002.gguf"
+    matrix = np.zeros((4, 32), dtype=np.float16)
+    metadata = _qwen4_exp_gguf_metadata(
+        block_count=3,
+        nextn_predict_layers=1,
+        embedding_length_per_layer_input=32,
+        **{
+            "ple.layers": [0],
+            "ple.ngram_size": 2,
+            "ple.heads_per_ngram": 1,
+            "ple.head_vocab_sizes": [13],
+            "ple.head_offsets": [0],
+            "ple.layer_multipliers": [3, 5],
+            "ple.eos_token_id": 2,
+            "attention.compress_ratios": [0, 2, 2],
+        },
+    )
+    _write_qwen4_exp_gguf(model, {"blk.0.attn_qkv_gate.weight": matrix}, metadata)
+    _write_qwen4_exp_gguf(
+        second,
+        {
+            "blk.1.attn_q.weight": matrix,
+            "blk.2.attn_q.weight": matrix,
+            "blk.2.nextn.eh_proj.weight": matrix,
+            "output.weight": matrix,
+            "per_layer_token_embd.weight": np.zeros((16, 32), dtype=np.float16),
+        },
+    )
+    config = get_config(str(model), trust_remote_code=False)
+    text = config.get_text_config()
+    assert text.num_hidden_layers == 2
+    assert text.layer_types == ["linear_attention", "indexed_attention"]
+    assert text.indexer_compress_ratio == 2
+    assert text.rope_parameters["mrope_section"] == [3, 3, 2]
+    assert not text.tie_word_embeddings
+    assert text.ple_layer_ids == [1]
+    assert text.ple_gguf_table_rows == 16
+    assert text.ple_head_vocab_sizes == [13]
+    assert text.ple_head_offsets == [0]
+    assert text.ple_layer_multipliers == [3, 5]
+    assert (text.ple_eos_token_id, text.eos_token_id) == (2, 3)
+    assert SpeculativeConfig.hf_config_override(config).n_predict == 1
+
+    second.rename(tmp_path / "other.gguf")
+    with pytest.raises(ValueError, match="Incomplete or inconsistent.*split"):
+        get_config(str(model), trust_remote_code=False)
+
+
+def test_qwen4_exp_gguf_standalone_draft_reads_its_own_metadata(
+    tmp_path, qwen4_exp_vision_gguf
+):
+    from vllm.config import ModelConfig, SpeculativeConfig
+
+    _, tokenizer, _, _ = qwen4_exp_vision_gguf
+    (tokenizer / ".vllm_gguf_metadata_tokenizer").touch()
+    matrix = np.zeros((4, 32), dtype=np.float16)
+    model = tmp_path / "mtp-tiny-Q8_0.gguf"
+    _write_qwen4_exp_gguf(
+        model,
+        {
+            "blk.2.attn_q.weight": matrix,
+            "blk.2.nextn.eh_proj.weight": matrix,
+        },
+        _qwen4_exp_gguf_metadata(block_count=3, nextn_predict_layers=1),
+    )
+    draft = ModelConfig(
+        model=str(model),
+        tokenizer=str(tokenizer),
+        runner="draft",
+        hf_overrides=SpeculativeConfig.hf_config_override,
+        dtype="half",
+        max_model_len=128,
+    )
+    assert draft.architecture == "Qwen4ExpMTP"
+    assert draft.hf_text_config.num_hidden_layers == 2
+    assert draft.hf_config.n_predict == 1
+    assert (
+        Qwen4ExpMTPGGUFAdapter().build_name_map(draft)["blk.2.nextn.eh_proj.weight"]
+        == "mtp.eh_proj.weight"
+    )
+
+
+@pytest.mark.parametrize("qtype", [None, gguf.GGMLQuantizationType.Q8_0])
+def test_qwen4_exp_gguf_fused_weights_match_split_weights(
+    tmp_path, qwen4_exp_vision_gguf, qtype
+):
+    from vllm.config import ModelConfig
+    from vllm.model_executor.model_loader.weight_utils import (
+        get_gguf_weight_type_map,
+        gguf_quant_weights_iterator,
+    )
+
+    _, tokenizer, _, _ = qwen4_exp_vision_gguf
+    metadata = _qwen4_exp_gguf_metadata()
+    gdn_parts = {
+        f"blk.0.{name}.weight": np.full((rows, 32), value, dtype=np.float16)
+        for value, (name, rows) in enumerate(
+            [
+                ("attn_qkv", 32),
+                ("attn_gate", 16),
+                ("ssm_beta", 4),
+                ("ssm_alpha", 4),
+                ("hc_attn_down", 6),
+                ("hc_attn_inject", 4),
+            ],
+            start=1,
+        )
+    }
+    names = list(gdn_parts)
+    rows = list(gdn_parts.values())
+    fused_parts = {
+        f"blk.0.{name}.weight": np.concatenate(rows[i : i + 2], axis=0)
+        for i, name in zip(
+            (0, 2, 4),
+            ("attn_qkv_gate", "ssm_beta_alpha", "hc_attn_down_inject"),
+            strict=True,
+        )
+    }
+    gdn_parts["blk.1.attn_q.weight"] = fused_parts["blk.1.attn_q.weight"] = rows[0]
+    weights = []
+    type_maps = []
+    for filename, tensors in (("split.gguf", gdn_parts), ("fused.gguf", fused_parts)):
+        path = tmp_path / filename
+        if qtype is not None:
+            tensors = {
+                name: gguf.quantize(tensor.astype(np.float32), qtype)
+                for name, tensor in tensors.items()
+            }
+        _write_qwen4_exp_gguf(path, tensors, metadata, qtype)
+        config = ModelConfig(
+            model=str(path),
+            tokenizer=str(tokenizer),
+            hf_config_path=str(path),
+            dtype="half",
+            max_model_len=128,
+            language_model_only=True,
+        )
+        adapter = Qwen4ExpGGUFAdapter()
+        name_map = adapter.build_name_map(config)
+        type_maps.append(
+            adapter.transform_weight_types(
+                get_gguf_weight_type_map(str(path), name_map)
+            )
+        )
+        weights.append(
+            dict(
+                adapter.transform_weights(
+                    gguf_quant_weights_iterator(str(path), name_map), config
+                )
+            )
+        )
+
+    assert type_maps[0] == type_maps[1]
+    assert len(type_maps[1]) == len(names) + 1
+    assert weights[0].keys() == weights[1].keys()
+    for name, weight in weights[0].items():
+        torch.testing.assert_close(weight, weights[1][name], rtol=0, atol=0)
+
+
+def test_qwen4_exp_gguf_anonymous_projector_is_paired_with_target(
+    qwen4_exp_vision_gguf,
+):
+    model, _, mmproj, _ = qwen4_exp_vision_gguf
+    anonymous = mmproj.rename(mmproj.with_name("mmproj-F16.gguf"))
+    draft = model.with_name("mtp-tiny-Q8_0.gguf")
+    _write_qwen4_exp_gguf(draft, {})
+    assert detect_gguf_multimodal(str(model)) == anonymous
+    assert detect_gguf_multimodal(str(draft)) is None
 
 
 @pytest.mark.parametrize(

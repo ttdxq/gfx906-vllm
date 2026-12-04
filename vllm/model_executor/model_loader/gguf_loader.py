@@ -109,7 +109,7 @@ class GGUFModelLoader(BaseModelLoader):
                 mmproj_file, gguf_to_hf_name_map
             )
             weight_type_map.update(mm_proj_weight_type_map)
-        return weight_type_map
+        return get_weights_adapter(model_config).transform_weight_types(weight_type_map)
 
     def _get_weights_iterator(
         self,

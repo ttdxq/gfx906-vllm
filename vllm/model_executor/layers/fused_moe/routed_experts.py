@@ -39,6 +39,36 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _uses_global_input_scale(
+    quant_method: FusedMoEMethodBase, weight_name: str
+) -> bool:
+    return (
+        getattr(quant_method, "use_global_sf", False) and "input_scale" in weight_name
+    )
+
+
+def _index_expert_mapping(
+    mapping: list[tuple[str, str, int, str]],
+) -> dict[str, list[tuple[str, str, int, str]]]:
+    """Index by logical checkpoint ID, preserving entry order and EPLB replicas.
+
+    An empty index keeps the full scan for unsupported mapping names.
+    """
+    mapping_by_expert: dict[str, list[tuple[str, str, int, str]]] = {}
+    for entry in mapping:
+        prefix, _, suffix = entry[1].partition(".")
+        expert_key, sep, _ = suffix.partition(".")
+        if (
+            prefix != "experts"
+            or not expert_key
+            or (expert_key.isdecimal() and not sep)
+        ):
+            return {}
+        if expert_key.isdecimal():
+            mapping_by_expert.setdefault(expert_key, []).append(entry)
+    return mapping_by_expert
+
+
 class FusedMoeWeightScaleSupported(Enum):
     TENSOR = "tensor"
     CHANNEL = "channel"
@@ -691,7 +721,11 @@ class RoutedExperts(PluggableLayer):
                 copy_weight_(param.data[:, :dim1, :dim2], loaded_weight)
             return True if return_success else None
 
-        quant_method_name = self.quant_method.__class__.__name__
+        base_quant_method = (
+            getattr(self.quant_method, "requantization_source", None)
+            or self.quant_method
+        )
+        quant_method_name = base_quant_method.__class__.__name__
         global_expert_id = expert_id
         num_global_experts = (
             self.moe_config.num_experts
@@ -713,10 +747,7 @@ class RoutedExperts(PluggableLayer):
         )
         expert_id = self._map_global_expert_id_to_local_expert_id(global_expert_id)
 
-        use_global_sf = (
-            getattr(self.quant_method, "use_global_sf", False)
-            and "input_scale" in weight_name
-        )
+        use_global_sf = _uses_global_input_scale(base_quant_method, weight_name)
 
         if expert_id == -1 and not use_global_sf:
             # Failed to load this param since it's not local to this rank
@@ -1021,13 +1052,37 @@ class RoutedExperts(PluggableLayer):
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
-        expert_mapping = self.get_expert_mapping(include_fused=True)
+        # Checkpoint names do not depend on LoRA wrapping: match plain names
+        # and drop PEFT's `base_layer` segment from incoming ones.
+        expert_mapping = [
+            (param, weight.replace(".base_layer.", "."), expert, shard)
+            for param, weight, expert, shard in self.get_expert_mapping(
+                include_fused=True
+            )
+        ]
+        mapping_by_expert = _index_expert_mapping(expert_mapping)
+        quant_method = getattr(self, "quant_method", None)
+        source_method = getattr(quant_method, "requantization_source", None)
+
         for expert_name, loaded_weight in weights:
-            qual_name = f"{self.layer_name}.{expert_name}"
-            # Fused expert weights can be identified by their 3D tensors
-            is_fused = loaded_weight.dim() == 3
+            qual_name = f"{self.layer_name}.{expert_name.replace('.base_layer.', '.')}"
+            expert_key = qual_name.partition("experts.")[2].partition(".")[0]
+            named_expert = (
+                mapping_by_expert.get(expert_key)
+                if qual_name.count("experts.") == 1
+                else None
+            )
+            # Encoded per-expert [N, K / block_size, bytes_per_block] weights
+            # have the same rank as fused [E, N, K] weights. An explicit expert
+            # name identifies the per-expert layout without treating N as E.
+            is_fused = loaded_weight.dim() == 3 and named_expert is None
+            # Fused tensors and ambiguous names keep the full mapping.
+            candidates = expert_mapping
+            if not is_fused and qual_name.count("experts.") == 1:
+                candidates = named_expert or expert_mapping
+
             matched = False
-            for param_name, weight_name, expert_id, shard_id in expert_mapping:
+            for param_name, weight_name, expert_id, shard_id in candidates:
                 if weight_name not in qual_name:
                     if matched and is_fused:
                         break
@@ -1042,6 +1097,13 @@ class RoutedExperts(PluggableLayer):
                     )
                 )
                 weight_name = qual_name.replace(weight_name, param_name)
+                if (
+                    named_expert is not None
+                    and source_method is not None
+                    and self._map_global_expert_id_to_local_expert_id(expert_id) == -1
+                    and not _uses_global_input_scale(source_method, weight_name)
+                ):
+                    continue
                 param_name = weight_name.removeprefix(f"{self.layer_name}.")
                 param = getattr(self, param_name, None)
                 if param is None:

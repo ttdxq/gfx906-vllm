@@ -10,6 +10,7 @@ from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import ColumnParallelLinear
@@ -55,7 +56,6 @@ from .utils import (
     maybe_prefix,
     maybe_fuse_shared_experts,
 )
-
 logger = init_logger(__name__)
 
 

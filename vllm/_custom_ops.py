@@ -8,15 +8,12 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
 from vllm.utils.flashinfer import (
     flashinfer_quant_nvfp4_8x4_sf_layout,
 )
 from vllm.utils.math_utils import cdiv
-
-logger = init_logger(__name__)
 
 current_platform.import_kernels()
 

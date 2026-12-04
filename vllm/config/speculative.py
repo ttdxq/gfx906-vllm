@@ -13,7 +13,7 @@ from typing_extensions import Self
 
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
-from vllm.config.kernel import MoEBackend
+from vllm.config.kernel import MoEBackend, validate_moe_backend
 from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import (
@@ -1080,6 +1080,8 @@ class SpeculativeConfig:
                 "mtp_num_hidden_layers",
                 getattr(text_config, "num_nextn_predict_layers", None),
             )
+            if n_predict == 0:
+                raise ValueError("The Qwen4Exp checkpoint contains no MTP blocks")
             share_mtp_indices = getattr(
                 text_config, "index_share_for_mtp_iteration", False
             )
@@ -1949,6 +1951,13 @@ class SpeculativeConfig:
                 sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
                 vllm_config = replace(vllm_config, **{config_name: sub_config})
         return self.apply_draft_eplb_overrides(vllm_config)
+
+    @field_validator("moe_backend")
+    @classmethod
+    def _validate_moe_backend(cls, value: str | None) -> str | None:
+        if value is not None:
+            validate_moe_backend(value)
+        return value
 
     @field_validator("method")
     @classmethod
