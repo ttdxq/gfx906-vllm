@@ -21,7 +21,7 @@ from vllm.model_executor.model_loader.gguf_adapters.qwen4_exp import (
 )
 from vllm.models.qwen4_exp.amd.mtp import (
     Qwen4ExpMultiTokenPredictor,
-    _inherit_gguf_unquantized_modules,
+    _remap_gguf_unquantized_modules,
     _remap_mtp_weight_name,
 )
 from vllm.transformers_utils.gguf_utils import (
@@ -567,19 +567,19 @@ def test_qwen4_exp_mtp_gguf_adapter_dequantizes_and_maps_hc_injection():
 
 
 def test_qwen4_exp_mtp_gguf_preserves_dense_module_precision():
-    source = GGUFConfig(
-        [
-            "model.layers.3.self_attn.indexer.index_qk_proj",
-            "mtp.layers.0.self_attn.indexer.index_qk_proj",
-        ]
+    draft = GGUFConfig(
+        _remap_gguf_unquantized_modules(
+            [
+                "mtp.layers.0.self_attn.indexer.index_qk_proj",
+                "model.embed_tokens",
+                "lm_head",
+            ],
+            mtp_start_layer_idx=48,
+        )
     )
-    draft = GGUFConfig()
-
-    _inherit_gguf_unquantized_modules(draft, source, mtp_start_layer_idx=48)
-
-    expected = "mtp.layers.48.self_attn.indexer.index_qk_proj"
-    assert draft.unquantized_modules == [expected]
-    assert is_layer_skipped_gguf(
-        "draft_model.mtp.layers.48.self_attn.indexer.index_qk_proj",
-        draft.unquantized_modules,
-    )
+    for prefix in (
+        "mtp.layers.48.self_attn.indexer.index_qk_proj",
+        "mtp.embed_tokens",
+        "lm_head",
+    ):
+        assert is_layer_skipped_gguf(f"draft_model.{prefix}", draft.unquantized_modules)

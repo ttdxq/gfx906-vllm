@@ -85,32 +85,14 @@ def _remap_quantized_layers(
     }
 
 
-def _inherit_gguf_unquantized_modules(
-    draft_quant_config,
-    source_quant_config,
+def _remap_gguf_unquantized_modules(
+    modules: list[str],
     mtp_start_layer_idx: int,
-) -> None:
-    """Keep GGUF loader's per-tensor precision decisions for MTP layers."""
-    if (
-        draft_quant_config is None
-        or source_quant_config is None
-        or draft_quant_config.get_name() != "gguf"
-        or source_quant_config.get_name() != "gguf"
-    ):
-        return
-
-    source_modules = getattr(source_quant_config, "unquantized_modules", None)
-    draft_modules = getattr(draft_quant_config, "unquantized_modules", None)
-    if source_modules is None or draft_modules is None:
-        return
-
-    existing = set(draft_modules)
-    for name in source_modules:
-        if name.startswith("mtp."):
-            remapped = _remap_ignored_layers([name], mtp_start_layer_idx)[0]
-            if remapped not in existing:
-                draft_modules.append(remapped)
-                existing.add(remapped)
+) -> list[str]:
+    mapper = WeightsMapper(
+        orig_to_new_prefix={"model.embed_tokens": "mtp.embed_tokens"}
+    )
+    return _remap_ignored_layers(mapper.apply_list(modules), mtp_start_layer_idx)
 
 
 def _remap_mtp_weight_name(name: str) -> str | None:
@@ -152,14 +134,22 @@ def _make_draft_vllm_config(
     if speculative_config is None or speculative_config.draft_model_config is None:
         raise ValueError("speculative_config.draft_model_config must be set")
 
-    draft_quant_config = get_draft_quant_config(vllm_config)
+    draft_model_config = speculative_config.draft_model_config
+    if draft_model_config.quantization == "gguf":
+        from vllm.model_executor.layers.quantization.gguf import GGUFConfig
+
+        # GGUFModelLoader already resolved this checkpoint's tensor types.
+        draft_quant_config = vllm_config.quant_config
+        assert isinstance(draft_quant_config, GGUFConfig)
+        draft_quant_config.unquantized_modules = _remap_gguf_unquantized_modules(
+            draft_quant_config.unquantized_modules, mtp_start_layer_idx
+        )
+    else:
+        draft_quant_config = get_draft_quant_config(vllm_config)
 
     # inject packed and ignored modules to the quantization config of draft model
     if draft_quant_config is not None:
         configure_quant_config(draft_quant_config, Qwen4ExpMTP)
-        _inherit_gguf_unquantized_modules(
-            draft_quant_config, vllm_config.quant_config, mtp_start_layer_idx
-        )
         ignored_layers = getattr(draft_quant_config, "ignored_layers", None)
         if ignored_layers:
             setattr(  # noqa: B010
@@ -193,7 +183,7 @@ def _make_draft_vllm_config(
 
     draft_vllm_config = replace(
         vllm_config,
-        model_config=speculative_config.draft_model_config,
+        model_config=draft_model_config,
     )
     # VllmConfig post-init derives the target quant config, so restore the
     # independently resolved draft quant config after replacement.
@@ -216,8 +206,15 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
 
-        model_config = vllm_config.model_config
+        spec_config = vllm_config.speculative_config
+        if spec_config is None or spec_config.draft_model_config is None:
+            raise ValueError("speculative_config.draft_model_config must be set")
+        model_config = spec_config.draft_model_config
         config: Qwen4ExpTextConfig = model_config.hf_text_config
+        target_config = vllm_config.model_config.hf_text_config
+        for name in ("hidden_size", "hc_count", "vocab_size"):
+            if getattr(config, name) != getattr(target_config, name):
+                raise ValueError(f"Qwen4Exp MTP draft and target must match on {name}")
 
         self.config = config
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
@@ -226,14 +223,14 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
         self.mtp_start_layer_idx = config.num_hidden_layers
         self.num_mtp_layers = getattr(config, "mtp_num_hidden_layers", 1)
+        if self.num_mtp_layers < 1:
+            raise ValueError("The Qwen4Exp draft checkpoint contains no MTP blocks")
 
         self.hidden_size = config.hidden_size
         self.hc_count = config.hc_count
 
         self.draft_vllm_config = _make_draft_vllm_config(
-            vllm_config,
-            self.mtp_start_layer_idx,
-            self.num_mtp_layers,
+            vllm_config, self.mtp_start_layer_idx, self.num_mtp_layers
         )
         with set_current_vllm_config(self.draft_vllm_config, prefix=prefix):
             self.embed_tokens = VocabParallelEmbedding(
@@ -275,7 +272,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
             hidden_size=config.hidden_size,
-            params_dtype=vllm_config.model_config.dtype,
+            params_dtype=model_config.dtype,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -421,25 +418,30 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
     }
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
         self.vllm_config = vllm_config
-        self.quant_config = vllm_config.quant_config
 
         super().__init__()
-        self.config = config
         self.model = Qwen4ExpMultiTokenPredictor(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "mtp"),
+        )
+        config = self.config = self.model.config
+        draft_vllm_config = self.model.draft_vllm_config
+        self.quant_config = draft_vllm_config.quant_config
+        draft_model_config = draft_vllm_config.model_config
+        self._standalone_gguf = (
+            draft_model_config.quantization == "gguf"
+            and draft_model_config.model != vllm_config.model_config.model
         )
 
         if config.tie_word_embeddings:
             self.lm_head = self.model.embed_tokens
         else:
-            with set_current_vllm_config(self.model.draft_vllm_config, prefix=prefix):
+            with set_current_vllm_config(draft_vllm_config, prefix=prefix):
                 self.lm_head = ParallelLMHead(
                     config.vocab_size,
                     config.hidden_size,
-                    quant_config=self.model.draft_vllm_config.quant_config,
+                    quant_config=self.quant_config,
                     prefix=maybe_prefix(prefix, "lm_head"),
                 )
 
@@ -448,7 +450,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             self.model.make_empty_intermediate_tensors
         )
         self.set_moe_parameters(self.model.layers)
-        enable_qwen4_exp_low_latency_gemm(self, vllm_config.model_config.dtype)
+        enable_qwen4_exp_low_latency_gemm(self, draft_vllm_config.model_config.dtype)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -490,7 +492,17 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             self,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        return loader.load_weights(remap_weight_names(), mapper=mapper)
+        loaded = loader.load_weights(remap_weight_names(), mapper=mapper)
+        if self._standalone_gguf:
+            self.has_own_embed_tokens = any(
+                name.startswith("model.embed_tokens.") for name in loaded
+            )
+            self.has_own_lm_head = (
+                self.has_own_embed_tokens
+                if self.lm_head is self.model.embed_tokens
+                else any(name.startswith("lm_head.") for name in loaded)
+            )
+        return loaded
 
 
 __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]

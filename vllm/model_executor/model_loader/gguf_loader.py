@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
 from collections.abc import Generator
+from copy import copy
 from pathlib import Path
 
 import torch
@@ -32,8 +33,7 @@ logger = init_logger(__name__)
 
 
 class GGUFModelLoader(BaseModelLoader):
-    """
-    Model loader that can load GGUF files. This is useful for loading models
+    """Model loader that can load GGUF files. This is useful for loading models
     that are quantized with GGUF and saved in the GGUF format. This loader
     supports loading both full models and sharded models.
     """
@@ -83,8 +83,7 @@ class GGUFModelLoader(BaseModelLoader):
         )
 
     def _get_gguf_weights_map(self, model_config: ModelConfig):
-        """
-        GGUF uses this naming convention for their tensors from HF checkpoint:
+        """GGUF uses this naming convention for their tensors from HF checkpoint:
         `blk.N.BB.weight` and `blk.N.BB.bias`
         where N signifies the block number of a layer, and BB signifies the
         attention/mlp layer components.
@@ -117,8 +116,7 @@ class GGUFModelLoader(BaseModelLoader):
         model_name_or_path: str,
         gguf_to_hf_name_map: dict[str, str],
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        """
-        Iterate over GGUF model weights, loading from both main model file and
+        """Iterate over GGUF model weights, loading from both main model file and
         mmproj.gguf for multimodal models.  Family-specific tensor transforms
         (fused-tensor splits, layout permutations) are applied by the matched
         weights adapter.
@@ -155,6 +153,8 @@ class GGUFModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         prefix: str = "",
     ) -> nn.Module:
+        from vllm.model_executor.layers.quantization.gguf import GGUFConfig
+
         device_config = vllm_config.device_config
         local_model_path = self._prepare_weights(model_config)
         gguf_weights_map = self._get_gguf_weights_map(model_config)
@@ -181,7 +181,17 @@ class GGUFModelLoader(BaseModelLoader):
             "GGUF unquantized modules: %s",
             unquant_names,
         )
-        vllm_config.quant_config.unquantized_modules.extend(unquant_names)
+        if model_config is not vllm_config.model_config:
+            # MTP constructors also need the target model configuration.
+            # Keep it in the loader context but scope the quantization to the
+            # checkpoint being loaded.
+            vllm_config = copy(vllm_config)
+            vllm_config.quant_config = VllmConfig.get_quantization_config(
+                model_config, self.load_config
+            )
+        quant_config = vllm_config.quant_config
+        assert isinstance(quant_config, GGUFConfig)
+        quant_config.unquantized_modules.extend(unquant_names)
 
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):
