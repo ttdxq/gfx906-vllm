@@ -522,7 +522,9 @@ class CudaGraphManager:
                         get_offloader().sync_prev_onload()
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
-                            free_before = torch.accelerator.get_memory_info()[0]
+                            free_before = current_platform.free_device_memory(
+                                self.device
+                            )
                         with (
                             capture_pool(self.pool, self.vllm_config) as pool,
                             torch.cuda.graph(
@@ -537,7 +539,9 @@ class CudaGraphManager:
                             get_offloader().join_after_forward()
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
-                            free_after = torch.accelerator.get_memory_info()[0]
+                            free_after = current_platform.free_device_memory(
+                                self.device
+                            )
                             self._capture_mem_samples.append(free_before - free_after)
                         self.graphs[desc] = graph
                         compilation_counter.num_cudagraph_captured += 1
@@ -1125,7 +1129,10 @@ def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) ->
 def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
     """Allocate the smallest KV cache that still lets every graph be captured."""
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups_from_builder
+    from vllm.v1.core.kv_cache_planning import (
+        _pool_bytes_per_block_from_builder,
+        get_kv_cache_groups_from_builder,
+    )
 
     builder = get_kv_cache_config_builder(runner.vllm_config)
     kv_cache_groups = get_kv_cache_groups_from_builder(
@@ -1143,12 +1150,11 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
     # zeroed dummy block tables, so graphs record fine with fewer blocks
     # than the largest capture batch; only profiling fidelity of the FULL
     # graph cost sample is unaffected.
-    one_block_config = builder.get_kv_cache_config_from_groups(
-        runner.vllm_config, kv_cache_groups, num_blocks=1
+    bytes_per_block = _pool_bytes_per_block_from_builder(
+        builder, runner.vllm_config, kv_cache_groups
     )
-    if one_block_config.kv_cache_tensors:
-        bytes_per_block = one_block_config.kv_cache_tensors[0].size
-        free_bytes, _total = torch.cuda.mem_get_info()
+    if bytes_per_block:
+        free_bytes = current_platform.free_device_memory(runner.device)
         capture_reserve = 2 << 30
         affordable_blocks = max(1, (free_bytes - capture_reserve) // bytes_per_block)
         if affordable_blocks < min_blocks:

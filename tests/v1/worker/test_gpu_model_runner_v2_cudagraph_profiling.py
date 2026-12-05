@@ -268,6 +268,56 @@ def test_model_runner_delegates_to_cudagraph_utils(monkeypatch, extensible):
     assert runner.profile_cudagraph_memory() == (0 if extensible else 42)
 
 
+def test_profiling_cache_uses_total_device_backing(monkeypatch):
+    from vllm.v1.core import kv_cache_config_builder, kv_cache_planning
+
+    mib = 1 << 20
+    device = torch.device("cuda", 1)
+    groups = [object()]
+    config = object()
+    builder = SimpleNamespace(
+        _get_pool_bytes_per_block=lambda cfg, layer_groups: 128 * mib,
+        get_kv_cache_config_from_groups=lambda cfg, layer_groups, num_blocks: (
+            SimpleNamespace(
+                num_blocks=num_blocks, kv_cache_tensors=[SimpleNamespace(size=32 * mib)]
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        kv_cache_config_builder, "get_kv_cache_config_builder", lambda cfg: builder
+    )
+    monkeypatch.setattr(
+        kv_cache_planning, "get_kv_cache_groups_from_builder", lambda *args: groups
+    )
+    devices = []
+
+    def free_device_memory(requested_device):
+        devices.append(requested_device)
+        return 3 << 30
+
+    monkeypatch.setattr(cgu.current_platform, "free_device_memory", free_device_memory)
+    allocations = []
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            attention_config=SimpleNamespace(hisparse_config=None),
+        ),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=32),
+        cache_config=SimpleNamespace(),
+        max_num_reqs=32,
+        device=device,
+        get_kv_cache_layer_configs=lambda: config,
+        initialize_kv_cache=lambda kv_config, **kwargs: allocations.append(
+            kv_config.num_blocks
+        ),
+    )
+
+    cgu._init_minimal_kv_cache_for_profiling(runner)
+
+    assert devices == [device]
+    assert allocations == [8]
+    assert runner.cache_config.num_gpu_blocks == 8
+
+
 def test_extrapolate_full_graph_memory():
     mib = 1 << 20
     # No samples (e.g. no FULL graphs): nothing to add.
