@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.platforms.interface import Platform
 from vllm.utils.vmm_driver import vmm_unavailable_reason
@@ -386,11 +386,10 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
     accelerator = extensible_kv_cache.torch.accelerator
     monkeypatch.setattr(accelerator, "synchronize", lambda *args: None)
     monkeypatch.setattr(accelerator, "empty_cache", lambda: None)
-    monkeypatch.setattr(accelerator, "get_memory_info", lambda *args: (free_memory, 0))
     monkeypatch.setattr(
         extensible_kv_cache.current_platform,
         "free_device_memory",
-        Platform.free_device_memory,
+        lambda _: free_memory,
     )
     monkeypatch.setattr(
         accelerator, "memory_reserved", lambda *args: 8 * gib - free_memory
@@ -408,13 +407,16 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         cache_config=SimpleNamespace(gpu_memory_utilization=None),
-        scheduler_config=SimpleNamespace(auto_prefill_chunk_size=True),
+        scheduler_config=SchedulerConfig(
+            max_model_len=16, is_encoder_decoder=False, auto_prefill_chunk_size=True
+        ),
         kv_transfer_config=None,
     )
 
-    def reserve_extra_memory(budget):
+    def reserve_extra_memory(budget, *, free_bytes):
         nonlocal free_memory
         assert budget == gib
+        assert free_bytes == free_memory
         assert expert_growth is not None
         growth = expert_growth * gib
         free_memory -= growth
@@ -485,6 +487,7 @@ def test_measured_sizing_warns_when_utilization_withholds_memory(
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         cache_config=SimpleNamespace(gpu_memory_utilization=utilization),
+        scheduler_config=SchedulerConfig(max_model_len=16, is_encoder_decoder=False),
         kv_transfer_config=None,
     )
 
@@ -546,6 +549,7 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         cache_config=SimpleNamespace(gpu_memory_utilization=None),
+        scheduler_config=SchedulerConfig(max_model_len=16, is_encoder_decoder=False),
         kv_transfer_config=None,
     )
     measure = functools.partial(

@@ -17,14 +17,13 @@ from dataclasses import dataclass
 from math import gcd
 
 import torch
-import triton
-import triton.language as tl
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
     _STAGING,
     GGUFMoEStaging,
 )
+from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 
@@ -424,19 +423,22 @@ class GGUFMoEExpertCache:
         return sources
 
     def reserve_extra_memory(
-        self, available_bytes: int, *, capacity_limit: int | None = None
+        self,
+        available_bytes: int,
+        *,
+        free_bytes: int,
+        capacity_limit: int | None = None,
     ) -> int:
         """Grow the shared allocation within measured spare memory at startup."""
         with self.pool.lock:
             if not self.entries or self.pool.max_bytes <= 0:
                 return 0
             current = self.pool.buffer.numel() if self.pool.buffer is not None else 0
-            free, _ = torch.cuda.mem_get_info(self.device)
             target = _cache_growth_target(
                 current,
                 current + self.extra_memory_demand(),
                 available_bytes,
-                free,
+                free_bytes,
                 capacity_limit=capacity_limit,
             )
             if target <= current:

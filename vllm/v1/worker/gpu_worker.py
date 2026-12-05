@@ -808,8 +808,7 @@ class Worker(WorkerBase):
 
     def get_prefill_profile_free_memory(self) -> int:
         torch.accelerator.empty_cache()
-        free_memory, _ = torch.accelerator.get_memory_info(self.device)
-        return free_memory
+        return current_platform.free_device_memory(self.device)
 
     def _reserve_dbo_workspaces(self) -> None:
         # DBO runs the target model on lane 0. The DSpark draft runs outside
@@ -929,7 +928,7 @@ class Worker(WorkerBase):
             # the measured transient peak, including persistent workspace
             # growth during profiling.
             available = _min_across_ranks(
-                profile_result.after_profile.free_memory
+                current_platform.free_device_memory(self.device)
                 - self._gguf_cache_profile_headroom
                 - PREFILL_RUNTIME_HEADROOM
             )
@@ -1057,7 +1056,7 @@ class Worker(WorkerBase):
             from vllm.platforms.rocm import on_gfx906
 
             if on_gfx906():
-                fallback_requested_memory = self.init_snapshot.total_memory * 0.98
+                fallback_requested_memory = int(self.init_snapshot.total_memory * 0.98)
                 if self.init_snapshot.free_memory >= fallback_requested_memory:
                     self.cache_config.gpu_memory_utilization = 0.98
                     self.requested_memory = fallback_requested_memory
@@ -1735,7 +1734,11 @@ class Worker(WorkerBase):
                 return
             assert headroom is not None
             with memory_profiling(self.init_snapshot) as profile:
-                spare = profile.before_profile.free_memory - headroom - runtime_reserve
+                spare = (
+                    current_platform.free_device_memory(self.device)
+                    - headroom
+                    - runtime_reserve
+                )
                 if _min_across_ranks(spare) <= 0:
                     return
                 warmed = run_mixed_prefill_decode_warmup(
@@ -1770,13 +1773,19 @@ class Worker(WorkerBase):
             return
         torch.accelerator.synchronize(self.device)
         torch.accelerator.empty_cache()
-        free, total = torch.accelerator.get_memory_info(self.device)
+        free = current_platform.free_device_memory(self.device)
+        budget = free
         if self.cache_config.kv_cache_memory_bytes is None:
-            free = min(free, int(self.requested_memory) - (total - free))
+            budget = min(
+                free,
+                free + int(self.requested_memory) - self.init_snapshot.total_memory,
+            )
         # Keep additional space for long-context attention and multimodal IPC.
-        extra = max(0, free - headroom - runtime_reserve)
+        extra = max(0, budget - headroom - runtime_reserve)
         cache.reserve_extra_memory(
-            extra, capacity_limit=None if auto_capacity else cache.pool.max_bytes
+            extra,
+            free_bytes=free,
+            capacity_limit=None if auto_capacity else cache.pool.max_bytes,
         )
 
     def _maybe_activate_jit_monitor(self) -> None:

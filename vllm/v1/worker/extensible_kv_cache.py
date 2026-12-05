@@ -670,9 +670,10 @@ def measure_kv_cache_blocks(
         transient_peak_bytes=transient_peak,
         torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
         margin_floor_bytes=margin_floor,
-        margin_fraction=margin_fraction,
     )
-    available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
+    available = measure_kv_cache_bytes(
+        requested_memory=requested_memory, margin_fraction=margin_fraction, **measured
+    )
     kv_cache_bytes = reserve_mm_ipc_gpu_memory(
         available,
         vllm_config.model_config.multimodal_config,
@@ -689,7 +690,11 @@ def measure_kv_cache_blocks(
     if utilization is not None and 0.7 < utilization < 1.0:
         # A budget of all memory free at startup is bound by the device alone.
         withheld = (
-            measure_kv_cache_bytes(requested_memory=init_free_memory, **measured)
+            measure_kv_cache_bytes(
+                requested_memory=init_free_memory,
+                margin_fraction=margin_fraction,
+                **measured,
+            )
             - available
         )
         if withheld >= 1 << 30:
@@ -718,7 +723,7 @@ def measure_kv_cache_blocks(
             kv_cache.physical_bytes_for(reserved_kv_blocks), kv_cache.physical_bytes
         )
         cache_bytes = expert_cache.reserve_extra_memory(
-            max(0, kv_cache_bytes - required_bytes)
+            max(0, kv_cache_bytes - required_bytes), free_bytes=free_memory
         )
         if cache_bytes:
             kv_cache_bytes -= cache_bytes
