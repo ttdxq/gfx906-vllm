@@ -1213,9 +1213,11 @@ class RocmPlatform(Platform):
         return torch.cuda.max_memory_allocated(device)
 
     @classmethod
-    def free_device_memory(cls, device: torch.device | None = None) -> int:
-        free = rocm_device_memory.exact_free_memory(device)
-        return super().free_device_memory(device) if free is None else free
+    def get_device_memory_info(
+        cls, device: torch.device | None = None
+    ) -> tuple[int, int]:
+        exact = rocm_device_memory.exact_memory_info(device)
+        return super().get_device_memory_info(device) if exact is None else exact
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:

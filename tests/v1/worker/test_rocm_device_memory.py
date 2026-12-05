@@ -19,6 +19,7 @@ if not current_platform.is_rocm():
 
 from vllm.platforms import rocm_device_memory  # noqa: E402
 from vllm.utils.extensible_tensor import ExtensibleTensor  # noqa: E402
+from vllm.utils.mem_utils import MemorySnapshot  # noqa: E402
 
 MB = 1 << 20
 DEVICE = torch.device("cuda:0")
@@ -32,9 +33,9 @@ def _used() -> int:
 
 
 def _exact_free() -> int:
-    free = rocm_device_memory.exact_free_memory(DEVICE)
-    assert free is not None
-    return free
+    info = rocm_device_memory.exact_memory_info(DEVICE)
+    assert info is not None
+    return info[0]
 
 
 def _hidden() -> int:
@@ -106,7 +107,11 @@ def test_code_objects_are_added_back(exact_count, code_objects):
     back; another process taking 1 GB meanwhile is not."""
     hidden_before = _hidden()
     code_objects(200)
-    free_alone, added_alone = _exact_free(), _hidden() - hidden_before
+    baseline = MemorySnapshot(device=DEVICE)
+    free_alone = baseline.free_memory
+    free, total = torch.accelerator.get_memory_info(DEVICE)
+    assert baseline.total_memory == total
+    added_alone = free_alone - free - hidden_before
     assert added_alone > 200 * MB
 
     child = subprocess.Popen(
