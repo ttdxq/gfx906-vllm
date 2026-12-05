@@ -128,6 +128,7 @@ def _observe_routes(
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = offsets < N
     experts = tl.load(ids + offsets, valid, other=0)
+    valid = valid & (experts >= 0)
     tl.atomic_add(counts + experts, 1.0, valid, sem="relaxed")
     if DECODE:
         hit = tl.load(resident + experts, valid, other=0)

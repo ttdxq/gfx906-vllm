@@ -17,6 +17,12 @@ static __global__ void moe_vec_q(const void* __restrict__ vx,
   if (row >= nrows) {
     return;
   }
+  if (expert < 0) {
+    if (threadIdx.x == 0) {
+      dst[blockIdx.z * nrows + row] = 0;
+    }
+    return;
+  }
 
   const int blocks_per_row = ncols / qk;
   const int row_lanes = LANES > 0 ? LANES : WARP_SIZE;

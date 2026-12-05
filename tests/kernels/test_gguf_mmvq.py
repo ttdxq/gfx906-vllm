@@ -295,6 +295,52 @@ def test_native_gguf_moe_decode_preserves_expert_order_and_graph(
             torch.testing.assert_close(observed, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("qtype", [12, 21])  # Q4_K and IQ3_S
+@torch.inference_mode()
+def test_gguf_moe_vec_zeros_padding_on_graph_replay(monkeypatch, qtype):
+    monkeypatch.setenv("VLLM_GGUF_MOE_IQ3_S_LUT", "1")
+    tokens, top_k, experts, cols, rows = 3, 2, 4, 256, 67
+    w = _packed_moe_test_weights(qtype, experts, rows, cols)
+    ptrs = torch.arange(experts, device="cuda") * w.stride(0) + w.data_ptr()
+    x = torch.linspace(-0.05, 0.05, tokens * top_k * cols, device="cuda")
+    quant_x = ops.ggml_quantize_row_q8_1(x.view(tokens * top_k, cols))
+    valid = torch.tensor([[0, 3], [1, 2], [3, 1]], device="cuda", dtype=torch.int32)
+    ids = valid.clone()
+    weights = torch.full_like(ids, 0.5, dtype=torch.float32)
+    dtype = torch.float32
+
+    def weighted(routes, gains):
+        return ops.ggml_moe_q8_vec_weighted_sum(
+            quant_x, w, routes, gains, top_k, qtype, rows, tokens, cols, dtype
+        )
+
+    def forward():
+        routed = ids.view(-1, 1)
+        return (
+            ops.ggml_moe_q8_vec(
+                quant_x, w, routed, 1, qtype, rows, tokens * top_k, cols, dtype
+            ),
+            torch.ops._C.ggml_moe_q8_vec_indirect(
+                quant_x, ptrs, routed, qtype, rows, tokens * top_k, cols, dtype
+            ),
+            weighted(ids, weights),
+        )
+
+    unpadded = forward()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = forward()
+    for mask in ([[True, True], [False, True], [False, False]], [[False] * 2] * 3):
+        padding = torch.tensor(mask, device="cuda")
+        ids.copy_(valid.masked_fill(padding, -1))
+        expected_weighted = weighted(valid, weights.masked_fill(padding, 0))
+        graph.replay()
+        for result, reference in zip(actual[:2], unpadded[:2]):
+            expected = reference.masked_fill(padding.view(-1, 1), 0)
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual[2], expected_weighted, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("qtype", [6, 8, 12, 13, 14, 17, 23])
 @pytest.mark.parametrize("with_gate", [False, True])
 @pytest.mark.parametrize("native_activation", [False, True])

@@ -212,6 +212,29 @@ def test_expert_cache_retains_refreshes_and_rebuilds(monkeypatch, interval):
 
 
 @torch.inference_mode()
+def test_padding_routes_survive_compact_staging_without_counting_as_experts():
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    w1 = torch.arange(8, dtype=torch.uint8, device=device).view(8, 1, 1)
+    w2 = w1.clone()
+    pool = GGUFMoEStaging(device, 2**20)
+    cache = GGUFMoEExpertCache(device, pool)
+    routes = torch.tensor([[3, -1], [-1, 0]], dtype=torch.int32, device=device)
+    cache.observe(w1, w2, routes, is_decode=False)
+    (entry,) = cache.entries.values()
+    torch.testing.assert_close(
+        entry.counts,
+        torch.tensor([1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], device=device),
+    )
+
+    with pool.lease(routes, 8, compact=True):
+        staged = pool.stage(w1, True)
+        remapped = pool.remap_topk_ids(routes)
+        torch.testing.assert_close(remapped >= 0, routes >= 0)
+        valid = routes >= 0
+        torch.testing.assert_close(staged[remapped[valid]], w1[routes[valid]])
+
+
+@torch.inference_mode()
 def test_expert_cache_adapts_after_long_prefill(monkeypatch):
     monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "256")
     device = torch.device("cuda", torch.cuda.current_device())

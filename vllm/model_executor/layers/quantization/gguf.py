@@ -2649,15 +2649,17 @@ def _fused_moe_gguf_impl(
             inp = x[tok].reshape((1,) + x.shape[1:])
             current_hidden_state = None
             for ww, ii in zip(w, idx):
-                expert_up = w1[ii]
+                expert = ii.clamp_min(0)
+                expert_up = w1[expert]
 
                 out = fused_mul_mat_gguf(inp, expert_up, qweight_type)
                 out = act(out)
 
-                expert_down = w2[ii]
+                expert_down = w2[expert]
                 current_state = fused_mul_mat_gguf(
                     out, expert_down, qweight_type2
                 ).mul_(ww)
+                current_state = torch.where(ii >= 0, current_state, 0)
                 if current_hidden_state is None:
                     current_hidden_state = current_state
                 else:

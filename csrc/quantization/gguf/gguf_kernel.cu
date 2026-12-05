@@ -3569,6 +3569,9 @@ static __global__ void moe_vec_q_weighted_sum(
   for (int k = 0; k < topk; ++k) {
     const int flat_idx = token * topk + k;
     const int expert = topk_ids[flat_idx];
+    if (expert < 0) {
+      continue;
+    }
     const block_q_t* x =
         ((const block_q_t*)vx) + expert * nrows * blocks_per_row;
     const block_q8_1* y =
