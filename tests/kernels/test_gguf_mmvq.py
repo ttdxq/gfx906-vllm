@@ -1909,9 +1909,10 @@ def test_q8_1_weight_type_is_rejected():
     # Q2_0 ships the dequant and MoE vec kernels only; the other native
     # formats cover MMVQ, MMQ and dequant alike.
     vec_only = {gguf.GGMLQuantizationType.Q2_0}
-    assert set(_NATIVE_WEIGHT_TYPES) | vec_only == gguf_layer.MMVQ_QUANT_TYPES
+    assert set(_NATIVE_WEIGHT_TYPES) == gguf_layer.MMVQ_QUANT_TYPES
     assert set(_NATIVE_WEIGHT_TYPES) == gguf_layer.MMQ_QUANT_TYPES
     assert set(_NATIVE_WEIGHT_TYPES) | vec_only == gguf_layer.DEQUANT_TYPES
+    assert set(_NATIVE_WEIGHT_TYPES) | vec_only == gguf_layer.MOE_MMVQ_QUANT_TYPES
     assert qtype not in gguf_layer.MMVQ_QUANT_TYPES
     assert qtype not in gguf_layer.MMQ_QUANT_TYPES
     assert qtype not in gguf_layer.DEQUANT_TYPES
