@@ -1660,7 +1660,7 @@ class Worker(WorkerBase):
             assert kv_cache is not None
             expert_cache = self._get_auto_gguf_expert_cache()
 
-            def reserve_kv_blocks(local_capacity: int) -> int:
+            def reserve_kv_blocks(common_capacity: int) -> int:
                 group = get_world_group().cpu_group
                 request_blocks = all_reduce_int(
                     group,
@@ -1670,23 +1670,21 @@ class Worker(WorkerBase):
                     ReduceOp.MAX,
                 )
                 return get_kv_cache_block_reservation(
-                    self.vllm_config, request_blocks, _min_across_ranks(local_capacity)
+                    self.vllm_config, request_blocks, common_capacity
                 )
 
             has_expert_cache = all_reduce_int(
                 get_world_group().cpu_group, int(expert_cache is not None), ReduceOp.MAX
             )
-            # Every rank must size the KV cache identically.
-            num_kv_blocks = _min_across_ranks(
-                measure_kv_cache_blocks(
-                    kv_cache,
-                    self.vllm_config,
-                    self.device,
-                    init_free_memory=self.init_free_memory,
-                    requested_memory=int(self.requested_memory),
-                    expert_cache=expert_cache,
-                    reserve_kv_blocks=reserve_kv_blocks if has_expert_cache else None,
-                )
+            num_kv_blocks = measure_kv_cache_blocks(
+                kv_cache,
+                self.vllm_config,
+                self.device,
+                init_free_memory=self.init_free_memory,
+                requested_memory=int(self.requested_memory),
+                expert_cache=expert_cache,
+                reserve_kv_blocks=reserve_kv_blocks if has_expert_cache else None,
+                agree_kv_blocks=_min_across_ranks,
             )
 
         return CompilationTimes(

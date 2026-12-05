@@ -1377,15 +1377,16 @@ def get_kv_cache_block_reservation(
 ) -> int:
     """Protect the full contexts that fit before sharing KV memory with experts."""
     if request_blocks <= 1:
-        return request_blocks
+        return min(request_blocks, capacity_blocks)
     scheduler = vllm_config.scheduler_config
     concurrency = scheduler.max_num_active_seqs or scheduler.max_num_seqs
     usable_blocks = capacity_blocks - int(capacity_blocks * scheduler.watermark)
     blocks_per_request = request_blocks - 1  # The null block is shared.
     full_contexts = min(concurrency, (usable_blocks - 1) // blocks_per_request)
     if full_contexts < 1:
-        # Preserve all available KV when it cannot meet the first reservation.
-        return max(request_blocks, capacity_blocks)
+        # Preserve the common capacity. A rank with spare local memory can
+        # still grow its expert cache without reducing the shared KV pool.
+        return capacity_blocks
     return min(
         capacity_blocks,
         math.ceil((full_contexts * blocks_per_request + 1) / (1 - scheduler.watermark)),

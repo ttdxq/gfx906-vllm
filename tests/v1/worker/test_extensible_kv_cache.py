@@ -365,8 +365,19 @@ def test_sizing_probe_reuses_measured_prefill_workspace(
     )
 
 
-@pytest.mark.parametrize("expert_growth", [None, 0, 1])
-def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
+@pytest.mark.parametrize(
+    ("expert_growth", "peer_capacity", "kv_reservation", "committed", "pool_budget"),
+    [
+        (None, 4, 3, 4, 1),
+        (0, 4, 3, 4, 1),
+        (1, 4, 3, 3, 1),
+        (None, 2, 3, 2, 2),
+        (1, 2, 3, 2, 2),
+    ],
+)
+def test_measured_sizing_caps_torch_memory(
+    monkeypatch, expert_growth, peer_capacity, kv_reservation, committed, pool_budget
+):
     """Torch's caching allocator may grow into what stays free once the cache
     is extended, less multimodal IPC memory and the non-torch reserve,
     rather than caching fragmented segments until other allocations fail."""
@@ -415,7 +426,7 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
 
     def reserve_extra_memory(budget, *, free_bytes):
         nonlocal free_memory
-        assert budget == gib
+        assert budget == pool_budget * gib
         assert free_bytes == free_memory
         assert expert_growth is not None
         growth = expert_growth * gib
@@ -433,12 +444,15 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
             if expert_growth is None
             else SimpleNamespace(reserve_extra_memory=reserve_extra_memory)
         ),
-        reserve_kv_blocks=lambda capacity: min(capacity, 3),
+        reserve_kv_blocks=lambda capacity: min(capacity, kv_reservation),
+        agree_kv_blocks=lambda capacity: min(capacity, peer_capacity),
     )
 
-    assert num_blocks == 4 - (expert_growth or 0)
-    # Extending KV and growing the expert pool together take 3 GiB. IPC keeps 1.
-    left_free = 2 * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    assert num_blocks == committed
+    # The cap accounts for the common KV size, local expert growth and 1 GiB IPC.
+    left_free = (
+        6 - committed - (expert_growth or 0)
+    ) * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
     assert limits == [(2 + (expert_growth or 0)) * gib + left_free]
 
 

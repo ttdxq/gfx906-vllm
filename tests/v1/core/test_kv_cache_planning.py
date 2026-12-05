@@ -2379,7 +2379,7 @@ def test_prefill_kv_requirement_matches_hybrid_cache_planner():
         (None, 100, 75),
         (None, 74, 74),
         (None, 70, 70),
-        (None, 40, 65),
+        (None, 40, 40),
     ],
 )
 def test_expert_pool_preserves_full_context_concurrency_and_watermark(
@@ -2397,14 +2397,17 @@ def test_expert_pool_preserves_full_context_concurrency_and_watermark(
     )
     config.cache_config.kv_cache_layout = "LBNHC"
     spec = new_kv_cache_spec(block_size=16)
-    layer_configs = [{"attn": full_layer(spec)}]
+    layer_configs = [{"attn": full_layer(spec)}] * 2
     groups = get_global_kv_cache_groups(config, layer_configs)
-    (per_request,) = get_kv_cache_memory_requirements(config, layer_configs, groups)
+    per_request, _ = get_kv_cache_memory_requirements(config, layer_configs, groups)
     bytes_per_block = per_request // 65
-    (required,) = get_kv_cache_memory_requirements(
-        config, layer_configs, groups, available_memory=[capacity * bytes_per_block]
+    required = get_kv_cache_memory_requirements(
+        config,
+        layer_configs,
+        groups,
+        available_memory=[capacity * bytes_per_block, 2 * capacity * bytes_per_block],
     )
-    assert required == expected_blocks * bytes_per_block
+    assert required == [expected_blocks * bytes_per_block] * 2
 
 
 def test_prefill_probe_kv_requirement_caps_context_without_changing_model_limit():

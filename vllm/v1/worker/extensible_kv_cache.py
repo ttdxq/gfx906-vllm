@@ -631,6 +631,7 @@ def measure_kv_cache_blocks(
     requested_memory: int,
     expert_cache: "GGUFMoEExpertCache | None" = None,
     reserve_kv_blocks: Callable[[int], int] | None = None,
+    agree_kv_blocks: Callable[[int], int] | None = None,
     probe_only: bool = False,
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
@@ -641,6 +642,7 @@ def measure_kv_cache_blocks(
     allocate. Then caps torch's caching allocator to leave
     KV_CACHE_NON_TORCH_RESERVE_BYTES free for allocations outside it.
     A probe reports capacity before growing the expert cache or setting a cap.
+    Distributed workers agree on the committed size before setting that cap.
     """
     torch.accelerator.synchronize()
     gc.collect()
@@ -715,21 +717,24 @@ def measure_kv_cache_blocks(
             )
     mm_reserve = available - kv_cache_bytes
     num_blocks = kv_cache.blocks_within(kv_cache_bytes)
-    reserved_kv_blocks = (
-        reserve_kv_blocks(num_blocks) if reserve_kv_blocks is not None else num_blocks
-    )
-    if expert_cache is not None and reserved_kv_blocks <= kv_cache.capacity_blocks:
-        required_bytes = max(
-            kv_cache.physical_bytes_for(reserved_kv_blocks), kv_cache.physical_bytes
+    if reserve_kv_blocks is not None:
+        common_capacity = (
+            agree_kv_blocks(num_blocks) if agree_kv_blocks is not None else num_blocks
         )
-        cache_bytes = expert_cache.reserve_extra_memory(
-            max(0, kv_cache_bytes - required_bytes), free_bytes=free_memory
-        )
-        if cache_bytes:
-            kv_cache_bytes -= cache_bytes
-            num_blocks = kv_cache.blocks_within(kv_cache_bytes)
-            torch.accelerator.empty_cache()
-            free_memory = current_platform.free_device_memory(device)
+        reserved_kv_blocks = reserve_kv_blocks(common_capacity)
+        if expert_cache is not None:
+            required_bytes = max(
+                kv_cache.physical_bytes_for(reserved_kv_blocks), kv_cache.physical_bytes
+            )
+            cache_bytes = expert_cache.reserve_extra_memory(
+                max(0, kv_cache_bytes - required_bytes), free_bytes=free_memory
+            )
+            if cache_bytes:
+                num_blocks = kv_cache.blocks_within(kv_cache_bytes - cache_bytes)
+                torch.accelerator.empty_cache()
+                free_memory = current_platform.free_device_memory(device)
+    if agree_kv_blocks is not None:
+        num_blocks = agree_kv_blocks(num_blocks)
     # Torch may grow into what stays free once the cache is extended, less the
     # memory kept for multimodal IPC and for allocations outside torch.
     left_free = (
