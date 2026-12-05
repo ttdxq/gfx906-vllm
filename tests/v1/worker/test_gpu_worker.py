@@ -39,6 +39,40 @@ def test_gpu_worker_requires_triton(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("loading_weights", "original", "limit_rounding"),
+    [
+        (True, "expandable_segments:False", True),
+        (False, "expandable_segments:False", False),
+        (True, "pinned_max_round_threshold_mb:128", False),
+        (True, "pinned_max_cached_size_mb:32", False),
+    ],
+)
+def test_scoped_weight_allocator_pinned_rounding(
+    monkeypatch, loading_weights, original, limit_rounding
+):
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(gpu_worker.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(gpu_worker, "is_torch_equal_or_newer", lambda _: True)
+    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(
+        torch._C, "_accelerator_getAllocatorSettings", lambda: original, raising=False
+    )
+    applied = []
+    monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", applied.append)
+    worker = object.__new__(gpu_worker.Worker)
+    expected = original + ",max_split_size_mb:128"
+    if limit_rounding:
+        expected += ",pinned_max_round_threshold_mb:64"
+    with (
+        pytest.raises(ValueError, match="load failed"),
+        worker._scoped_allocator_max_split(128, loading_weights=loading_weights),
+    ):
+        assert applied == [expected]
+        raise ValueError("load failed")
+    assert applied[-1] == original
+
+
+@pytest.mark.parametrize(
     "fallback,free_memory,requested",
     [(False, 100, 72), (True, 100, 92), (True, 80, 92)],
 )

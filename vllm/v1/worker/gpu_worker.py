@@ -112,7 +112,11 @@ from vllm.utils.mem_utils import (
     format_gib,
     memory_profiling,
 )
-from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
+from vllm.utils.torch_utils import (
+    is_torch_equal_or_newer,
+    set_random_seed,
+    set_torch_threads_for_runtime,
+)
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import (
@@ -491,8 +495,10 @@ class Worker(WorkerBase):
         return get_mem_allocator_instance().use_memory_pool(tag=tag)
 
     @contextmanager
-    def _scoped_allocator_max_split(self, max_split_size_mb: int):
-        """Limit CUDA/ROCm allocator splitting, restoring settings on exit."""
+    def _scoped_allocator_max_split(
+        self, max_split_size_mb: int, *, loading_weights: bool = False
+    ):
+        """Limit startup allocator rounding and splitting, then restore settings."""
         if (
             not current_platform.is_cuda_alike()
             or torch.cuda.memory.get_allocator_backend() != "native"
@@ -513,6 +519,16 @@ class Worker(WorkerBase):
         settings = f"max_split_size_mb:{max_split_size_mb}"
         if prefix:
             settings = f"{prefix},{settings}"
+        if (
+            loading_weights
+            and current_platform.is_rocm()
+            and is_torch_equal_or_newer("2.13.0")
+            and "pinned_max_round_threshold_mb" not in prefix
+            and "pinned_max_cached_size_mb" not in prefix
+        ):
+            # Long-lived UVA weights get little reuse from power-of-two bins.
+            # Keep bins for small transfers and allocate large tables at size.
+            settings += ",pinned_max_round_threshold_mb:64"
         try:
             torch._C._accelerator_setAllocatorSettings(settings)
             yield
@@ -701,7 +717,9 @@ class Worker(WorkerBase):
             with (
                 self._maybe_get_memory_pool_context(tag="weights"),
                 set_current_vllm_config(self.vllm_config),
-                self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
+                self._scoped_allocator_max_split(
+                    max_split_size_mb=_MAX_SPLIT_SIZE_MB, loading_weights=True
+                ),
                 self._external_weight_charges.track(),
             ):
                 self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
