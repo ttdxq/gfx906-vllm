@@ -11,6 +11,7 @@ PREFILL_RUNTIME_HEADROOM = 512 * MiB_bytes
 # The measured peak of each admitted forward is used to size the cache.
 _PROFILE_FIXED_BYTES = 512 * MiB_bytes
 _PROFILE_BYTES_PER_TOKEN = 512 * 1024
+_PREFILL_SCORE_TOLERANCE = 0.03
 
 
 def prefill_probe_sizes(
@@ -51,3 +52,13 @@ def next_prefill_probe(
         ),
         None,
     )
+
+
+def prefill_trials_disagree(seconds: list[float]) -> bool:
+    return max(seconds) > min(seconds) * (1 + _PREFILL_SCORE_TOLERANCE)
+
+
+def select_prefill_probe(scores: dict[int, float]) -> int:
+    """Prefer a smaller workspace among effectively tied scores."""
+    threshold = (1 - _PREFILL_SCORE_TOLERANCE) * max(scores.values())
+    return min(tokens for tokens, score in scores.items() if score >= threshold)

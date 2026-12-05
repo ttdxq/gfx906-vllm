@@ -49,6 +49,10 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
 )
+from vllm.v1.core.sched.prefill_budget import (
+    prefill_trials_disagree,
+    select_prefill_probe,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     DFlashSlidingWindowManager,
@@ -78,6 +82,16 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_prefill_selection_prefers_smaller_workspace_with_similar_scores():
+    scores = {4096: 1262.5, 8192: 1421.7, 16384: 1422.3}
+    assert select_prefill_probe(scores) == 8192
+
+
+def test_prefill_slow_trial_triggers_a_third_measurement():
+    assert prefill_trials_disagree([8.7, 35.0])
+    assert not prefill_trials_disagree([8.7, 8.8])
 
 
 @pytest.mark.parametrize("gpu_block_size", [32, 64])

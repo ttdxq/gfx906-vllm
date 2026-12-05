@@ -15,6 +15,7 @@ from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
 from multiprocessing.queues import Queue
+from statistics import median
 from typing import Any, TypeVar, cast, get_args
 
 import msgspec
@@ -85,6 +86,8 @@ from vllm.v1.core.sched.prefill_budget import (
     PREFILL_RUNTIME_HEADROOM,
     next_prefill_probe,
     prefill_probe_sizes,
+    prefill_trials_disagree,
+    select_prefill_probe,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -653,13 +656,26 @@ class EngineCore:
                         free - need
                         for free, need in zip(memory, expert_kv, strict=True)
                     ]
-                samples = self.collective_rpc(
+                samples: list[tuple[int, float, float | None]] = self.collective_rpc(
                     "sample_prefill_profile", args=(tokens, expert_margins)
                 )
                 peaks, seconds, coverages = zip(*samples, strict=True)
-                rate = tokens / max(seconds)
+
+                def time_trial() -> float:
+                    trial: list[tuple[int, float, float | None]] = self.collective_rpc(
+                        "sample_prefill_profile", args=(tokens, None)
+                    )
+                    return max(seconds for _, seconds, _ in trial)
+
+                trials = [max(seconds), time_trial()]
+                if prefill_trials_disagree(trials):
+                    trials.append(time_trial())
+                rate = tokens / median(trials)
                 logger.info(
-                    "Auto prefill warmed %d tokens at %.1f tokens/s", tokens, rate
+                    "Auto prefill warmed %d tokens at %.1f tokens/s (%d trials)",
+                    tokens,
+                    rate,
+                    len(trials),
                 )
                 coverage = min((c for c in coverages if c is not None), default=0.0)
                 # Favor covering host reads when prefill throughput is close.
@@ -675,12 +691,10 @@ class EngineCore:
                     )
                 return list(peaks), score
 
-            best_tokens, best_score = tokens, 0.0
+            scores: dict[int, float] = {}
             while True:
-                peaks, score = sample(tokens, available)
                 # Kernel dispatch and padding can make throughput nonmonotonic.
-                if score > best_score:
-                    best_tokens, best_score = tokens, score
+                peaks, scores[tokens] = sample(tokens, available)
                 larger = next_prefill_probe(tokens, sizes, margins, peaks)
                 if larger is None:
                     break
@@ -694,8 +708,9 @@ class EngineCore:
                 if smaller is not None:
                     tokens = smaller
                     available, margins = profile(tokens)
-                    if min(margins) >= 0 and sample(tokens, available)[1] > best_score:
-                        best_tokens = tokens
+                    if min(margins) >= 0:
+                        _, scores[tokens] = sample(tokens, available)
+            best_tokens = select_prefill_probe(scores)
             if tokens != best_tokens:
                 # A larger probe can retain workspace. Recheck the winner
                 # with the current allocator state before committing KV.
