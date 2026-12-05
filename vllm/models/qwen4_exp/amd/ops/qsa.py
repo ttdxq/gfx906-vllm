@@ -1209,7 +1209,9 @@ def qsa_sparse_paged_attention(
     if cdna_bf16 and base_programs >= 32:
         # Size the split grid for roughly 2048 programs on CDNA3 and CDNA4.
         block_n = 16
-        target_splits = min(16, triton.next_power_of_2(triton.cdiv(2048, base_programs)))
+        target_splits = min(
+            16, triton.next_power_of_2(triton.cdiv(2048, base_programs))
+        )
         partial_warps = 2 if base_programs <= 128 else 1
         if cdna_version == 4 and base_programs <= 128:
             target_splits = triton.next_power_of_2(triton.cdiv(1024, base_programs))
@@ -1226,6 +1228,15 @@ def qsa_sparse_paged_attention(
         block_n, target_splits, partial_warps = 64, 1, 2
         if cdna_version in (3, 4):
             partial_warps = 1
+    if (
+        on_gfx906()
+        and q.dtype == k_cache.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and base_programs > 512
+    ):
+        # The wide single-split dot spills registers on gfx906.
+        block_n = 16
     if (
         on_gfx906()
         and q.dtype == torch.float16
