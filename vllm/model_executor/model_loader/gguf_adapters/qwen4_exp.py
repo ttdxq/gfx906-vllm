@@ -393,6 +393,8 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
                     ".ple.norm_key.weight",
                     ".ple.norm_query.weight",
                     ".ple.norm_conv.weight",
+                    "mtp.pre_fc_norm_embedding.weight",
+                    "mtp.pre_fc_norm_hidden.weight",
                 )
             ):
                 weight = weight.float() - 1.0
