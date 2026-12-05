@@ -365,17 +365,31 @@ def test_sizing_probe_reuses_measured_prefill_workspace(
 
 
 @pytest.mark.parametrize(
-    ("expert_growth", "peer_capacity", "kv_reservation", "committed", "pool_budget"),
+    (
+        "expert_growth",
+        "peer_capacity",
+        "kv_reservation",
+        "committed",
+        "pool_budget",
+        "requested_gib",
+    ),
     [
-        (None, 4, 3, 4, 1),
-        (0, 4, 3, 4, 1),
-        (1, 4, 3, 3, 1),
-        (None, 2, 3, 2, 2),
-        (1, 2, 3, 2, 2),
+        (None, 4, 3, 4, 1, 10),
+        (0, 4, 3, 4, 1, 10),
+        (1, 4, 3, 3, 1, 10),
+        (None, 2, 3, 2, 2, 10),
+        (1, 2, 3, 2, 2, 10),
+        (1, 2, 3, 2, 2, 8),
     ],
 )
 def test_measured_sizing_caps_torch_memory(
-    monkeypatch, expert_growth, peer_capacity, kv_reservation, committed, pool_budget
+    monkeypatch,
+    expert_growth,
+    peer_capacity,
+    kv_reservation,
+    committed,
+    pool_budget,
+    requested_gib,
 ):
     """Torch's caching allocator may grow into what stays free once the cache
     is extended, less multimodal IPC memory and the non-torch reserve,
@@ -437,7 +451,7 @@ def test_measured_sizing_caps_torch_memory(
         vllm_config,
         torch.device("cpu"),
         init_free_memory=10 * gib,
-        requested_memory=10 * gib,
+        requested_memory=requested_gib * gib,
         expert_cache=(
             None
             if expert_growth is None
@@ -449,10 +463,10 @@ def test_measured_sizing_caps_torch_memory(
 
     assert num_blocks == committed
     # The cap accounts for the common KV size, local expert growth and 1 GiB IPC.
-    left_free = (
-        6 - committed - (expert_growth or 0)
-    ) * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
-    assert limits == [(2 + (expert_growth or 0)) * gib + left_free]
+    physical_limit = (8 - committed) * gib
+    physical_limit -= extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    configured_limit = (requested_gib - 2 - committed) * gib
+    assert limits == [min(physical_limit, configured_limit)]
 
 
 @pytest.mark.parametrize(

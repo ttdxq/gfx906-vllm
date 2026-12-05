@@ -735,15 +735,15 @@ def measure_kv_cache_blocks(
                 free_memory = current_platform.free_device_memory(device)
     if agree_kv_blocks is not None:
         num_blocks = agree_kv_blocks(num_blocks)
-    # Torch may grow into what stays free once the cache is extended, less the
-    # memory kept for multimodal IPC and for allocations outside torch.
-    left_free = (
-        free_memory
-        - (kv_cache.physical_bytes_for(num_blocks) - kv_cache.physical_bytes)
-        - mm_reserve
-        - KV_CACHE_NON_TORCH_RESERVE_BYTES
+    # Honor both the configured budget and the physical space left after KV.
+    allocator_budget = min(
+        free_memory - KV_CACHE_NON_TORCH_RESERVE_BYTES,
+        requested_memory - (init_free_memory - free_memory),
     )
-    torch_memory_limit = torch.accelerator.memory_reserved(device) + max(left_free, 0)
+    kv_growth = kv_cache.physical_bytes_for(num_blocks) - kv_cache.physical_bytes
+    torch_memory_limit = torch.accelerator.memory_reserved(device) + max(
+        allocator_budget - kv_growth - mm_reserve, 0
+    )
     kv_cache.set_torch_memory_limit(torch_memory_limit)
     logger.info(
         "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "
