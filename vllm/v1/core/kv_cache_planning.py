@@ -1353,13 +1353,22 @@ def get_pipeline_stages(
 def get_kv_cache_block_requirement(
     vllm_config: VllmConfig,
     groups: list[KVCacheGroup],
+    *,
+    max_model_len: int | None = None,
 ) -> int:
     """Number of device blocks to retain when sharing memory with other caches."""
-    blocks = sum(
-        group.max_allocated_blocks_per_request(vllm_config)
-        for group in groups
-        if not group.host_resident
-    )
+    model_config = vllm_config.model_config
+    original_max = model_config.max_model_len
+    if max_model_len is not None:
+        model_config.max_model_len = min(max_model_len, original_max)
+    try:
+        blocks = sum(
+            group.max_allocated_blocks_per_request(vllm_config)
+            for group in groups
+            if not group.host_resident
+        )
+    finally:
+        model_config.max_model_len = original_max
     return blocks + 1
 
 
@@ -1389,6 +1398,7 @@ def get_kv_cache_memory_requirements(
     global_kv_cache_groups: list[KVCacheGroup],
     *,
     available_memory: list[int] | None = None,
+    max_model_len: int | None = None,
 ) -> list[int]:
     """Return the single-request requirement or protect affordable concurrency."""
     builder = get_kv_cache_config_builder(vllm_config)
@@ -1396,7 +1406,11 @@ def get_kv_cache_memory_requirements(
     block_sizes = []
     for worker_spec in layer_configs:
         groups = _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
-        request_blocks.append(get_kv_cache_block_requirement(vllm_config, groups))
+        request_blocks.append(
+            get_kv_cache_block_requirement(
+                vllm_config, groups, max_model_len=max_model_len
+            )
+        )
         block_sizes.append(
             _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
         )

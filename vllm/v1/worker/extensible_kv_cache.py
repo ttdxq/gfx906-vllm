@@ -25,7 +25,7 @@ from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
 from vllm.utils.extensible_tensor import ExtensibleTensor
 from vllm.utils.math_utils import round_up
-from vllm.utils.mem_utils import device_memory_info, format_gib
+from vllm.utils.mem_utils import format_gib
 from vllm.utils.vmm_driver import (
     MEM_HANDLE_TYPE_FABRIC,
     MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
@@ -284,7 +284,9 @@ class ExtensibleKVCache:
         )
         return stats
 
-    def committable_blocks(self) -> int:
+    def committable_blocks(
+        self, *, margin_floor_bytes: int = KV_CACHE_MARGIN_FLOOR_BYTES
+    ) -> int:
         """Blocks that can be committed now without eating into the headroom.
 
         Bounds what warmup may commit: free memory plus the committed prefix,
@@ -292,15 +294,13 @@ class ExtensibleKVCache:
         a share of the headroom, never below what is already committed nor
         above the capacity.
         """
-        free_memory, _ = device_memory_info(self.buffer.device)
+        free_memory = current_platform.free_device_memory(self.buffer.device)
         headroom = free_memory + self.physical_bytes
         reserve = max(
             self.reserved_headroom_bytes,
             int(headroom * KV_CACHE_WARMUP_RESERVE_FRACTION),
         )
-        margin = max(
-            KV_CACHE_MARGIN_FLOOR_BYTES, int(reserve * KV_CACHE_MARGIN_FRACTION)
-        )
+        margin = max(margin_floor_bytes, int(reserve * KV_CACHE_MARGIN_FRACTION))
         budget = headroom - margin - reserve
         return max(self.blocks_within(budget), self.num_committed_blocks)
 
@@ -650,12 +650,19 @@ def measure_kv_cache_blocks(
     margin_floor = KV_CACHE_MARGIN_FLOOR_BYTES
     margin_fraction = KV_CACHE_MARGIN_FRACTION
     if (
-        expert_cache is not None
-        and vllm_config.scheduler_config.auto_prefill_chunk_size
+        vllm_config.scheduler_config.auto_prefill_chunk_size
         and kv_cache.torch_reserve_growth_bytes > 0
+        and (
+            expert_cache is not None
+            or (
+                current_platform.is_rocm()
+                and vllm_config.model_config.multimodal_config is None
+            )
+        )
     ):
         margin_floor = KV_CACHE_NON_TORCH_RESERVE_BYTES + PREFILL_RUNTIME_HEADROOM
         margin_fraction = KV_CACHE_MEASURED_MARGIN_FRACTION
+    device_margin = max(margin_floor, int(transient_peak * margin_fraction))
     measured = dict(
         init_free_memory=init_free_memory,
         free_memory=free_memory,
@@ -731,13 +738,15 @@ def measure_kv_cache_blocks(
     logger.info(
         "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "
         "%s GiB kept for transient activations (%s GiB allocated at peak, "
-        "%s GiB of torch reservation growth); %d KV cache blocks (%s GiB) "
+        "%s GiB of torch reservation growth), %s GiB device headroom; "
+        "%d KV cache blocks (%s GiB) "
         "fit within the requested %s GiB. Torch may reserve up to %s GiB.",
         format_gib(free_memory),
         format_gib(kv_cache.physical_bytes),
         format_gib(max(transient_peak, kv_cache.torch_reserve_growth_bytes)),
         format_gib(transient_peak),
         format_gib(kv_cache.torch_reserve_growth_bytes),
+        format_gib(device_margin),
         num_blocks,
         format_gib(num_blocks * kv_cache.bytes_per_block),
         format_gib(requested_memory),

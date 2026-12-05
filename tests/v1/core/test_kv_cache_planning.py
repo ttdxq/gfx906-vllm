@@ -2407,6 +2407,21 @@ def test_expert_pool_preserves_full_context_concurrency_and_watermark(
     assert required == expected_blocks * bytes_per_block
 
 
+def test_prefill_probe_kv_requirement_caps_context_without_changing_model_limit():
+    config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    config.cache_config.kv_cache_layout = "LBNHC"
+    layer_configs = [{"attn": full_layer(new_kv_cache_spec(block_size=16))}]
+    groups = get_global_kv_cache_groups(config, layer_configs)
+    (full_requirement,) = get_kv_cache_memory_requirements(
+        config, layer_configs, groups
+    )
+    (probe_requirement,) = get_kv_cache_memory_requirements(
+        config, layer_configs, groups, max_model_len=256
+    )
+    assert probe_requirement == 17 * (full_requirement // 65)
+    assert config.model_config.max_model_len == 1024
+
+
 @pytest.mark.parametrize(
     ("method", "num_lookahead_tokens"),
     [("dflash", 4), ("dspark", 3), ("eagle", None)],

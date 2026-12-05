@@ -132,6 +132,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.extensible_kv_cache import (
+    KV_CACHE_NON_TORCH_RESERVE_BYTES,
     extend_kv_cache,
     kv_cache_export_handle_types,
     kv_cache_lent_for_weight_update,
@@ -1297,33 +1298,39 @@ class Worker(WorkerBase):
         with self.model_runner.eplb.suppress():
             return self._compile_or_warm_up_model()
 
-    def _warmup_extensible_kv_cache(self) -> int | None:
+    def _warmup_extensible_kv_cache(
+        self, *, after_capture: bool = False, shared_warmup_peak: int = 0
+    ) -> int | None:
         kv_cache = self.model_runner.extensible_kv_cache
         assert kv_cache is not None
         scheduler = self.scheduler_config
         selected = scheduler.max_num_scheduled_tokens
+        use_profiled_headroom = (
+            scheduler.auto_prefill_chunk_size
+            and self.model_config.multimodal_config is None
+            and current_platform.is_rocm()
+        )
         candidates = (
-            prefill_probe_sizes(selected, scheduler.max_num_seqs)
+            prefill_probe_sizes(
+                selected,
+                scheduler.max_num_seqs * self.vllm_config.uniform_decode_query_len,
+            )
             if scheduler.auto_prefill_chunk_size and selected is not None
             else [selected]
         )
-        warmup_growth = kv_cache.torch_reserve_growth_bytes
+        warmup_growth = 0 if after_capture else kv_cache.torch_reserve_growth_bytes
         required = 0
-        warmup_peak = 0
         if len(candidates) > 1:
-            # The recorded peak includes the initial candidate's dummy
-            # profile. Use only the shared warmup's measured peak on retry,
-            # alongside the new candidate's own profile when available.
-            stats = kv_cache.record_transient_peak()
-            warmup_peak = max(
-                0,
-                stats.get("allocated_bytes.all.peak", 0)
-                - stats.get("allocated_bytes.all.current", 0),
-            )
             required = all_reduce_int(
                 get_world_group().cpu_group,
                 get_kv_cache_block_requirement(
-                    self.vllm_config, self._kv_cache_config.kv_cache_groups
+                    self.vllm_config,
+                    self._kv_cache_config.kv_cache_groups,
+                    max_model_len=(
+                        scheduler.max_num_batched_tokens
+                        if self.model_config.original_max_model_len == -1
+                        else None
+                    ),
                 ),
                 ReduceOp.MAX,
             )
@@ -1335,15 +1342,29 @@ class Worker(WorkerBase):
             if index:
                 assert tokens is not None
                 kv_cache.reserved_headroom_bytes = max(
-                    warmup_peak, self._prefill_probe_activation_peaks.get(tokens, 0)
+                    shared_warmup_peak,
+                    self._prefill_probe_activation_peaks.get(tokens, 0),
                 )
                 kv_cache.torch_reserve_growth_bytes = warmup_growth
                 torch.accelerator.reset_peak_memory_stats(self.device)
                 scheduler.max_num_scheduled_tokens = tokens
-            run_kv_cache_sizing_warmup(
-                self.model_runner, self.execute_model, self.sample_tokens
-            )
-            kv_cache.record_transient_peak()
+            if use_profiled_headroom and (
+                after_capture or tokens in self._prefill_probe_activation_peaks
+            ):
+                # The dummy forward measured the same token budget. Allow
+                # enough live KV to measure the additional paged workspaces.
+                torch.accelerator.empty_cache()
+                kv_cache.warmup_committable_blocks = _min_across_ranks(
+                    kv_cache.committable_blocks(
+                        margin_floor_bytes=KV_CACHE_NON_TORCH_RESERVE_BYTES
+                        + PREFILL_RUNTIME_HEADROOM
+                    )
+                )
+            if index or not after_capture:
+                run_kv_cache_sizing_warmup(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
+                kv_cache.record_transient_peak()
             if index == len(candidates) - 1:
                 break
             blocks = _min_across_ranks(
@@ -1446,10 +1467,20 @@ class Worker(WorkerBase):
             # A workspace resize after capture frees what the graphs point at.
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
         prefill_tokens = None
+        shared_warmup_peak = 0
         if self.cache_config.enable_extensible_kv_cache:
-            prefill_tokens = self._warmup_extensible_kv_cache()
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
+            if self.scheduler_config.auto_prefill_chunk_size:
+                stats = kv_cache.record_transient_peak()
+                shared_warmup_peak = max(
+                    0,
+                    stats.get("allocated_bytes.all.peak", 0)
+                    - stats.get("allocated_bytes.all.current", 0),
+                )
+            prefill_tokens = self._warmup_extensible_kv_cache(
+                shared_warmup_peak=shared_warmup_peak
+            )
             if not self.model_config.enforce_eager:
                 # Warmup's blocks hold garbage and capture addresses only the
                 # null block: release them so the graphs fit (encoder graphs
@@ -1461,6 +1492,13 @@ class Worker(WorkerBase):
         if not self.model_config.enforce_eager:
             with self._get_cudagraph_capture_context():
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
+            if prefill_tokens is not None:
+                # Captured graphs share the device with the live KV and
+                # prefill workspaces. Revalidate the chosen chunk against
+                # their actual footprint before committing the full cache.
+                prefill_tokens = self._warmup_extensible_kv_cache(
+                    after_capture=True, shared_warmup_peak=shared_warmup_peak
+                )
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (

@@ -10,6 +10,7 @@ import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group
 from vllm.config import ModelConfig, VllmConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.platforms.interface import Platform
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
@@ -241,6 +242,29 @@ def test_measure_kv_cache_bytes():
     assert measure_kv_cache_bytes(requested_memory=2 * gib, **common) == 0
 
 
+def test_committable_blocks_uses_profiled_warmup_margin(monkeypatch):
+    mib = 1 << 20
+    monkeypatch.setattr(
+        extensible_kv_cache.current_platform,
+        "free_device_memory",
+        lambda device: 5120 * mib,
+    )
+    cache = SimpleNamespace(
+        buffer=SimpleNamespace(device=torch.device("cpu")),
+        physical_bytes=32 * mib,
+        reserved_headroom_bytes=1824 * mib,
+        num_committed_blocks=2,
+        blocks_within=lambda size: size // (16 * mib),
+    )
+    assert (
+        ExtensibleKVCache.committable_blocks(cache, margin_floor_bytes=3072 * mib) == 16
+    )
+    assert (
+        ExtensibleKVCache.committable_blocks(cache, margin_floor_bytes=1536 * mib)
+        == 112
+    )
+
+
 @requires_cuda
 def test_sizing_step_measures_torch_reserve_growth():
     """A step whose large transient no longer fits the segment freed by the
@@ -292,21 +316,23 @@ def test_measured_kv_capacity_probe_keeps_allocator_uncapped(vmm):
 
 
 @pytest.mark.parametrize(
-    ("auto_prefill", "growth_mib", "expert_cache", "blocks"),
+    ("auto_prefill", "growth_mib", "expert_cache", "multimodal", "blocks"),
     [
-        (True, 2048, True, 32),
-        (False, 2048, True, 20),
-        (True, 2048, False, 20),
-        (True, 0, True, 24),
+        (True, 2048, True, False, 32),
+        (False, 2048, True, False, 20),
+        (True, 2048, False, False, 32),
+        (True, 2048, False, True, 20),
+        (True, 0, True, False, 24),
     ],
 )
-def test_sizing_probe_reuses_measured_expert_workspace(
-    monkeypatch, auto_prefill, growth_mib, expert_cache, blocks
+def test_sizing_probe_reuses_measured_prefill_workspace(
+    monkeypatch, auto_prefill, growth_mib, expert_cache, multimodal, blocks
 ):
     module = extensible_kv_cache
     mib = 1 << 20
     monkeypatch.setattr(module, "KV_CACHE_MARGIN_FLOOR_BYTES", 3072 * mib)
     monkeypatch.setattr(module, "KV_CACHE_NON_TORCH_RESERVE_BYTES", 1024 * mib)
+    monkeypatch.setattr(module.current_platform, "is_rocm", lambda: True)
     monkeypatch.setattr(module.torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(module.torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(
@@ -320,7 +346,9 @@ def test_sizing_probe_reuses_measured_expert_workspace(
     )
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(auto_prefill_chunk_size=auto_prefill),
-        model_config=SimpleNamespace(multimodal_config=None),
+        model_config=SimpleNamespace(
+            multimodal_config=MultiModalConfig() if multimodal else None
+        ),
         parallel_config=SimpleNamespace(),
     )
     assert (

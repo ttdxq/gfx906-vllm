@@ -527,6 +527,7 @@ class EngineCore:
     ) -> list[int]:
         config = self.vllm_config
         scheduler = config.scheduler_config
+        decode_batch_tokens = scheduler.max_num_seqs * config.uniform_decode_query_len
         fixed_kv_bytes = config.cache_config.kv_cache_memory_bytes or None
         fixed_kv_after_mm = (
             None
@@ -552,22 +553,49 @@ class EngineCore:
             workspace_memory = min(free_memory) - fixed_kv_bytes
         candidates = prefill_probe_sizes(
             scheduler.max_num_batched_tokens,
-            scheduler.max_num_seqs,
+            decode_batch_tokens,
             workspace_memory,
             reserved_memory=PREFILL_RUNTIME_HEADROOM,
         )
-        if (
-            not candidates
-            and fixed_kv_bytes is None
-            and config.model_config.original_max_model_len == -1
+        if not candidates and (
+            fixed_kv_bytes is None and config.model_config.original_max_model_len == -1
         ):
-            # Let the KV planner auto-fit context after the smallest probe.
+            # The model limit can be much larger than the device can serve.
+            # Protect a context that can take a full prefill step during
+            # profiling. Fit the live context to the remaining memory later.
+            required = get_kv_cache_memory_requirements(
+                config,
+                layer_configs,
+                kv_cache_groups,
+                max_model_len=scheduler.max_num_batched_tokens,
+            )
+            workspace_memory = min(
+                free - need for free, need in zip(free_memory, required, strict=True)
+            )
             candidates = prefill_probe_sizes(
                 scheduler.max_num_batched_tokens,
-                scheduler.max_num_seqs,
-                min(free_memory),
+                decode_batch_tokens,
+                workspace_memory,
                 reserved_memory=PREFILL_RUNTIME_HEADROOM,
-            )[-1:]
+            )
+            if not candidates:
+                # A smaller device may serve a short context only.
+                minimum = prefill_probe_sizes(
+                    scheduler.max_num_batched_tokens, decode_batch_tokens
+                )[-1]
+                required = get_kv_cache_memory_requirements(
+                    config, layer_configs, kv_cache_groups, max_model_len=minimum
+                )
+                workspace_memory = min(
+                    free - need
+                    for free, need in zip(free_memory, required, strict=True)
+                )
+                candidates = prefill_probe_sizes(
+                    minimum,
+                    decode_batch_tokens,
+                    workspace_memory,
+                    reserved_memory=PREFILL_RUNTIME_HEADROOM,
+                )
         if not candidates:
             raise ValueError(
                 "Auto prefill has only "
@@ -599,7 +627,7 @@ class EngineCore:
         # warmed rates and climb using the observed workspace of each rank.
         if min(margins) >= 0:
             sizes = prefill_probe_sizes(
-                scheduler.max_num_batched_tokens, scheduler.max_num_seqs
+                scheduler.max_num_batched_tokens, decode_batch_tokens
             )
             first_tokens = tokens
             score_expert_cache = (

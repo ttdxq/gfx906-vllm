@@ -10012,7 +10012,7 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
 
 
 @pytest.mark.parametrize(
-    ("capacity", "max_seqs", "free_mib", "expected"),
+    ("capacity", "decode_batch_tokens", "free_mib", "expected"),
     [
         (16384, 1, 6656, [12288, 8192, 4096, 2048, 768, 256]),
         (16384, 1, 4608, [8192, 4096, 2048, 768, 256]),
@@ -10023,12 +10023,16 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
         (4096, 32, 2559, [2048, 768, 256]),
         (4096, 32, 895, [256]),
         (4096, 1024, 2560, [4096, 2048, 1024]),
+        (4096, 256 * 3, 2560, [4096, 2048, 768]),
         (192, 1, 1024, [192]),
         (4096, 32, 639, []),
     ],
 )
-def test_prefill_probe_sizes(capacity, max_seqs, free_mib, expected):
-    assert prefill_probe_sizes(capacity, max_seqs, free_mib * MiB_bytes) == expected
+def test_prefill_probe_sizes(capacity, decode_batch_tokens, free_mib, expected):
+    assert (
+        prefill_probe_sizes(capacity, decode_batch_tokens, free_mib * MiB_bytes)
+        == expected
+    )
 
 
 @pytest.mark.parametrize(

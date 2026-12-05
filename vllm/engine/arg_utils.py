@@ -2693,9 +2693,8 @@ class EngineArgs:
         watermark_config = self.create_watermark_config()
 
         auto_prefill_chunk_size = (
-            speculative_config is None
-            and self._supports_auto_prefill_chunk_size(model_config, parallel_config)
-        )
+            speculative_config is None or speculative_config.method == "mtp"
+        ) and self._supports_auto_prefill_chunk_size(model_config, parallel_config)
         self._set_default_max_num_seqs_and_batched_tokens_args(
             usage_context,
             model_config,
