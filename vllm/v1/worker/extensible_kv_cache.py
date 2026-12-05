@@ -5,7 +5,7 @@
 import copy
 import gc
 from bisect import bisect_right
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import pairwise
@@ -67,6 +67,9 @@ logger = init_logger(__name__)
 # it, so ROCm keeps a larger floor.
 KV_CACHE_MARGIN_FLOOR_BYTES = (3 if current_platform.is_rocm() else 1) << 30
 KV_CACHE_MARGIN_FRACTION = 0.75
+# The live sizing step measures allocator growth from an emptied cache.
+# Keep an additional fraction for workspace shapes that step cannot reproduce.
+KV_CACHE_MEASURED_MARGIN_FRACTION = 0.45
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
@@ -627,7 +630,7 @@ def measure_kv_cache_blocks(
     init_free_memory: int,
     requested_memory: int,
     expert_cache: "GGUFMoEExpertCache | None" = None,
-    reserved_kv_blocks: int = 0,
+    reserve_kv_blocks: Callable[[int], int] | None = None,
     probe_only: bool = False,
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
@@ -645,16 +648,14 @@ def measure_kv_cache_blocks(
     free_memory = current_platform.free_device_memory(device)
     transient_peak = kv_cache.reserved_headroom_bytes
     margin_floor = KV_CACHE_MARGIN_FLOOR_BYTES
-    if expert_cache is not None:
-        # Allocator growth measured during real warmup already includes
-        # fragmentation. Preserve the untracked ROCm and attention reserves.
-        measured_fragmentation = max(
-            0, kv_cache.torch_reserve_growth_bytes - transient_peak
-        )
-        margin_floor = max(
-            KV_CACHE_NON_TORCH_RESERVE_BYTES + PREFILL_RUNTIME_HEADROOM,
-            margin_floor - measured_fragmentation,
-        )
+    margin_fraction = KV_CACHE_MARGIN_FRACTION
+    if (
+        expert_cache is not None
+        and vllm_config.scheduler_config.auto_prefill_chunk_size
+        and kv_cache.torch_reserve_growth_bytes > 0
+    ):
+        margin_floor = KV_CACHE_NON_TORCH_RESERVE_BYTES + PREFILL_RUNTIME_HEADROOM
+        margin_fraction = KV_CACHE_MEASURED_MARGIN_FRACTION
     measured = dict(
         init_free_memory=init_free_memory,
         free_memory=free_memory,
@@ -662,6 +663,7 @@ def measure_kv_cache_blocks(
         transient_peak_bytes=transient_peak,
         torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
         margin_floor_bytes=margin_floor,
+        margin_fraction=margin_fraction,
     )
     available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
     kv_cache_bytes = reserve_mm_ipc_gpu_memory(
@@ -700,6 +702,10 @@ def measure_kv_cache_blocks(
                 format_gib(withheld),
             )
     mm_reserve = available - kv_cache_bytes
+    num_blocks = kv_cache.blocks_within(kv_cache_bytes)
+    reserved_kv_blocks = (
+        reserve_kv_blocks(num_blocks) if reserve_kv_blocks is not None else num_blocks
+    )
     if expert_cache is not None and reserved_kv_blocks <= kv_cache.capacity_blocks:
         required_bytes = max(
             kv_cache.physical_bytes_for(reserved_kv_blocks), kv_cache.physical_bytes
@@ -709,9 +715,9 @@ def measure_kv_cache_blocks(
         )
         if cache_bytes:
             kv_cache_bytes -= cache_bytes
+            num_blocks = kv_cache.blocks_within(kv_cache_bytes)
             torch.accelerator.empty_cache()
             free_memory = current_platform.free_device_memory(device)
-    num_blocks = kv_cache.blocks_within(kv_cache_bytes)
     # Torch may grow into what stays free once the cache is extended, less the
     # memory kept for multimodal IPC and for allocations outside torch.
     left_free = (

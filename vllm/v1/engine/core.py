@@ -381,10 +381,9 @@ class EngineCore:
                     vllm_config,
                     layer_configs,
                     global_kv_cache_groups,
-                    reserve_concurrency=True,
+                    available_memory=available_gpu_memory,
                 )
-                # Keep the KV for every admitted sequence at full context,
-                # including admission watermark, before lending excess bytes.
+                # Only share memory beyond the full contexts the pool can hold.
                 budget = available_gpu_memory
                 available_gpu_memory = [
                     free - min(want, max(0, free - need))
@@ -603,29 +602,29 @@ class EngineCore:
                 scheduler.max_num_batched_tokens, scheduler.max_num_seqs
             )
             first_tokens = tokens
-            expert_kv = None
-            if (
+            score_expert_cache = (
                 config.model_config.quantization == "gguf"
                 and config.offload_config.uva.cpu_offload_gb > 0
                 and any(self.collective_rpc("get_gguf_expert_cache_demand"))
-            ):
-                expert_kv = (
-                    required
-                    if fixed_kv_after_mm is not None
-                    else get_kv_cache_memory_requirements(
-                        config, layer_configs, kv_cache_groups, reserve_concurrency=True
-                    )
-                )
+            )
 
             def sample(tokens: int, memory: list[int]) -> tuple[list[int], float]:
-                expert_margins = (
-                    None
-                    if expert_kv is None
-                    else [
+                expert_margins = None
+                if score_expert_cache:
+                    expert_kv = (
+                        required
+                        if fixed_kv_after_mm is not None
+                        else get_kv_cache_memory_requirements(
+                            config,
+                            layer_configs,
+                            kv_cache_groups,
+                            available_memory=memory,
+                        )
+                    )
+                    expert_margins = [
                         free - need
                         for free, need in zip(memory, expert_kv, strict=True)
                     ]
-                )
                 samples = self.collective_rpc(
                     "sample_prefill_profile", args=(tokens, expert_margins)
                 )
@@ -661,7 +660,7 @@ class EngineCore:
                 available, margins = profile(tokens)
                 if min(margins) < 0:
                     break
-            if expert_kv is not None:
+            if score_expert_cache:
                 # A smaller chunk may leave a larger expert pool.
                 smaller = next((size for size in sizes if size < first_tokens), None)
                 if smaller is not None:

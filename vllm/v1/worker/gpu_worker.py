@@ -115,7 +115,10 @@ from vllm.utils.mem_utils import (
 from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
-from vllm.v1.core.kv_cache_planning import get_kv_cache_block_requirement
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_block_requirement,
+    get_kv_cache_block_reservation,
+)
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.core.sched.prefill_budget import (
     PREFILL_RUNTIME_HEADROOM,
@@ -1601,14 +1604,22 @@ class Worker(WorkerBase):
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
             expert_cache = self._get_auto_gguf_expert_cache()
-            reserved_kv_blocks = (
-                get_kv_cache_block_requirement(
-                    self.vllm_config,
-                    self._kv_cache_config.kv_cache_groups,
-                    reserve_concurrency=True,
+
+            def reserve_kv_blocks(local_capacity: int) -> int:
+                group = get_world_group().cpu_group
+                request_blocks = all_reduce_int(
+                    group,
+                    get_kv_cache_block_requirement(
+                        self.vllm_config, self._kv_cache_config.kv_cache_groups
+                    ),
+                    ReduceOp.MAX,
                 )
-                if expert_cache is not None
-                else 0
+                return get_kv_cache_block_reservation(
+                    self.vllm_config, request_blocks, _min_across_ranks(local_capacity)
+                )
+
+            has_expert_cache = all_reduce_int(
+                get_world_group().cpu_group, int(expert_cache is not None), ReduceOp.MAX
             )
             # Every rank must size the KV cache identically.
             num_kv_blocks = _min_across_ranks(
@@ -1619,7 +1630,7 @@ class Worker(WorkerBase):
                     init_free_memory=self.init_free_memory,
                     requested_memory=int(self.requested_memory),
                     expert_cache=expert_cache,
-                    reserved_kv_blocks=reserved_kv_blocks,
+                    reserve_kv_blocks=reserve_kv_blocks if has_expert_cache else None,
                 )
             )
 

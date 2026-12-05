@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-import math
 import mmap
 from dataclasses import replace
 from types import SimpleNamespace
@@ -2370,8 +2369,22 @@ def test_prefill_kv_requirement_matches_hybrid_cache_planner():
     assert {tensor.size for tensor in planned.kv_cache_tensors} == {required}
 
 
-@pytest.mark.parametrize("active_seqs", [None, 2])
-def test_expert_pool_preserves_full_context_concurrency_and_watermark(active_seqs):
+@pytest.mark.parametrize(
+    ("active_seqs", "capacity", "expected_blocks"),
+    [
+        (None, 250, 221),
+        (2, 250, 148),
+        (None, 150, 148),
+        (None, 147, 147),
+        (None, 100, 75),
+        (None, 74, 74),
+        (None, 70, 70),
+        (None, 40, 65),
+    ],
+)
+def test_expert_pool_preserves_full_context_concurrency_and_watermark(
+    active_seqs, capacity, expected_blocks
+):
     config = VllmConfig(
         model_config=ModelConfig(max_model_len=1024),
         scheduler_config=SchedulerConfig(
@@ -2386,14 +2399,12 @@ def test_expert_pool_preserves_full_context_concurrency_and_watermark(active_seq
     spec = new_kv_cache_spec(block_size=16)
     layer_configs = [{"attn": full_layer(spec)}]
     groups = get_global_kv_cache_groups(config, layer_configs)
+    (per_request,) = get_kv_cache_memory_requirements(config, layer_configs, groups)
+    bytes_per_block = per_request // 65
     (required,) = get_kv_cache_memory_requirements(
-        config, layer_configs, groups, reserve_concurrency=True
+        config, layer_configs, groups, available_memory=[capacity * bytes_per_block]
     )
-    (planned,) = get_kv_cache_configs(config, layer_configs, [required])
-    watermark_blocks = int(config.scheduler_config.watermark * planned.num_blocks)
-    needed = (active_seqs or 3) * (1024 // 16)
-    assert planned.num_blocks - watermark_blocks - 1 >= needed
-    assert planned.num_blocks == math.ceil((needed + 1) / (1 - 0.125))
+    assert required == expected_blocks * bytes_per_block
 
 
 @pytest.mark.parametrize(

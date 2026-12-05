@@ -291,6 +291,52 @@ def test_measured_kv_capacity_probe_keeps_allocator_uncapped(vmm):
         kv_cache.free()
 
 
+@pytest.mark.parametrize(
+    ("auto_prefill", "growth_mib", "expert_cache", "blocks"),
+    [
+        (True, 2048, True, 32),
+        (False, 2048, True, 20),
+        (True, 2048, False, 20),
+        (True, 0, True, 24),
+    ],
+)
+def test_sizing_probe_reuses_measured_expert_workspace(
+    monkeypatch, auto_prefill, growth_mib, expert_cache, blocks
+):
+    module = extensible_kv_cache
+    mib = 1 << 20
+    monkeypatch.setattr(module, "KV_CACHE_MARGIN_FLOOR_BYTES", 3072 * mib)
+    monkeypatch.setattr(module, "KV_CACHE_NON_TORCH_RESERVE_BYTES", 1024 * mib)
+    monkeypatch.setattr(module.torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(module.torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        module.current_platform, "free_device_memory", lambda device: 7168 * mib
+    )
+    cache = SimpleNamespace(
+        reserved_headroom_bytes=1536 * mib,
+        torch_reserve_growth_bytes=growth_mib * mib,
+        physical_bytes=512 * mib,
+        blocks_within=lambda size: size // (128 * mib),
+    )
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(auto_prefill_chunk_size=auto_prefill),
+        model_config=SimpleNamespace(multimodal_config=None),
+        parallel_config=SimpleNamespace(),
+    )
+    assert (
+        module.measure_kv_cache_blocks(
+            cache,
+            config,
+            torch.device("cpu"),
+            init_free_memory=32768 * mib,
+            requested_memory=32768 * mib,
+            expert_cache=SimpleNamespace() if expert_cache else None,
+            probe_only=True,
+        )
+        == blocks
+    )
+
+
 @pytest.mark.parametrize("expert_growth", [None, 0, 1])
 def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
     """Torch's caching allocator may grow into what stays free once the cache
@@ -334,6 +380,7 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         cache_config=SimpleNamespace(gpu_memory_utilization=None),
+        scheduler_config=SimpleNamespace(auto_prefill_chunk_size=True),
         kv_transfer_config=None,
     )
 
@@ -356,7 +403,7 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
             if expert_growth is None
             else SimpleNamespace(reserve_extra_memory=reserve_extra_memory)
         ),
-        reserved_kv_blocks=3,
+        reserve_kv_blocks=lambda capacity: min(capacity, 3),
     )
 
     assert num_blocks == 4 - (expert_growth or 0)

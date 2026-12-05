@@ -1353,8 +1353,6 @@ def get_pipeline_stages(
 def get_kv_cache_block_requirement(
     vllm_config: VllmConfig,
     groups: list[KVCacheGroup],
-    *,
-    reserve_concurrency: bool = False,
 ) -> int:
     """Number of device blocks to retain when sharing memory with other caches."""
     blocks = sum(
@@ -1362,11 +1360,27 @@ def get_kv_cache_block_requirement(
         for group in groups
         if not group.host_resident
     )
-    if reserve_concurrency:
-        config = vllm_config.scheduler_config
-        concurrency = config.max_num_active_seqs or config.max_num_seqs
-        return math.ceil((blocks * concurrency + 1) / (1 - config.watermark))
     return blocks + 1
+
+
+def get_kv_cache_block_reservation(
+    vllm_config: VllmConfig, request_blocks: int, capacity_blocks: int
+) -> int:
+    """Protect the full contexts that fit before sharing KV memory with experts."""
+    if request_blocks <= 1:
+        return request_blocks
+    scheduler = vllm_config.scheduler_config
+    concurrency = scheduler.max_num_active_seqs or scheduler.max_num_seqs
+    usable_blocks = capacity_blocks - int(capacity_blocks * scheduler.watermark)
+    blocks_per_request = request_blocks - 1  # The null block is shared.
+    full_contexts = min(concurrency, (usable_blocks - 1) // blocks_per_request)
+    if full_contexts < 1:
+        # Preserve all available KV when it cannot meet the first reservation.
+        return max(request_blocks, capacity_blocks)
+    return min(
+        capacity_blocks,
+        math.ceil((full_contexts * blocks_per_request + 1) / (1 - scheduler.watermark)),
+    )
 
 
 def get_kv_cache_memory_requirements(
@@ -1374,20 +1388,34 @@ def get_kv_cache_memory_requirements(
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     global_kv_cache_groups: list[KVCacheGroup],
     *,
-    reserve_concurrency: bool = False,
+    available_memory: list[int] | None = None,
 ) -> list[int]:
-    """Return each rank's device KV requirement, including the null block."""
+    """Return the single-request requirement or protect affordable concurrency."""
     builder = get_kv_cache_config_builder(vllm_config)
-    requirements = []
+    request_blocks = []
+    block_sizes = []
     for worker_spec in layer_configs:
         groups = _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
-        requirements.append(
-            get_kv_cache_block_requirement(
-                vllm_config, groups, reserve_concurrency=reserve_concurrency
-            )
-            * _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+        request_blocks.append(get_kv_cache_block_requirement(vllm_config, groups))
+        block_sizes.append(
+            _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
         )
-    return requirements
+    if available_memory is not None:
+        capacity_blocks = min(
+            (
+                max(0, available // size)
+                for available, size in zip(available_memory, block_sizes, strict=True)
+                if size
+            ),
+            default=0,
+        )
+        reserved = get_kv_cache_block_reservation(
+            vllm_config, max(request_blocks, default=0), capacity_blocks
+        )
+        return [reserved * size for size in block_sizes]
+    return [
+        blocks * size for blocks, size in zip(request_blocks, block_sizes, strict=True)
+    ]
 
 
 def get_kv_cache_configs(
