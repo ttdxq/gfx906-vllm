@@ -12,6 +12,7 @@ import torch
 
 from vllm.model_executor.layers.quantization.gguf import (
     GGUFConfig,
+    GGUFUninitializedParameter,
     is_layer_skipped_gguf,
 )
 from vllm.model_executor.model_loader import gguf_adapters, gguf_loader
@@ -58,6 +59,41 @@ def test_q2_0_dependency_is_checked_when_loading(tmp_path):
         weights = dict(gguf_quant_weights_iterator(str(path), names))
         assert weights["model.qweight_type"].item() == 42
         assert weights["model.qweight"].shape == (1, 18)
+
+
+def test_deferred_uva_weight_does_not_allocate_device_storage():
+    from vllm.model_executor.offloader import UVAOffloader
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cuda_alike():
+        pytest.skip("Requires a CUDA or ROCm allocator")
+    offloader = UVAOffloader(cpu_offload_max_bytes=1)
+    if not (offloader.pin_memory and offloader.uva_offloading):
+        pytest.skip("Requires pinned memory and UVA")
+
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    layer = torch.nn.Module()
+    for name in ("first", "second"):
+        layer.register_parameter(
+            name, GGUFUninitializedParameter(requires_grad=False, device=device)
+        )
+    offloader.wrap_modules(iter([layer]))
+    shape = (128, 1024)
+    weights = torch.full(shape, 37, dtype=torch.uint8, device="cpu")
+    torch.accelerator.reset_peak_memory_stats(device)
+    before = torch.accelerator.memory_allocated(device)
+    layer.first.materialize(shape, dtype=weights.dtype)
+    assert torch.accelerator.max_memory_allocated(device) == before
+    assert layer.first._vllm_is_uva_offloaded
+    assert layer.first.device == device
+    assert offloader.cpu_offload_bytes == weights.nbytes
+    layer.first.copy_(weights)
+    torch.testing.assert_close(layer.first.cpu(), weights)
+
+    layer.second.materialize(shape, dtype=weights.dtype)
+    assert not getattr(layer.second, "_vllm_is_uva_offloaded", False)
+    assert torch.accelerator.memory_allocated(device) >= before + weights.nbytes
+    assert offloader.cpu_offload_bytes == weights.nbytes
 
 
 @pytest.fixture

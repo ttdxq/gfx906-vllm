@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """UVA-based CPU offloading using Unified Virtual Addressing."""
 
-from collections.abc import Generator
+import math
+from collections.abc import Generator, Sequence
 from contextlib import nullcontext
 
 import torch
@@ -122,7 +123,12 @@ class UVAOffloader(BaseOffloader):
             if isinstance(p, UninitializedParameter):
                 defer = getattr(p, "defer_cpu_offload", None)
                 if defer is not None:
-                    defer(self._offload_parameter)
+                    allocate = (
+                        self._allocate_host_backed_parameter
+                        if self.pin_memory and self.uva_offloading
+                        else None
+                    )
+                    defer(self._offload_parameter, allocate)
                     offloaded_parameters = True
                 continue
 
@@ -157,6 +163,23 @@ class UVAOffloader(BaseOffloader):
             module.forward = forward
 
         return module
+
+    def _allocate_host_backed_parameter(
+        self, shape: Sequence[int], device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor | None:
+        if (
+            self.cpu_offload_bytes >= self.cpu_offload_max_bytes
+            or not math.prod(shape)
+            or device.type in ("cpu", "meta")
+        ):
+            return None
+        # Deferred weights will be written by the loader. There are no
+        # existing device contents to copy to host.
+        with torch.accelerator.device_index(device.index):
+            host = torch.empty(tuple(shape), device="cpu", dtype=dtype, pin_memory=True)
+            view = get_accelerator_view_from_cpu_tensor(host)
+        self.cpu_offload_bytes += host.nbytes
+        return view
 
     def _offload_parameter(self, p: nn.Parameter) -> bool:
         if self.cpu_offload_bytes >= self.cpu_offload_max_bytes or p.numel() == 0:

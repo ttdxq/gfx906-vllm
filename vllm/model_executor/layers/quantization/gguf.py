@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from threading import Lock
@@ -3463,12 +3463,42 @@ class GGUFEmbeddingMethod(GGUFLinearMethod):
 class GGUFUninitializedParameter(UninitializedParameter):
     cls_to_become = Parameter
     data_container: list[torch.Tensor]
+    _cpu_offload: (
+        tuple[
+            Callable[[Parameter], bool],
+            Callable[[Sequence[int], torch.device, torch.dtype], torch.Tensor | None]
+            | None,
+        ]
+        | None
+    ) = None
 
-    def defer_cpu_offload(self, callback: Callable[[Parameter], bool]) -> None:
-        self._cpu_offload_callback = callback
+    def defer_cpu_offload(
+        self,
+        callback: Callable[[Parameter], bool],
+        allocate: Callable[
+            [Sequence[int], torch.device, torch.dtype], torch.Tensor | None
+        ]
+        | None = None,
+    ) -> None:
+        self._cpu_offload = callback, allocate
 
     def materialize(self, shape, device=None, dtype=None) -> None:
-        callback = self.__dict__.pop("_cpu_offload_callback", None)
+        placement = self._cpu_offload
+        if placement is None:
+            super().materialize(shape, device=device, dtype=dtype)
+            return
+        del self._cpu_offload
+        callback, allocate = placement
+        if allocate is not None:
+            view = allocate(
+                shape,
+                torch.device(device) if device is not None else self.device,
+                dtype if dtype is not None else self.dtype,
+            )
+            if view is not None:
+                self.data = view
+                self._vllm_is_uva_offloaded = True
+                self.__class__ = self.cls_to_become
+                return
         super().materialize(shape, device=device, dtype=dtype)
-        if callback is not None:
-            callback(self)
+        callback(self)
