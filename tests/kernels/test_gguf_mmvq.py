@@ -622,14 +622,20 @@ def test_grouped_moe_prefill_reuses_quantized_input(
     )
     original_quant_x = quant_x.clone()
     ignored_input = torch.full_like(x, float("nan"))
+    empty_input = x.new_empty((0, cols))
+
+    ignored = ops.ggml_moe_a8(
+        ignored_input,
+        *args,
+        block_size=block_size,
+        fused_silu=fused_silu,
+        quant_x=quant_x,
+    )
+    torch.testing.assert_close(ignored, expected, atol=0, rtol=0)
 
     def run():
         return ops.ggml_moe_a8(
-            ignored_input,
-            *args,
-            block_size=block_size,
-            fused_silu=fused_silu,
-            quant_x=quant_x,
+            empty_input, *args, block_size=block_size, quant_x=quant_x
         )
 
     torch.testing.assert_close(run(), expected, atol=0, rtol=0)
@@ -641,10 +647,9 @@ def test_grouped_moe_prefill_reuses_quantized_input(
     assert torch.equal(quant_x, original_quant_x)
     torch.library.opcheck(
         torch.ops._C.ggml_moe_a8.default,
-        (ignored_input, *args),
+        (empty_input, *args),
         kwargs={
             "block_size": block_size,
-            "fused_silu": fused_silu,
             "quant_x": quant_x,
         },
         test_utils=("test_faketensor",),
@@ -699,6 +704,8 @@ def test_grouped_moe_prefill_fake_kernels_follow_gguf_capability(dtype):
         (x, weight, *aligned, 2, 129, 1, 3),
         test_utils=("test_faketensor",),
     )
+    with pytest.raises(RuntimeError, match="one row per token without quant_x"):
+        ops.ggml_moe_a8(x[:0], weight, *aligned, 2, 129, 1, 3)
 
 
 @pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES[:5])

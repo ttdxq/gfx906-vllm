@@ -2318,12 +2318,10 @@ def _fused_moe_gguf_impl(
             offloaded,
             product_top_k,
             tokens,
-            fused_silu=False,
             quant_x=None,
         ):
-            dispatch_input = inp[:, : inp.shape[1] // 2] if fused_silu else inp
             token_tile = _gguf_moe_prefill_token_tile(
-                dispatch_input, weight_type, topk_ids.numel(), E, weight.shape[1]
+                inp, weight_type, topk_ids.numel(), E, weight.shape[1]
             )
             block_size = token_tile or ops.ggml_moe_get_block_size(weight_type)
             if block_size not in alignments:
@@ -2339,7 +2337,6 @@ def _fused_moe_gguf_impl(
                 product_top_k,
                 tokens,
                 block_size=token_tile,
-                fused_silu=fused_silu,
                 quant_x=quant_x,
             )
 
@@ -2365,20 +2362,28 @@ def _fused_moe_gguf_impl(
             and activation == "silu"
             and _env_flag("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", True)
         )
-        if not fused_silu:
+        quant_x = None
+        if w2_mmq:
+            # Down only consumes Q8_1. Free the floating routed gate/up
+            # activations before allocating the down output.
+            if fused_silu:
+                quant_x = timer.record(
+                    "quant_w2", lambda: ops.ggml_silu_and_mul_quantize_row_q8_1(out)
+                )
+                input_cols = out.shape[1] // 2
+            else:
+                out = timer.record("act", lambda: act(out))
+                quant_x = timer.record(
+                    "quant_w2", lambda: ops.ggml_quantize_row_q8_1(out)
+                )
+                input_cols = out.shape[1]
+            out = x.new_empty((0, input_cols))
+        else:
             out = timer.record("act", lambda: act(out))
         down_rows = w2.shape[1]
         band_rows = _gguf_moe_down_rows(x, down_rows, top_k) if w2_mmq else down_rows
         if band_rows < down_rows:
             staged = staging.stage(w2, w2_offloaded) if staging is not None else w2
-            quant_x = timer.record(
-                "quant_w2",
-                lambda: (
-                    ops.ggml_silu_and_mul_quantize_row_q8_1(out)
-                    if fused_silu
-                    else ops.ggml_quantize_row_q8_1(out)
-                ),
-            )
             result = torch.empty_like(x)
             for start in range(0, down_rows, band_rows):
                 weight = staged[:, start : start + band_rows]
@@ -2390,7 +2395,6 @@ def _fused_moe_gguf_impl(
                     False,
                     1,
                     num_tokens * top_k,
-                    fused_silu=fused_silu,
                     quant_x=quant_x,
                 )
                 reduced = (
@@ -2414,7 +2418,7 @@ def _fused_moe_gguf_impl(
                     w2_offloaded,
                     1,
                     num_tokens * top_k,
-                    fused_silu=fused_silu,
+                    quant_x=quant_x,
                 )
                 if w2_mmq
                 else ops.ggml_moe_a8_vec(

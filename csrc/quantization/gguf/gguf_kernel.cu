@@ -3131,6 +3131,8 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
               "GGUF MoE block_size must be 0 (legacy), 32, or 64");
   TORCH_CHECK(block_size == 0 || X.scalar_type() == at::ScalarType::Half,
               "GGUF MoE wide tiles require FP16 activations");
+  TORCH_CHECK(quant_x.has_value() || X.size(0) == tokens,
+              "GGUF MoE input must have one row per token without quant_x");
   int64_t col = X.sizes()[1];
   if (fused_silu) {
     TORCH_CHECK(col % 2 == 0 && X.is_contiguous(),
