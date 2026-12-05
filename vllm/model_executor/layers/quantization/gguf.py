@@ -1084,8 +1084,8 @@ def _fused_mul_mat_gguf(
             and current_platform.is_rocm()
             and x.ndim == 2
             and x.shape[0] <= 4
-            and x.shape[1] == 3072
-            and qweight.shape == (2560, 3072)
+            and qweight.shape in ((2560, 3072), (2048, 4096))
+            and x.shape[1] == qweight.shape[1]
             and x.dtype == qweight.dtype == torch.float16
             and x.device == qweight.device
             and x.stride(1) == qweight.stride(1) == 1
