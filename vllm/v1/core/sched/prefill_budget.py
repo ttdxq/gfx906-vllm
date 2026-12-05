@@ -14,6 +14,10 @@ _PROFILE_BYTES_PER_TOKEN = 512 * 1024
 _PREFILL_SCORE_TOLERANCE = 0.03
 
 
+def estimate_prefill_probe_bytes(tokens: int) -> int:
+    return _PROFILE_FIXED_BYTES + tokens * _PROFILE_BYTES_PER_TOKEN
+
+
 def prefill_probe_sizes(
     max_num_batched_tokens: int,
     decode_batch_tokens: int,
@@ -30,8 +34,7 @@ def prefill_probe_sizes(
         if minimum <= tokens <= max_num_batched_tokens
         and (
             free_memory is None
-            or _PROFILE_FIXED_BYTES + tokens * _PROFILE_BYTES_PER_TOKEN
-            <= free_memory - reserved_memory
+            or estimate_prefill_probe_bytes(tokens) <= free_memory - reserved_memory
         )
     ]
 

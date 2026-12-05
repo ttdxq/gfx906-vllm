@@ -195,6 +195,21 @@ def _query_total_memory_from_amdsmi(physical_device_id: int) -> int:
     return amdsmi_get_gpu_memory_total(handle, AmdSmiMemoryType.VRAM)
 
 
+@with_amdsmi_context
+def get_vram_info_stateless(physical_device_ids: list[int]) -> list[tuple[int, int]]:
+    """Return free and total VRAM bytes without creating a HIP context."""
+    from amdsmi import amdsmi_get_gpu_memory_usage
+
+    handles = amdsmi_get_processor_handles()
+    result = []
+    for device_id in physical_device_ids:
+        handle = handles[device_id]
+        total = amdsmi_get_gpu_memory_total(handle, AmdSmiMemoryType.VRAM)
+        used = amdsmi_get_gpu_memory_usage(handle, AmdSmiMemoryType.VRAM)
+        result.append((max(0, total - used), total))
+    return result
+
+
 def _get_gcn_arch() -> str:
     """Get GCN arch via amdsmi (no CUDA init), fallback to torch.cuda.
     Called once at module level; result stored in _GCN_ARCH.
