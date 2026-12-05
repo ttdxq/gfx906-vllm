@@ -5,49 +5,59 @@
 #include "skinny_gemms.cuh"
 #include "ops.h"
 
+template <int Tokens>
 __global__ void qwen4exp_hc_down_vec_kernel(
     const half* __restrict__ x, const half* __restrict__ weight,
     half* __restrict__ out, int rows) {
   const int row = blockIdx.x;
-  const int token = blockIdx.y;
-  const auto* xv = reinterpret_cast<const float4*>(x + token * 10240);
+  const auto* xv = reinterpret_cast<const float4*>(x);
   const auto* wv = reinterpret_cast<const float4*>(weight + row * 10240);
-  float acc[8] = {};
+  float acc[Tokens][8] = {};
 #pragma unroll
   for (int i = threadIdx.x; i < 1280; i += 256) {
-    const float4 a = xv[i];
     const float4 b = wv[i];
-    const half* ah = reinterpret_cast<const half*>(&a);
     const half* bh = reinterpret_cast<const half*>(&b);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      acc[j] += __fmul_rn(__half2float(ah[j]), __half2float(bh[j]));
+    for (int token = 0; token < Tokens; ++token) {
+      const float4 a = xv[token * 1280 + i];
+      const half* ah = reinterpret_cast<const half*>(&a);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        acc[token][j] += __fmul_rn(__half2float(ah[j]), __half2float(bh[j]));
+      }
     }
   }
-  float sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) +
-              ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-  for (int offset = 32; offset; offset >>= 1) sum += __shfl_xor(sum, offset, 64);
-  __shared__ float partial[4];
-  if ((threadIdx.x & 63) == 0) partial[threadIdx.x >> 6] = sum;
+  __shared__ float partial[Tokens][4];
+#pragma unroll
+  for (int token = 0; token < Tokens; ++token) {
+    const auto& a = acc[token];
+    float sum = ((a[0] + a[1]) + (a[2] + a[3])) +
+                ((a[4] + a[5]) + (a[6] + a[7]));
+    for (int offset = 32; offset; offset >>= 1) sum += __shfl_xor(sum, offset, 64);
+    if ((threadIdx.x & 63) == 0) partial[token][threadIdx.x >> 6] = sum;
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
-    const half projected = __float2half_rn(
-        (partial[0] + partial[1]) + (partial[2] + partial[3]));
-    if (row < 320) {
-      // Retain the projection's FP16 rounding before applying SiLU.
-      const float value = __half2float(projected) * 0.25f;
-      out[token * rows + row] =
-          __float2half_rn(value / (1.f + __expf(-value)));
-    } else {
-      out[token * rows + row] = projected;
+#pragma unroll
+    for (int token = 0; token < Tokens; ++token) {
+      const auto& p = partial[token];
+      const half projected = __float2half_rn((p[0] + p[1]) + (p[2] + p[3]));
+      if (row < 320) {
+        // Retain the projection's FP16 rounding before applying SiLU.
+        const float value = __half2float(projected) * 0.25f;
+        out[token * rows + row] =
+            __float2half_rn(value / (1.f + __expf(-value)));
+      } else {
+        out[token * rows + row] = projected;
+      }
     }
   }
 }
 
+template <int Tokens>
 static torch::Tensor qwen4exp_hc_down(torch::Tensor x, torch::Tensor weight) {
-  const int tokens = x.size(0);
-  auto out = torch::empty({tokens, 336}, x.options());
-  qwen4exp_hc_down_vec_kernel<<<dim3(336, tokens), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+  auto out = torch::empty({Tokens, 336}, x.options());
+  qwen4exp_hc_down_vec_kernel<Tokens><<<336, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
       reinterpret_cast<const half*>(weight.data_ptr<at::Half>()),
       reinterpret_cast<half*>(out.data_ptr<at::Half>()), 336);
@@ -108,51 +118,57 @@ __global__ void qwen4exp_hc_norm_kernel(
   }
 }
 
+template <int Tokens>
 __global__ void qwen4exp_hc_up_gate_kernel(
     const half* normalized, const half* lowrank, const half* weight,
     half* output) {
   const int col = blockIdx.x;
-  const int token = blockIdx.y;
   const int lane = threadIdx.x;
-  const auto* input = reinterpret_cast<const half2*>(lowrank + token * 336);
+  const auto* input = reinterpret_cast<const half2*>(lowrank);
   const auto* weights = reinterpret_cast<const float4*>(weight);
-  float acc[4] = {};
+  float acc[Tokens][4] = {};
   if (lane < 40) {
-    const half2 x0 = input[lane * 4];
-    const half2 x1 = input[lane * 4 + 1];
-    const half2 x2 = input[lane * 4 + 2];
-    const half2 x3 = input[lane * 4 + 3];
 #pragma unroll
     for (int branch = 0; branch < 4; ++branch) {
       const float4 packed =
           load_ntmprl(weights + (branch * 2560 + col) * 40 + lane);
       const auto* w = reinterpret_cast<const half2*>(&packed);
-      // Match LLMM1's half2 multiply/FMA chain and FP32 wave reduction.
-      half2 product = __hmul2(w[0], x0);
-      product = __hfma2(w[1], x1, product);
-      product = __hfma2(w[2], x2, product);
-      product = __hfma2(w[3], x3, product);
-      const float2 value = __half22float2(product);
-      acc[branch] = value.x + value.y;
+#pragma unroll
+      for (int token = 0; token < Tokens; ++token) {
+        const half2* x = input + token * 168 + lane * 4;
+        // Match LLMM1's half2 multiply/FMA chain and FP32 wave reduction.
+        half2 product = __hmul2(w[0], x[0]);
+        product = __hfma2(w[1], x[1], product);
+        product = __hfma2(w[2], x[2], product);
+        product = __hfma2(w[3], x[3], product);
+        const float2 value = __half22float2(product);
+        acc[token][branch] = value.x + value.y;
+      }
     }
   }
 #pragma unroll
   for (int mask = 32; mask; mask >>= 1) {
 #pragma unroll
-    for (int branch = 0; branch < 4; ++branch) {
-      acc[branch] += __shfl_xor(acc[branch], mask, 64);
+    for (int token = 0; token < Tokens; ++token) {
+#pragma unroll
+      for (int branch = 0; branch < 4; ++branch) {
+        acc[token][branch] += __shfl_xor(acc[token][branch], mask, 64);
+      }
     }
   }
   if (lane == 0) {
-    float sum = 0.f;
 #pragma unroll
-    for (int branch = 0; branch < 4; ++branch) {
-      const float gate = __half2float(__float2half_rn(acc[branch]));
-      const float x =
-          __half2float(normalized[token * 10240 + branch * 2560 + col]);
-      sum += x / (1.f + __expf(-gate));
+    for (int token = 0; token < Tokens; ++token) {
+      float sum = 0.f;
+#pragma unroll
+      for (int branch = 0; branch < 4; ++branch) {
+        const float gate = __half2float(__float2half_rn(acc[token][branch]));
+        const float x =
+            __half2float(normalized[token * 10240 + branch * 2560 + col]);
+        sum += x / (1.f + __expf(-gate));
+      }
+      output[token * 2560 + col] = __float2half_rn(sum * 0.25f);
     }
-    output[token * 2560 + col] = __float2half_rn(sum * 0.25f);
   }
 }
 
@@ -160,8 +176,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
     torch::Tensor residual, std::optional<torch::Tensor> block,
     std::optional<torch::Tensor> injection, torch::Tensor norm,
     torch::Tensor down, torch::Tensor up, double eps) {
-  // Decode with 1 token and speculative verification with a few tokens share
-  // the same per-token kernels.
+  // Speculative verification reuses projection weights across its token rows.
   const int64_t tokens = residual.dim() == 2 ? residual.size(0) : 0;
   TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == at::kHalf &&
                   tokens >= 1 && tokens <= 4 && residual.size(1) == 10240 &&
@@ -211,10 +226,20 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
         ptr(residual), nullptr, 0, nullptr, 0, ptr(norm), ptr(materialized),
         ptr(normalized), eps, norm.numel() == 2560);
   }
-  auto projected = qwen4exp_hc_down(normalized, down);
   auto output = torch::empty({tokens, 2560}, residual.options());
-  qwen4exp_hc_up_gate_kernel<<<dim3(2560, tokens), 64, 0, stream>>>(
-      ptr(normalized), ptr(projected), ptr(up), ptr(output));
+  const auto project = [&]<int Tokens>() {
+    auto projected = qwen4exp_hc_down<Tokens>(normalized, down);
+    qwen4exp_hc_up_gate_kernel<Tokens><<<2560, 64, 0, stream>>>(
+        ptr(normalized), ptr(projected), ptr(up), ptr(output));
+    return projected;
+  };
+  torch::Tensor projected;
+  switch (tokens) {
+    case 1: projected = project.template operator()<1>(); break;
+    case 2: projected = project.template operator()<2>(); break;
+    case 3: projected = project.template operator()<3>(); break;
+    case 4: projected = project.template operator()<4>(); break;
+  }
   return {materialized, output, projected.narrow(1, 320, 4)};
 }
 
