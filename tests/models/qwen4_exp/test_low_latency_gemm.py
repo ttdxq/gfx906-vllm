@@ -58,12 +58,19 @@ def test_eager_hc_gemv_preserves_compiled_dispatch(
     )
 
 
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4])
 @pytest.mark.parametrize("pending", [False, True])
 @pytest.mark.parametrize("per_branch_norm", [False, True])
 @pytest.mark.parametrize("input_scale", [1.0, 4.0])
 @torch.inference_mode()
 def test_native_hc_decode_mix_preserves_real_layer(
-    default_vllm_config, dist_init, monkeypatch, pending, per_branch_norm, input_scale
+    default_vllm_config,
+    dist_init,
+    monkeypatch,
+    tokens,
+    pending,
+    per_branch_norm,
+    input_scale,
 ):
     from vllm.models.qwen4_exp.amd.hyperconnection import (
         GatedResidual,
@@ -85,10 +92,10 @@ def test_native_hc_decode_mix_preserves_real_layer(
     for param in layer.parameters():
         param.normal_(std=0.01)
     enable_qwen4_exp_low_latency_gemm(layer, torch.float16)
-    residual = torch.randn(1, 10240, dtype=torch.float16, device="cuda") * input_scale
-    block = torch.randn(1, 2560, dtype=torch.float16, device="cuda") * input_scale
+    residual = torch.randn(tokens, 10240, dtype=torch.float16, device="cuda") * input_scale
+    block = torch.randn(tokens, 2560, dtype=torch.float16, device="cuda") * input_scale
     # Real layers pass a column view into the padded down/injection projection.
-    injection = torch.randn(1, 336, dtype=torch.float16, device="cuda")[:, 320:324]
+    injection = torch.randn(tokens, 336, dtype=torch.float16, device="cuda")[:, 320:324]
 
     def run():
         return (

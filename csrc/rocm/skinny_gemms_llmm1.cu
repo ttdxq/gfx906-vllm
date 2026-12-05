@@ -45,8 +45,9 @@ __global__ void qwen4exp_hc_down_vec_kernel(
 }
 
 static torch::Tensor qwen4exp_hc_down(torch::Tensor x, torch::Tensor weight) {
-  auto out = torch::empty({1, 336}, x.options());
-  qwen4exp_hc_down_vec_kernel<<<336, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+  const int tokens = x.size(0);
+  auto out = torch::empty({tokens, 336}, x.options());
+  qwen4exp_hc_down_vec_kernel<<<dim3(336, tokens), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
       reinterpret_cast<const half*>(weight.data_ptr<at::Half>()),
       reinterpret_cast<half*>(out.data_ptr<at::Half>()), 336);
@@ -58,11 +59,20 @@ torch::Tensor LLMM1(at::Tensor& in_a, at::Tensor& in_b,
 
 template <bool COMBINE>
 __global__ void qwen4exp_hc_norm_kernel(
-    const half* residual, const half* block, const half* injection,
-    const half* norm, half* materialized, half* normalized, float eps,
-    bool shared_norm) {
+    const half* residual, const half* block, int64_t block_stride,
+    const half* injection, int64_t injection_stride, const half* norm,
+    half* materialized, half* normalized, float eps, bool shared_norm) {
   constexpr int dim = 2560;
+  // One block per (HC branch, token); every token keeps the 1-token math.
   const int branch = blockIdx.x;
+  const int token = blockIdx.y;
+  residual += token * 4 * dim;
+  normalized += token * 4 * dim;
+  if constexpr (COMBINE) {
+    block += token * block_stride;
+    injection += token * injection_stride;
+    materialized += token * 4 * dim;
+  }
   const int tid = threadIdx.x;
   float scale = 0.f;
   if constexpr (COMBINE) {
@@ -102,8 +112,9 @@ __global__ void qwen4exp_hc_up_gate_kernel(
     const half* normalized, const half* lowrank, const half* weight,
     half* output) {
   const int col = blockIdx.x;
+  const int token = blockIdx.y;
   const int lane = threadIdx.x;
-  const auto* input = reinterpret_cast<const half2*>(lowrank);
+  const auto* input = reinterpret_cast<const half2*>(lowrank + token * 336);
   const auto* weights = reinterpret_cast<const float4*>(weight);
   float acc[4] = {};
   if (lane < 40) {
@@ -137,10 +148,11 @@ __global__ void qwen4exp_hc_up_gate_kernel(
 #pragma unroll
     for (int branch = 0; branch < 4; ++branch) {
       const float gate = __half2float(__float2half_rn(acc[branch]));
-      const float x = __half2float(normalized[branch * 2560 + col]);
+      const float x =
+          __half2float(normalized[token * 10240 + branch * 2560 + col]);
       sum += x / (1.f + __expf(-gate));
     }
-    output[col] = __float2half_rn(sum * 0.25f);
+    output[token * 2560 + col] = __float2half_rn(sum * 0.25f);
   }
 }
 
@@ -148,9 +160,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
     torch::Tensor residual, std::optional<torch::Tensor> block,
     std::optional<torch::Tensor> injection, torch::Tensor norm,
     torch::Tensor down, torch::Tensor up, double eps) {
+  // Decode with 1 token and speculative verification with a few tokens share
+  // the same per-token kernels.
+  const int64_t tokens = residual.dim() == 2 ? residual.size(0) : 0;
   TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == at::kHalf &&
-                  residual.sizes() == at::IntArrayRef({1, 10240}) &&
-                  residual.is_contiguous(), "HC mix requires contiguous FP16 [1,10240]");
+                  tokens >= 1 && tokens <= 4 && residual.size(1) == 10240 &&
+                  residual.is_contiguous(),
+              "HC mix requires contiguous FP16 [1..4,10240]");
   TORCH_CHECK(down.sizes() == at::IntArrayRef({336, 10240}) &&
                   up.sizes() == at::IntArrayRef({10240, 320}) &&
                   down.is_contiguous() && up.is_contiguous(),
@@ -165,8 +181,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
   TORCH_CHECK(block.has_value() == injection.has_value(),
               "HC mix needs both block and injection or neither");
   if (block.has_value()) {
-    TORCH_CHECK(block->sizes() == at::IntArrayRef({1, 2560}) &&
-                    injection->sizes() == at::IntArrayRef({1, 4}) &&
+    TORCH_CHECK(block->sizes() == at::IntArrayRef({tokens, 2560}) &&
+                    injection->sizes() == at::IntArrayRef({tokens, 4}) &&
                     block->device() == residual.device() &&
                     injection->device() == residual.device() &&
                     block->scalar_type() == at::kHalf &&
@@ -184,18 +200,20 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
   const auto ptr = [](const torch::Tensor& t) {
     return reinterpret_cast<half*>(t.data_ptr<at::Half>());
   };
+  const dim3 norm_grid(4, tokens);
   if (block.has_value()) {
-    qwen4exp_hc_norm_kernel<true><<<4, 256, 0, stream>>>(
-        ptr(residual), ptr(*block), ptr(*injection), ptr(norm), ptr(materialized),
-        ptr(normalized), eps, norm.numel() == 2560);
+    qwen4exp_hc_norm_kernel<true><<<norm_grid, 256, 0, stream>>>(
+        ptr(residual), ptr(*block), block->stride(0), ptr(*injection),
+        injection->stride(0), ptr(norm), ptr(materialized), ptr(normalized),
+        eps, norm.numel() == 2560);
   } else {
-    qwen4exp_hc_norm_kernel<false><<<4, 256, 0, stream>>>(
-        ptr(residual), nullptr, nullptr, ptr(norm), ptr(materialized),
+    qwen4exp_hc_norm_kernel<false><<<norm_grid, 256, 0, stream>>>(
+        ptr(residual), nullptr, 0, nullptr, 0, ptr(norm), ptr(materialized),
         ptr(normalized), eps, norm.numel() == 2560);
   }
   auto projected = qwen4exp_hc_down(normalized, down);
-  auto output = torch::empty({1, 2560}, residual.options());
-  qwen4exp_hc_up_gate_kernel<<<2560, 64, 0, stream>>>(
+  auto output = torch::empty({tokens, 2560}, residual.options());
+  qwen4exp_hc_up_gate_kernel<<<dim3(2560, tokens), 64, 0, stream>>>(
       ptr(normalized), ptr(projected), ptr(up), ptr(output));
   return {materialized, output, projected.narrow(1, 320, 4)};
 }

@@ -389,7 +389,10 @@ class GatedResidual(nn.Module):
             or not self.use_combine
             or self.hc_count != 4
             or self.hc_lowrank != 320
-            or hidden_states.shape != (1, 10240)
+            or hidden_states.ndim != 2
+            or hidden_states.shape[0] < 1
+            or hidden_states.shape[0] > 4
+            or hidden_states.shape[1] != 10240
             or hidden_states.dtype != torch.float16
             or not hidden_states.is_cuda
             or not hidden_states.is_contiguous()
