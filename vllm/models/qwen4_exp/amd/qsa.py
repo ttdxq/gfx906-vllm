@@ -757,7 +757,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if (
             os.getenv("VLLM_QWEN4EXP_NATIVE_QSA_DECODE", "1") == "1"
             and self.use_fused_qsa_prepare
-            and num_tokens == hidden_states.shape[0] == output.shape[0] == 1
+            and num_tokens == hidden_states.shape[0] == output.shape[0]
+            and num_tokens <= 4
+            # Several query rows only share the recorded chain for decode;
+            # a short prefill keeps the generic path.
+            and (num_tokens == 1 or indexer_metadata.num_prefills == 0)
             and qkv is not None
             and gate is not None
             and qkv.dtype == hidden_states.dtype == torch.float16
