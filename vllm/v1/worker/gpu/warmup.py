@@ -440,7 +440,7 @@ def run_mixed_prefill_decode_warmup(
                 )
             with context:
                 _run_step(worker_execute_model, worker_sample_tokens, mixed_output)
-            _run_step(worker_execute_model, None, cleanup_output)
+                _run_step(worker_execute_model, None, cleanup_output)
     finally:
         model_runner.kv_connector.set_disabled(False)
     return True
@@ -516,11 +516,7 @@ def run_context_prefill_warmup(
 
 @contextmanager
 def _measure_sizing_step(model_runner: GPUModelRunner) -> Iterator[None]:
-    """Record how far a sizing step grows torch's reservation from an emptied
-    cache, as serving starts once the cache is sized. Unlike the allocated
-    peak, this includes fragmentation, e.g. a large per-layer workspace that
-    no longer fits the segments freed around it. Allocations the step keeps
-    are not counted."""
+    """Measure reservation growth above the footprint kept after warmup."""
     kv_cache = model_runner.extensible_kv_cache
     if kv_cache is None:
         yield
@@ -530,17 +526,16 @@ def _measure_sizing_step(model_runner: GPUModelRunner) -> Iterator[None]:
     gc.collect()
     torch.accelerator.empty_cache()
     torch.accelerator.reset_peak_memory_stats(device)
-    stats = torch.accelerator.memory_stats(device)
-    reserved_before = stats.get("reserved_bytes.all.current", 0)
-    allocated_before = stats.get("allocated_bytes.all.current", 0)
     yield
     stats = kv_cache.record_transient_peak()
-    left_allocated = max(
-        stats.get("allocated_bytes.all.current", 0) - allocated_before, 0
-    )
+    # A live tensor can pin an entire allocator segment. The retained segment
+    # already reduces physical free memory used for final KV sizing.
+    gc.collect()
+    torch.accelerator.empty_cache()
+    retained = torch.accelerator.memory_reserved(device)
     kv_cache.torch_reserve_growth_bytes = max(
         kv_cache.torch_reserve_growth_bytes,
-        stats.get("reserved_bytes.all.peak", 0) - reserved_before - left_allocated,
+        stats.get("reserved_bytes.all.peak", 0) - retained,
     )
 
 

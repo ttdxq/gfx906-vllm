@@ -267,9 +267,7 @@ def test_committable_blocks_uses_profiled_warmup_margin(monkeypatch):
 
 @requires_cuda
 def test_sizing_step_measures_torch_reserve_growth():
-    """A step whose large transient no longer fits the segment freed by the
-    previous one (split by a buffer the step keeps) grows torch's reservation
-    by both, while its allocated transient shows only one."""
+    """A split segment kept by warmup is charged to physical memory once."""
     from vllm.v1.worker.gpu.warmup import _measure_sizing_step
 
     mib = 1 << 20
@@ -287,8 +285,9 @@ def test_sizing_step_measures_torch_reserve_growth():
         del workspace
 
     assert kv_cache.reserved_headroom_bytes == 512 * mib
-    # Two 512 MiB segments, less the 100 MiB the step leaves allocated.
-    assert kv_cache.torch_reserve_growth_bytes == 924 * mib
+    # The 100 MiB allocation keeps its full 512 MiB segment reserved.
+    # Only the second segment is returned to the device after warmup.
+    assert kv_cache.torch_reserve_growth_bytes == 512 * mib
 
 
 @requires_cuda
