@@ -1704,6 +1704,41 @@ def test_mixed_format_candidates_preserve_sharded_stride_and_graph(monkeypatch, 
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@torch.inference_mode()
+def test_grouped_planar_shards_use_the_output_stride(dtype):
+    """A same-type planar group narrower than the layer must stride output rows by
+    the whole output width; q/k as Q4_K followed by v as Q6_K is the common case."""
+    if "gfx906" not in getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""):
+        pytest.skip("gfx906 planar routing")
+    q4_k, q6_k = gguf.GGMLQuantizationType.Q4_K, gguf.GGMLQuantizationType.Q6_K
+    cols = 512
+    # (q, k, v): q and k form one group; the second order keeps every group alone.
+    for layout in (((q4_k, 64), (q4_k, 32), (q6_k, 32)), ((q4_k, 64), (q6_k, 32), (q4_k, 32))):
+        data = [_quantized_test_rows(t, rows, cols) for t, rows in layout]
+        types = [t for t, _ in layout]
+        weights = []
+        for d, (t, _) in zip(data, layout):
+            raw = torch.tensor(d, device="cuda")
+            packed = torch.ops._C.ggml_planar_pack(raw, int(t), d.shape[0], cols)
+            _TEST_WEIGHT_STORAGE.extend([raw, packed])
+            weights.append(packed)
+        rows = sum(d.shape[0] for d in data)
+        x = torch.randn((4, cols), device="cuda", dtype=dtype) * 0.1
+        q = ops.ggml_quantize_row_q8_1(x)
+        expected = torch.cat(
+            [_quantized_dot_reference(d, t, q, cols) for d, t in zip(data, types)],
+            dim=1,
+        )
+        atol, rtol = (0.001, 2e-4) if dtype == torch.float32 else (0.02, 0.01)
+        for batch in (1, 2, 3, 4):
+            # Poisoned output: a wrong stride leaves part of a row unwritten.
+            y = torch.full((batch, rows), float("nan"), device="cuda", dtype=dtype)
+            ops.ggml_mul_mat_vec_q8_sharded_out(weights, q[:batch], y, types, cols)
+            torch.testing.assert_close(y.cpu().double(), expected[:batch], atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @torch.inference_mode()
 def test_shared_activation_preserves_all_formats_and_graph(monkeypatch, dtype):

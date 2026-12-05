@@ -2298,9 +2298,11 @@ static void ggml_mul_mat_vec_q8_grouped_dispatch(
         if (ptrs[i] == nullptr || rows[i] <= 0) {
           continue;
         }
+        // Y is [vecs, dst_stride]: a group narrower than the layer must keep
+        // the stride of the whole output, not its own row count.
         ggml_mul_mat_vec_q8_dispatch<scalar_t>(
             ptrs[i], quant_X, dst + row_offset, col, rows[i], vecs, type,
-            stream, total_rows);
+            stream, dst_stride > 0 ? dst_stride : total_rows);
         row_offset += rows[i];
       }
       return;
