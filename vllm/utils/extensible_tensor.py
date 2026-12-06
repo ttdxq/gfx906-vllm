@@ -81,13 +81,19 @@ class _VirtualBuffer:
             if unmapped and run_start is None:
                 run_start = g
             elif not unmapped and run_start is not None:
-                self._map_chunk_at(
-                    run_start * self.granularity, (g - run_start) * self.granularity
-                )
+                offset = run_start * self.granularity
+                size = (g - run_start) * self.granularity
+                handle = self._map_chunk_at(offset, size)
                 # Grant before recording the run as mapped: a failure in a
                 # later run must not leave these granules mapped but
                 # inaccessible, since later commits would skip them.
-                self._grant_access(*self._run_bounds(run_start, g))
+                try:
+                    self._grant_access(*self._run_bounds(run_start, g))
+                except Exception:
+                    self._driver.unmap(self.base_ptr + offset, size)
+                    self._driver.release(handle)
+                    raise
+                self._handles.append((handle, offset, size))
                 self._mapped_granules.update(range(run_start, g))
                 run_start = None
 
@@ -111,7 +117,7 @@ class _VirtualBuffer:
             self.device_index,
         )
 
-    def _map_chunk_at(self, offset: int, size: int) -> None:
+    def _map_chunk_at(self, offset: int, size: int) -> int:
         """Create one physical chunk of `size` bytes and map it at `offset`."""
         driver = self._driver
         driver.ensure_context(self.device_index)
@@ -129,8 +135,7 @@ class _VirtualBuffer:
         except RuntimeError:
             driver.release(handle)
             raise
-        # Access is granted by the caller, per contiguous run.
-        self._handles.append((handle, offset, size))
+        return handle
 
     def release_physical(self) -> None:
         """Unmap and release all physical memory, keeping the VA reservation."""
