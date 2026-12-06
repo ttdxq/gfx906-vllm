@@ -96,6 +96,139 @@ def test_deferred_uva_weight_does_not_allocate_device_storage():
     assert offloader.cpu_offload_bytes == weights.nbytes
 
 
+@pytest.mark.parametrize("head_alias", [None, "module", "parameter", "view", "buffer"])
+def test_gguf_lookup_only_weights_exclude_head_aliases(head_alias):
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
+    from vllm.model_executor.offloader.embedding import _lookup_only_weights
+
+    target = torch.nn.Module()
+    target.embed_tokens = VocabParallelEmbedding(
+        8, 32, quant_config=GGUFConfig(), disable_tp=True
+    )
+    weight = target.embed_tokens.qweight
+    weight.materialize((8, 18), device="cpu", dtype=torch.uint8)
+    draft = torch.nn.Module()
+    draft.embed_tokens = target.embed_tokens
+    if head_alias == "module":
+        draft.lm_head = target.embed_tokens
+    elif head_alias == "parameter":
+        draft.lm_head = torch.nn.Module()
+        draft.lm_head.weight = weight
+    elif head_alias == "view":
+        draft.lm_head = torch.nn.Module()
+        draft.lm_head.weight = torch.nn.Parameter(weight[1:], requires_grad=False)
+    elif head_alias == "buffer":
+        draft.register_buffer("head_weights", weight[1:].detach())
+
+    candidates = _lookup_only_weights(target, draft)
+    if head_alias is None:
+        assert len(candidates) == 1
+        assert candidates[0] is weight
+    else:
+        assert not candidates
+
+
+def _encoder_weight_fixture():
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    class _DeviceWeight(torch.nn.Parameter):
+        @property
+        def is_cuda(self):
+            return True
+
+    model = torch.nn.Module()
+    model._tower_model_names = ("visual",)
+    model.visual = torch.nn.Linear(4, 2)
+    model.visual.weight = _DeviceWeight(model.visual.weight.detach(), False)
+    model.visual.quant_method = UnquantizedLinearMethod()
+    model.visual.quant_method._gemm_impl = (
+        lambda layer, x, weight, bias: torch.nn.functional.linear(x, weight, bias)
+    )
+    return model
+
+
+@pytest.mark.parametrize("case", ["module", "parameter", "buffer", "method", "view"])
+def test_encoder_staging_rejects_aliases_and_unsupported_layouts(case):
+    from vllm.model_executor.offloader.encoder import _encoder_linear_layers
+
+    model = _encoder_weight_fixture()
+    draft = torch.nn.Module()
+    weight = model.visual.weight
+    if case == "module":
+        model.language_model = model.visual
+    elif case == "parameter":
+        draft.matmul_weight = weight
+    elif case == "buffer":
+        draft.register_buffer("matmul_weight", weight[:, 1:].detach())
+    elif case == "method":
+        model.visual.quant_method = object()
+    else:
+        weight.data = torch.empty(2, 5)[:, :4]
+
+    assert list(_encoder_linear_layers(model, draft)) == []
+
+
+@pytest.mark.parametrize("can_stage", [True, False])
+def test_encoder_staging_preserves_forward_and_parameter_identity(
+    monkeypatch, can_stage
+):
+    from vllm.model_executor.offloader import encoder
+
+    model = _encoder_weight_fixture()
+    layer = model.visual
+    weight, method = layer.weight, layer.quant_method
+    x = torch.ones(1, 4)
+    expected = method.apply(layer, x, layer.bias)
+    host = weight.detach().clone()
+    # The mock mapping differs from the host tensor so this tests which
+    # tensor reaches the original GEMM implementation.
+    mapped = host + 10
+    monkeypatch.setattr(encoder, "host_staging_available", lambda: True)
+    monkeypatch.setattr(
+        encoder, "stage_weight", lambda _: (host, mapped) if can_stage else None
+    )
+
+    assert encoder.stage_encoder_linear_weights(model) == (
+        weight.nbytes if can_stage else 0
+    )
+    assert layer.weight is weight
+    assert (layer.quant_method is method) == (not can_stage)
+    assert getattr(weight, "_vllm_is_uva_offloaded", False) == can_stage
+    torch.testing.assert_close(layer.quant_method.apply(layer, x, layer.bias), expected)
+    assert encoder.stage_encoder_linear_weights(model) == 0
+
+
+@pytest.mark.parametrize("failed_capability", ["pinned", "uva"])
+def test_host_staging_requires_pin_memory_and_uva(monkeypatch, failed_capability):
+    from vllm.model_executor.offloader import host_staging
+
+    monkeypatch.setattr(
+        host_staging, "should_pin_memory", lambda: failed_capability != "pinned"
+    )
+    monkeypatch.setattr(
+        host_staging, "is_uva_available", lambda: failed_capability != "uva"
+    )
+    assert not host_staging.host_staging_available()
+
+
+@pytest.mark.parametrize("host_bytes", [0, 1 << 20])
+def test_host_staging_handles_insufficient_host_memory(monkeypatch, host_bytes):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from vllm.model_executor.offloader import host_staging
+
+    weight = torch.ones(64, 64)
+    monkeypatch.setattr(host_staging, "get_available_memory", lambda: host_bytes)
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda _: nullcontext())
+    failed_allocation = Mock(side_effect=RuntimeError("cannot pin host memory"))
+    monkeypatch.setattr(torch, "empty_like", failed_allocation)
+    assert host_staging.stage_weight(weight) is None
+    assert failed_allocation.call_count == (1 if host_bytes else 0)
+
+
 @pytest.fixture
 def qwen4_exp_vision_gguf(tmp_path):
     """A local checkpoint with an intentionally non-default vision width."""

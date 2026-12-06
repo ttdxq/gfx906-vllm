@@ -44,6 +44,48 @@ def vmm():
 
 
 NUM_BLOCKS = 8
+
+
+@requires_cuda
+def test_auto_context_worker_restores_hip_expandable_segments(monkeypatch):
+    from vllm.device_allocator.alloc_conf import (
+        current_alloc_conf,
+        expandable_segments_enabled,
+        set_alloc_conf,
+        with_conf_flag,
+    )
+    from vllm.v1.worker import gpu_worker
+
+    if (
+        not gpu_worker.current_platform.is_rocm()
+        or torch.cuda.memory.get_allocator_backend() != "native"
+    ):
+        pytest.skip("requires the native HIP allocator")
+    original = current_alloc_conf()
+    previous = expandable_segments_enabled()
+    if previous is None:
+        pytest.skip("allocator does not expose expandable segments")
+    worker = SimpleNamespace(_can_pack_auto_context_weights=lambda: True)
+    monkeypatch.setattr(gpu_worker, "vmm_unavailable_reason", lambda: None)
+    try:
+        set_alloc_conf("expandable_segments:False")
+        set_alloc_conf("max_split_size_mb:128")
+        with (
+            pytest.raises(ValueError, match="load error"),
+            gpu_worker.Worker._auto_context_allocator(worker),
+        ):
+            assert expandable_segments_enabled() is True
+            raise ValueError("load error")
+        assert expandable_segments_enabled() is False
+        assert current_alloc_conf() == "max_split_size_mb:128"
+        set_alloc_conf("expandable_segments:False")
+        with gpu_worker.Worker._auto_context_allocator(worker):
+            assert expandable_segments_enabled() is False
+    finally:
+        set_alloc_conf(with_conf_flag(original, "expandable_segments", previous))
+        set_alloc_conf(original)
+
+
 NUM_LAYERS = 3
 
 

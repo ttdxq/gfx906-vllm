@@ -281,6 +281,7 @@ class Worker(WorkerBase):
             is_driver_worker=is_driver_worker,
         )
         self._external_weight_charges = ExternalWeightCharges()
+        self._allocator_lifetime = ExitStack()
         self._mm_ipc_reserved_bytes = 0
         self._prefill_probe_activation_peaks: dict[int, int] = {}
         self._prefill_probe_fragmentation = 0
@@ -504,6 +505,59 @@ class Worker(WorkerBase):
 
         return get_mem_allocator_instance().use_memory_pool(tag=tag)
 
+    def _can_pack_auto_context_weights(self) -> bool:
+        config = self.vllm_config
+        offload = config.offload_config
+        return (
+            current_platform.is_rocm()
+            and self.model_config.quantization == "gguf"
+            and self.model_config.original_max_model_len == -1
+            and self.parallel_config.world_size
+            == self.parallel_config.data_parallel_size
+            == 1
+            and self.scheduler_config.max_num_seqs == 1
+            and self.scheduler_config.auto_prefill_chunk_size
+            and self.cache_config.enable_extensible_kv_cache
+            and self.cache_config.kv_cache_memory_bytes is None
+            and self.cache_config.num_gpu_blocks_override is None
+            and not self.model_config.enable_sleep_mode
+            and config.weight_transfer_config is None
+            and config.kv_transfer_config is None
+            and config.ec_transfer_config is None
+            and offload.offload_backend == "auto"
+            and not offload.prefetch.offload_group_size
+            and not offload.uva.cpu_offload_gb
+        )
+
+    @contextmanager
+    def _auto_context_allocator(self):
+        from vllm.device_allocator.alloc_conf import (
+            current_alloc_conf,
+            expandable_segments_enabled,
+            set_alloc_conf,
+            with_conf_flag,
+        )
+
+        if (
+            not self._can_pack_auto_context_weights()
+            or torch.cuda.memory.get_allocator_backend() != "native"
+            or vmm_unavailable_reason() is not None
+        ):
+            yield
+            return
+        conf = current_alloc_conf()
+        if "expandable_segments" in conf or expandable_segments_enabled() is not False:
+            yield
+            return
+        try:
+            # Keep graph pools and replay on the same allocator mode.
+            set_alloc_conf(with_conf_flag(conf, "expandable_segments", True))
+            yield
+        finally:
+            # HIP retains the boolean when a new config omits the field.
+            set_alloc_conf(with_conf_flag(conf, "expandable_segments", False))
+            set_alloc_conf(conf)
+
     @contextmanager
     def _scoped_allocator_max_split(
         self, max_split_size_mb: int, *, loading_weights: bool = False
@@ -594,6 +648,7 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
+            self._allocator_lifetime.enter_context(self._auto_context_allocator())
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -837,6 +892,33 @@ class Worker(WorkerBase):
 
     def supports_prefill_forward_split(self) -> bool:
         return self.model_runner.supports_prefill_forward_split()
+
+    @torch.inference_mode()
+    def prepare_cold_weight_storage(self) -> int:
+        from vllm.model_executor.offloader.embedding import offload_lookup_embeddings
+        from vllm.model_executor.offloader.encoder import stage_encoder_linear_weights
+
+        config = self.vllm_config
+        if not self._can_pack_auto_context_weights():
+            return self.get_prefill_profile_free_memory()
+        runner = self.model_runner
+        drafter = runner.speculator
+        draft_model = drafter.model if drafter is not None else None
+        embedding = offload_lookup_embeddings(runner.model, draft_model)
+        encoder = 0
+        if (
+            not config.compilation_config.compile_mm_encoder
+            and not config.compilation_config.cudagraph_mm_encoder
+        ):
+            encoder = stage_encoder_linear_weights(runner.model, draft_model)
+        if embedding or encoder:
+            logger.info(
+                "Auto context placed %s GiB of lookup weights and %s GiB of "
+                "encoder matrices in host memory",
+                format_gib(embedding),
+                format_gib(encoder),
+            )
+        return self.get_prefill_profile_free_memory()
 
     def _reserve_dbo_workspaces(self) -> None:
         # DBO runs the target model on lane 0. The DSpark draft runs outside
@@ -2672,6 +2754,7 @@ class Worker(WorkerBase):
             self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:
+        self._allocator_lifetime.close()
         if (model_runner := getattr(self, "model_runner", None)) is not None and (
             eplb_state := getattr(model_runner, "eplb_state", None)
         ) is not None:

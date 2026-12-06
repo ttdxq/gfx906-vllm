@@ -563,6 +563,10 @@ class EngineCore:
             else None
         )
         free_memory = self.collective_rpc("get_prefill_profile_free_memory")
+        if full_context_bytes is not None and any(
+            free < need for free, need in zip(free_memory, required, strict=True)
+        ):
+            free_memory = self.collective_rpc("prepare_cold_weight_storage")
         workspace_memory = min(
             free - need for free, need in zip(free_memory, required, strict=True)
         )
