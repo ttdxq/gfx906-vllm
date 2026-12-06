@@ -7,9 +7,9 @@ decode and speculative verification both replay it.
 Enabled by default on gfx906 with FP16 caches; disable with
 VLLM_QWEN4EXP_NATIVE_QSA_DECODE=0.
 Inputs and metadata are rebound on every call; per-stream workspaces retain
-ordinary compiled HIP kernels, without GPU graph capture. The existing top-k
-selection remains unordered, so long-context attention retains its existing
-FP16 reduction-order variability.
+ordinary compiled HIP kernels, without GPU graph capture. Group selection
+and expansion replay in positional order, including native top-k followed
+by cutoff tie resolution on long rows.
 """
 
 import struct

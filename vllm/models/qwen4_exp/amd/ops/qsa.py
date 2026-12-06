@@ -307,6 +307,67 @@ def _qsa_mqa_paged_rows_kernel(
 
 
 @triton.jit
+def _qsa_select_ordered_groups(
+    logits_ptr,
+    lengths_ptr,
+    blocks_ptr,
+    stride_row,
+    stride_column,
+    stride_output,
+    columns,
+    K: tl.constexpr,
+    K_TILE: tl.constexpr,
+    TILE: tl.constexpr,
+    HAVE_TOPK: tl.constexpr,
+):
+    """Resolve cutoff ties by group index and emit groups in position order."""
+    row = tl.program_id(0)
+    length = tl.minimum(tl.load(lengths_ptr + row), columns)
+    ranks = tl.arange(0, K_TILE)
+    output = blocks_ptr + row * stride_output + ranks
+    if length <= K:
+        tl.store(output, tl.where(ranks < length, ranks, -1), ranks < K)
+    else:
+        offsets = tl.arange(0, TILE)
+        scores_row = logits_ptr + row * stride_row
+        if HAVE_TOPK:
+            # Long rows already have a native selection. Its cutoff is
+            # independent of the order in which tied groups were emitted.
+            selected = tl.load(output, ranks < K, other=0)
+            best = tl.load(
+                scores_row + selected * stride_column,
+                (ranks < K) & (selected >= 0) & (selected < length),
+                other=-float("inf"),
+            )
+        else:
+            scores = tl.load(
+                scores_row + offsets * stride_column,
+                offsets < length,
+                other=-float("inf"),
+            )
+            scores = tl.where(scores == scores, scores, -float("inf"))
+            best = tl.topk(scores, K_TILE)
+        best = tl.where(best == best, best, -float("inf"))
+        cutoff = tl.min(tl.where(ranks < K, best, float("inf")), 0)
+        ties = K - tl.sum(((ranks < K) & (best > cutoff)).to(tl.int32), 0)
+        written = 0
+        for start in range(0, length, TILE):
+            ids = start + offsets
+            scores = tl.load(
+                scores_row + ids * stride_column, ids < length, other=-float("inf")
+            )
+            scores = tl.where(scores == scores, scores, -float("inf"))
+            equal = (ids < length) & (scores == cutoff)
+            keep = (ids < length) & (
+                (scores > cutoff) | (equal & (tl.cumsum(equal.to(tl.int32)) <= ties))
+            )
+            dest = written + tl.cumsum(keep.to(tl.int32)) - 1
+            tl.store(blocks_ptr + row * stride_output + dest, ids, keep & (dest < K))
+            written += tl.sum(keep.to(tl.int32), 0)
+            ties -= tl.sum(equal.to(tl.int32), 0)
+
+
+@triton.jit
 def _expand_qsa_indices_kernel(
     block_indices_ptr,
     query_positions_ptr,
@@ -1094,8 +1155,10 @@ def qsa_select_paged_tokens(
     blocks_buffer = torch.empty(
         (chunk_rows, block_topk), dtype=torch.int32, device=q.device
     )
-    topk_workspace = torch.empty(
-        (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
+    topk_workspace = (
+        torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device)
+        if current_platform.is_cuda()
+        else None
     )
     for row_start in range(0, rows, rows_per_chunk):
         row_end = min(row_start + rows_per_chunk, rows)
@@ -1136,6 +1199,38 @@ def qsa_select_paged_tokens(
                 topk_workspace,
                 block_topk,
                 columns,
+            )
+        elif logits.is_cuda and current_platform.is_rocm() and block_topk > 0:
+            k_tile = triton.next_power_of_2(block_topk)
+            have_topk = columns > 2048
+            if have_topk:
+                qsa_topk(
+                    ops.top_k_per_row_decode,
+                    logits,
+                    1,
+                    visible_blocks,
+                    blocks,
+                    blocks.shape[0],
+                    logits.stride(0),
+                    logits.stride(1),
+                    block_topk,
+                )
+            launch_qsa(
+                _qsa_select_ordered_groups,
+                (blocks.shape[0],),
+                logits,
+                visible_blocks,
+                blocks,
+                logits.stride(0),
+                logits.stride(1),
+                blocks.stride(0),
+                columns,
+                K=block_topk,
+                K_TILE=k_tile,
+                TILE=1024
+                if have_topk
+                else max(k_tile, triton.next_power_of_2(columns)),
+                HAVE_TOPK=have_topk,
             )
         else:
             qsa_topk(

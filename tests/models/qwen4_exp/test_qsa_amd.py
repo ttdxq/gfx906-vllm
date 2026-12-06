@@ -452,6 +452,51 @@ def test_fused_pre_indexer_gate_is_config_shaped(overrides, expected) -> None:
     )
 
 
+@pytest.mark.parametrize("k", [1, 7, 64, 129, 1024])
+@pytest.mark.parametrize("have_topk", [False, True])
+@requires_qsa_kernels
+def test_ordered_qsa_groups(k: int, have_topk: bool):
+    from vllm.triton_utils import triton
+
+    lengths = [0, 1, k, k + 1, 2 * k + 33]
+    columns = lengths[-1]
+    scores = torch.randint(-4, 5, (len(lengths), columns)).float()
+    scores[3].fill_(float("-inf"))
+    scores[4, ::5] = -0.0
+    device_scores = torch.empty(len(lengths), columns * 2, device="cuda")[:, ::2]
+    device_scores.copy_(scores)
+    device_lengths = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    result = torch.empty((len(lengths), k), device="cuda", dtype=torch.int32)
+    k_tile = triton.next_power_of_2(k)
+    if have_topk:
+        qsa_ops.ops.top_k_per_row_decode(
+            device_scores,
+            1,
+            device_lengths,
+            result,
+            len(lengths),
+            *device_scores.stride(),
+            k,
+        )
+    qsa_ops._qsa_select_ordered_groups[(len(lengths),)](
+        device_scores,
+        device_lengths,
+        result,
+        *device_scores.stride(),
+        result.stride(0),
+        columns,
+        K=k,
+        K_TILE=k_tile,
+        TILE=128 if have_topk else triton.next_power_of_2(columns),
+        HAVE_TOPK=have_topk,
+    )
+    expected = torch.full_like(result, -1, device="cpu")
+    for i, length in enumerate(lengths):
+        selected = scores[i, :length].argsort(descending=True, stable=True)[:k]
+        expected[i, : selected.numel()] = selected.sort().values
+    torch.testing.assert_close(result.cpu(), expected)
+
+
 def test_qsa_selection_uses_portable_topk_on_rocm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
