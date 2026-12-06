@@ -1814,6 +1814,11 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens, new_reqs_data, scheduled_encoder_inputs
             ),
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
+            kv_backed_block_floor=(
+                self.kv_cache_manager.block_pool.backed_block_floor()
+                if self.kv_cache_config.deferred_backing and self.finished_req_ids
+                else None
+            ),
             has_sync_kv_loads=has_sync_kv_loads,
             has_pending_kv_transfers=bool(self._kv_transfer_req_ids),
             kv_cache_block_copies=pending_kv_cache_block_copies,

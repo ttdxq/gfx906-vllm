@@ -147,6 +147,19 @@ def test_warmup_shrink_reuses_mappings_and_resets_retained_blocks(vmm):
         kv_cache.free()
 
 
+@pytest.mark.parametrize("src,dst", [(91, 31), (31, 91)])
+def test_deferred_mapping_includes_both_copy_endpoints(src, dst):
+    output = SimpleNamespace(
+        new_block_ids_to_zero=[30],
+        scheduled_new_reqs=[SimpleNamespace(block_ids=([10], [20]))],
+        scheduled_cached_reqs=SimpleNamespace(new_block_ids=[None, ([50],)]),
+        kv_cache_block_copies=[KVCacheBlockCopy(src, dst)],
+    )
+    assert extensible_kv_cache.scheduled_kv_block_requirement(output) == 92
+    output.kv_cache_block_copies = None
+    assert extensible_kv_cache.scheduled_kv_block_requirement(output) == 51
+
+
 @requires_cuda
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
 def test_deferred_mapping_keeps_final_block_geometry(vmm, layout):
@@ -172,6 +185,13 @@ def test_deferred_mapping_keeps_final_block_geometry(vmm, layout):
         )
         for index, cache in enumerate(views.values(), 1):
             assert cache[512].eq(index).all()
+
+        kv_cache.trim(2)
+        assert kv_cache.physical_bytes == backing
+        kv_cache.commit(513)
+        for index, cache in enumerate(views.values(), 1):
+            assert cache[1].eq(index).all()
+            assert torch.count_nonzero(cache[512]) == 0
     finally:
         kv_cache.free()
 

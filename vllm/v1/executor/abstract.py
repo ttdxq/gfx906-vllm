@@ -182,9 +182,9 @@ class Executor(ABC):
         self.vllm_config.cache_config.enable_extensible_kv_cache = False
         self.collective_rpc("disable_extensible_kv_cache")
 
-    def extend_kv_cache(self, num_blocks: int) -> None:
-        """Commit the final size of an extensible KV cache on the workers."""
-        self.collective_rpc("extend_kv_cache", args=(num_blocks,))
+    def extend_kv_cache(self, num_blocks: int) -> bool:
+        """Whether a worker needs the scheduler to track physical KV backing."""
+        return any(self.collective_rpc("extend_kv_cache", args=(num_blocks,)))
 
     def register_failure_callback(self, callback: FailureCallback):  # noqa: B027
         """Register a function to be called if the executor enters a permanent

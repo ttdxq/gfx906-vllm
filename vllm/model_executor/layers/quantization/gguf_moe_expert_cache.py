@@ -469,6 +469,15 @@ class GGUFMoEExpertCache:
         )
         return max(0, weights - current)
 
+    def restore_pool(self, buffer: torch.Tensor, limit: int) -> None:
+        """End a decode loan before prefill reuses the shared staging buffer."""
+        with self.pool.lock:
+            self.pool.buffer = buffer
+            self.pool.max_bytes = limit
+            self.pool.generation += 1
+            self.ready = False
+            self._pending_refresh.clear()
+
     def sample_routes(self) -> tuple[list[list[float]], list[int]]:
         entries = list(self.entries.values())
         counts = torch.cat([entry.counts for entry in entries]).cpu().tolist()

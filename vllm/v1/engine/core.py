@@ -487,7 +487,9 @@ class EngineCore:
             max_model_len = vllm_config.model_config.max_model_len
             if max_model_len != max_model_len_after:
                 self.collective_rpc("update_max_model_len", args=(max_model_len,))
-            self.model_executor.extend_kv_cache(num_blocks)
+            scheduler_kv_cache_config.deferred_backing = (
+                self.model_executor.extend_kv_cache(num_blocks)
+            )
 
         kv_transfer_config = vllm_config.kv_transfer_config
         if (

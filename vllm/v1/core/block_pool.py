@@ -926,6 +926,19 @@ class BlockPool:
         """
         return self.free_block_queue.num_free_blocks
 
+    def backed_block_floor(self) -> int:
+        """Prefix of block IDs needed by requests, cache hits, or reuse watchers."""
+        return next(
+            (
+                block.block_id + 1
+                for block in reversed(self.blocks)
+                if block.ref_cnt
+                or block.block_hash is not None
+                or block.block_id in self._reuse_watchers
+            ),
+            1,
+        )
+
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that
         `get_new_blocks` hands out before any cached prefix block."""

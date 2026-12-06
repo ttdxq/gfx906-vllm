@@ -143,6 +143,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     measure_kv_cache_blocks,
     pad_kv_cache_segments,
     registers_kv_cache_memory,
+    scheduled_kv_block_requirement,
 )
 from vllm.v1.worker.iteration_timing import (
     finish_iteration_timing,
@@ -284,6 +285,15 @@ class Worker(WorkerBase):
         self._prefill_probe_activation_peaks: dict[int, int] = {}
         self._prefill_probe_fragmentation = 0
         self._prefill_probe_routes: tuple[list[list[float]], list[int]] | None = None
+        self._gguf_decode_loan_cache: GGUFMoEExpertCache | None = None
+        self._gguf_decode_loan_kv_limit: int | None = None
+        self._deferred_kv_blocks = 0
+        self._deferred_kv_step_blocks = 0
+        self._gguf_decode_loan_base: tuple[torch.Tensor, int] | None = None
+        self._gguf_decode_loan_pool: torch.cuda.MemPool | None = None
+        self._gguf_decode_loan_shape: tuple[str, int, int] | None = None
+        self._gguf_decode_probe_reserved: int | None = None
+        self._gguf_decode_probe_started = False
 
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
@@ -1297,14 +1307,48 @@ class Worker(WorkerBase):
             self._external_weight_charges.current_bytes,
         )
 
-    def extend_kv_cache(self, num_blocks: int) -> None:
-        """Commit the final size of an extensible KV cache."""
-        extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
+    def extend_kv_cache(self, num_blocks: int) -> bool:
+        """Finalize KV capacity and report whether backing is deferred."""
+        initial_blocks = None
+        can_defer = (
+            self._gguf_decode_loan_cache is not None
+            and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_DEFER_KV", "0") == "1"
+            and self.model_runner.adaptive_verification is None
+            and not self.vllm_config.aux_output_config.enabled
+            and self.cache_config.get_resolved_kv_cache_layout().is_block_compact
+            and all(
+                not group.host_resident
+                for group in self._kv_cache_config.kv_cache_groups
+            )
+        )
+        if _min_across_ranks(int(can_defer)):
+            kv_cache = self.model_runner.extensible_kv_cache
+            assert kv_cache is not None
+            initial_blocks = get_kv_cache_block_requirement(
+                self.vllm_config,
+                self._kv_cache_config.kv_cache_groups,
+                max_model_len=self.scheduler_config.max_num_scheduled_tokens,
+            )
+            initial_blocks = all_reduce_int(
+                get_world_group().cpu_group,
+                max(kv_cache.min_committed_blocks, initial_blocks),
+                ReduceOp.MAX,
+            )
+            if initial_blocks < num_blocks:
+                self._deferred_kv_blocks = num_blocks
+                self._deferred_kv_step_blocks = initial_blocks
+        extend_kv_cache(
+            self.model_runner,
+            self._kv_cache_config,
+            num_blocks,
+            initial_blocks=initial_blocks,
+        )
         self.cache_config.num_gpu_blocks = num_blocks
         if getattr(self.model_runner, "adaptive_verification", None) is not None:
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
+        return self._deferred_kv_blocks > 0
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -1683,6 +1727,19 @@ class Worker(WorkerBase):
                 reserve_kv_blocks=reserve_kv_blocks if has_expert_cache else None,
                 agree_kv_blocks=_min_across_ranks,
             )
+            if (
+                expert_cache is not None
+                and kv_cache.torch_reserve_growth_bytes > 0
+                and self.vllm_config.kv_transfer_config is None
+                and self.weight_transfer_engine is None
+                and not self.model_config.enable_sleep_mode
+                and self.model_config.multimodal_config is None
+                and self.parallel_config.pipeline_parallel_size == 1
+                and self.parallel_config.data_parallel_size == 1
+                and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_WORKSPACE", "0") == "1"
+                and torch.cuda.get_allocator_backend() == "native"
+            ):
+                self._gguf_decode_loan_cache = expert_cache
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
@@ -1723,6 +1780,161 @@ class Worker(WorkerBase):
         """Extra bytes usable by the rank's observed host-backed experts."""
         cache = self._get_auto_gguf_expert_cache()
         return cache.extra_memory_demand() if cache is not None else 0
+
+    def _return_gguf_decode_workspace(self) -> None:
+        if self._gguf_decode_loan_base is not None:
+            start = time.perf_counter()
+            cache = self._gguf_decode_loan_cache
+            assert cache is not None
+            cache.restore_pool(*self._gguf_decode_loan_base)
+            self._gguf_decode_loan_base = None
+            self._gguf_decode_loan_pool = None
+            if self._gguf_decode_loan_kv_limit is not None:
+                kv_cache = self.model_runner.extensible_kv_cache
+                kv_cache.set_torch_memory_limit(self._gguf_decode_loan_kv_limit)
+                self._gguf_decode_loan_kv_limit = None
+            logger.debug(
+                "Returned GGUF decode workspace in %.1f ms",
+                1000 * (time.perf_counter() - start),
+            )
+
+    def _resize_deferred_kv_cache(self, output: "SchedulerOutput") -> None:
+        kv_cache = self.model_runner.extensible_kv_cache
+        floor = output.kv_backed_block_floor
+        if not output.total_num_scheduled_tokens and floor is None:
+            return
+        required = scheduled_kv_block_requirement(output)
+        if required <= kv_cache.num_committed_blocks:
+            if floor is not None:
+                desired = max(required, floor, self._deferred_kv_step_blocks)
+                surplus = kv_cache.num_committed_blocks - desired
+                if surplus >= self._deferred_kv_step_blocks:
+                    before = kv_cache.physical_bytes
+                    kv_cache.trim(desired)
+                    released = before - kv_cache.physical_bytes
+                    if released:
+                        logger.info(
+                            "Released %.2f GiB of idle KV, retaining %d blocks.",
+                            released / GiB_bytes,
+                            desired,
+                        )
+            return
+        if required > self._deferred_kv_blocks:
+            raise RuntimeError("Scheduler requested a block beyond the KV capacity")
+        self._return_gguf_decode_workspace()
+        self._gguf_decode_probe_reserved = None
+        self._gguf_decode_probe_started = False
+        next_chunk = kv_cache.num_committed_blocks + self._deferred_kv_step_blocks
+        num_blocks = min(max(required, next_chunk), self._deferred_kv_blocks)
+        start = time.perf_counter()
+        kv_cache.commit(num_blocks)
+        logger.info(
+            "Mapped %d of %d KV cache blocks (%.2f GiB) in %.1f ms.",
+            num_blocks,
+            self._deferred_kv_blocks,
+            kv_cache.physical_bytes / GiB_bytes,
+            1000 * (time.perf_counter() - start),
+        )
+
+    def _update_gguf_decode_workspace(self, output: "SchedulerOutput") -> None:
+        cache = self._gguf_decode_loan_cache
+        assert cache is not None
+        cached = output.scheduled_cached_reqs
+        tokens = output.total_num_scheduled_tokens
+        shape = None
+        if (
+            cached.num_reqs == 1
+            and not output.scheduled_new_reqs
+            and 0 < tokens <= self.vllm_config.uniform_decode_query_len
+            and cached.num_output_tokens[0] > 0
+            and cached.req_ids[0] in output.num_scheduled_tokens
+        ):
+            req_id = cached.req_ids[0]
+            states = self.model_runner.req_states
+            index = states.req_id_to_index.get(req_id)
+            computed = cached.num_computed_tokens[0]
+            if index is not None and computed >= states.prefill_len.np[index]:
+                # Recalibrate when the width or context length tier changes.
+                shape = (req_id, tokens, (computed + tokens - 1).bit_length())
+
+        if shape != self._gguf_decode_loan_shape:
+            self._gguf_decode_loan_shape = shape
+            self._gguf_decode_probe_reserved = None
+            self._gguf_decode_probe_started = False
+            self._return_gguf_decode_workspace()
+            return
+        if shape is None:
+            return
+
+        kv_cache = self.model_runner.extensible_kv_cache
+        assert kv_cache is not None
+        workspace = kv_cache.torch_reserve_growth_bytes
+        limit = kv_cache.torch_memory_limit
+        base = cache.pool.buffer
+        if base is None or limit is None:
+            return
+        deferred_bytes = 0
+        if self._deferred_kv_blocks:
+            deferred_bytes = max(
+                kv_cache.physical_bytes_for(self._deferred_kv_blocks)
+                - kv_cache.physical_bytes,
+                0,
+            )
+        if workspace + deferred_bytes <= base.nbytes:
+            return
+        baseline = self._gguf_decode_probe_reserved
+        if baseline is None:
+            if self._gguf_decode_probe_started or cache.extra_memory_demand() == 0:
+                return
+            self._gguf_decode_probe_started = True
+            reserved = torch.accelerator.memory_reserved(self.device)
+            # A global allocator flush can synchronize and free many prefill
+            # segments while the client is waiting for its next token.
+            if limit + deferred_bytes - reserved <= base.nbytes:
+                return
+            # Include target, sampler and drafter allocations in the probe.
+            self._gguf_decode_probe_reserved = reserved
+            torch.accelerator.reset_peak_memory_stats(self.device)
+            return
+
+        self._gguf_decode_probe_reserved = None
+        peak = torch.accelerator.max_memory_reserved(self.device)
+        spare = min(workspace - max(0, peak - baseline), limit - peak) + deferred_bytes
+        if spare <= base.nbytes:
+            return
+        # The ROCm startup snapshot synchronizes and waits for VRAM to settle.
+        # A conservative HIP reading is sufficient for this optional loan.
+        free, _ = torch.accelerator.get_memory_info(self.device)
+        free = min(spare, free - KV_CACHE_NON_TORCH_RESERVE_BYTES)
+        # The complete loan buffer must fit while the staging buffer is live.
+        if free <= base.nbytes:
+            return
+        base_limit = cache.pool.max_bytes
+        # Keep regular allocations from splitting and pinning the loan's segment.
+        start = time.perf_counter()
+        pool = torch.cuda.MemPool()
+        grown = 0
+        try:
+            if deferred_bytes:
+                kv_cache.set_torch_memory_limit(limit + deferred_bytes)
+            with torch.cuda.use_mem_pool(pool, self.device):
+                grown = cache.reserve_extra_memory(spare, free_bytes=free)
+        finally:
+            if deferred_bytes:
+                # Only the isolated pool may borrow unmapped KV memory.
+                reserved = torch.accelerator.memory_reserved(self.device)
+                borrowed = max(0, reserved - peak) if grown else 0
+                kv_cache.set_torch_memory_limit(limit + borrowed)
+        if grown:
+            self._gguf_decode_loan_base = base, base_limit
+            self._gguf_decode_loan_pool = pool
+            if deferred_bytes:
+                self._gguf_decode_loan_kv_limit = limit
+            logger.debug(
+                "Borrowed %.0f MiB of GGUF decode workspace in %.1f ms",
+                grown / (1 << 20),
+                1000 * (time.perf_counter() - start),
+            )
 
     def _reserve_gguf_expert_cache(self) -> None:
         auto_capacity = self._uses_auto_gguf_expert_cache()
@@ -2017,6 +2229,11 @@ class Worker(WorkerBase):
             for handle in self._pp_send_work:
                 handle.wait()
             self._pp_send_work = []
+
+        if self._deferred_kv_blocks:
+            self._resize_deferred_kv_cache(scheduler_output)
+        if self._gguf_decode_loan_cache is not None:
+            self._update_gguf_decode_workspace(scheduler_output)
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0

@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
         GGUFMoEExpertCache,
     )
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
@@ -283,6 +284,13 @@ class ExtensibleKVCache:
                 kv_caches[layer_name] = view
         return kv_caches
 
+    def trim(self, num_blocks: int) -> None:
+        """Release backing past a block boundary without discarding live data."""
+        assert self.min_committed_blocks <= num_blocks <= self.num_committed_blocks
+        self.num_committed_blocks = num_blocks
+        sizes = [num_blocks * stride for stride in self.segment_strides]
+        self.buffer.trim_segments_(sizes)
+
     def record_transient_peak(self) -> dict[str, Any]:
         """Fold the allocated transient since peak tracking last restarted
         into reserved_headroom_bytes; returns the allocator stats."""
@@ -504,8 +512,27 @@ def ensure_kv_cache_blocks(runner: "GPUModelRunner", num_blocks: int) -> None:
         kv_cache.commit(num_blocks)
 
 
+def scheduled_kv_block_requirement(output: "SchedulerOutput") -> int:
+    """Blocks newly addressable by a step, including worker-side KV copies."""
+    highest_id = max(output.new_block_ids_to_zero or (), default=0)
+    for request in output.scheduled_new_reqs:
+        for group in request.block_ids:
+            highest_id = max(highest_id, max(group, default=0))
+    for blocks in output.scheduled_cached_reqs.new_block_ids:
+        if blocks is not None:
+            for group in blocks:
+                highest_id = max(highest_id, max(group, default=0))
+    for block_copy in output.kv_cache_block_copies or ():
+        highest_id = max(highest_id, block_copy.src_block_id, block_copy.dst_block_id)
+    return highest_id + 1
+
+
 def extend_kv_cache(
-    runner: "GPUModelRunner", kv_cache_config: KVCacheConfig, num_blocks: int
+    runner: "GPUModelRunner",
+    kv_cache_config: KVCacheConfig,
+    num_blocks: int,
+    *,
+    initial_blocks: int | None = None,
 ) -> None:
     """Commit the final size once post-warmup memory is known.
 
@@ -516,6 +543,12 @@ def extend_kv_cache(
     """
     kv_cache = runner.extensible_kv_cache
     assert kv_cache is not None
+    mapped_blocks = (
+        min(initial_blocks, num_blocks) if initial_blocks is not None else num_blocks
+    )
+    defer_mapping = mapped_blocks < num_blocks
+    if defer_mapping:
+        assert runner.vllm_config.kv_transfer_config is None
     kv_cache_config = copy.copy(kv_cache_config)
     kv_cache_config.num_blocks = num_blocks
     # Connectors that derive geometry from the config must see the committed
@@ -537,23 +570,24 @@ def extend_kv_cache(
             "which the extensible KV cache cannot use. Disable it with "
             "--no-enable-extensible-kv-cache."
         )
-    if num_blocks < kv_cache.num_committed_blocks:
+    if mapped_blocks < kv_cache.num_committed_blocks:
         # Warmup committed more than the measured budget fits (its transient
         # peak exceeded the reserve); the contents are warmup garbage.
         logger.info(
             "Remapping the KV cache from %d to %d blocks to fit the measured budget.",
             kv_cache.num_committed_blocks,
-            num_blocks,
+            mapped_blocks,
         )
     kv_cache.commit(
-        num_blocks,
+        mapped_blocks,
         defragment=registers_kv_cache_memory(runner.vllm_config),
         shrink=True,
     )
-    runner.kv_cache_config.num_blocks = kv_cache.num_committed_blocks
+    runner.kv_cache_config.num_blocks = num_blocks
     logger.info(
-        "Extended KV cache to %d blocks (%.2f GiB).",
+        "Mapped %d of %d KV cache blocks at startup (%.2f GiB).",
         kv_cache.num_committed_blocks,
+        num_blocks,
         kv_cache.physical_bytes / (1 << 30),
     )
     forward_context = runner.compilation_config.static_forward_context
@@ -561,6 +595,7 @@ def extend_kv_cache(
         runner.kv_cache_config,
         runner.cache_config.get_resolved_kv_cache_layout(),
         runner.kernel_block_sizes,
+        defer_mapping=defer_mapping,
     )
     if committed is not None:
         if runner.vllm_config.attention_config.hisparse_config is not None:
