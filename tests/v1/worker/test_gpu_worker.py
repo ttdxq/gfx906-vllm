@@ -859,6 +859,53 @@ def test_gguf_decode_workspace_measures_stable_batch_and_bounds_loan(monkeypatch
     empty_cache.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "room,allocation_fails,expected_return",
+    [(900, False, False), (5, False, True), (900, True, True)],
+)
+def test_keep_decode_workspace_during_kv_growth(
+    monkeypatch, room, allocation_fails, expected_return
+):
+    cache = SimpleNamespace(
+        num_committed_blocks=10,
+        physical_bytes_for=lambda blocks: blocks * 10,
+        torch_memory_limit=1250,
+        set_torch_memory_limit=Mock(),
+        commit=Mock(),
+    )
+    worker = object.__new__(gpu_worker.Worker)
+    worker.model_runner = SimpleNamespace(extensible_kv_cache=cache)
+    worker.device = torch.device("cuda:0")
+    worker._gguf_decode_loan_base = object()
+    worker._gguf_decode_loan_kv_limit = 1000
+    worker._deferred_kv_blocks = 40
+    worker._deferred_kv_step_blocks = 10
+    monkeypatch.setattr(worker, "_return_gguf_decode_workspace", Mock())
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: 1190)
+    monkeypatch.setattr(
+        torch.accelerator,
+        "get_memory_info",
+        lambda _: (gpu_worker.KV_CACHE_NON_TORCH_RESERVE_BYTES + room, 8000),
+    )
+    cache.physical_bytes = 100
+    if allocation_fails:
+        cache.commit.side_effect = [RuntimeError("allocation failed"), None]
+    output = SimpleNamespace(
+        total_num_scheduled_tokens=1,
+        kv_backed_block_floor=None,
+        new_block_ids_to_zero=[11],
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(new_block_ids=[]),
+        kv_cache_block_copies=None,
+    )
+    worker._resize_deferred_kv_cache(output)
+    assert worker._return_gguf_decode_workspace.called is expected_return
+    if not expected_return:
+        cache.set_torch_memory_limit.assert_called_once_with(1200)
+    assert cache.commit.call_count == (2 if allocation_fails else 1)
+    cache.commit.assert_called_with(20)
+
+
 @pytest.mark.parametrize("is_last_rank", [False, True])
 def test_every_pp_rank_runs_a_forward_before_the_sync_check(
     monkeypatch: pytest.MonkeyPatch, is_last_rank: bool

@@ -1312,7 +1312,7 @@ class Worker(WorkerBase):
         initial_blocks = None
         can_defer = (
             self._gguf_decode_loan_cache is not None
-            and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_DEFER_KV", "0") == "1"
+            and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_DEFER_KV", "1") == "1"
             and self.model_runner.adaptive_verification is None
             and not self.vllm_config.aux_output_config.enabled
             and self.cache_config.get_resolved_kv_cache_layout().is_block_compact
@@ -1736,7 +1736,7 @@ class Worker(WorkerBase):
                 and self.model_config.multimodal_config is None
                 and self.parallel_config.pipeline_parallel_size == 1
                 and self.parallel_config.data_parallel_size == 1
-                and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_WORKSPACE", "0") == "1"
+                and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_WORKSPACE", "1") == "1"
                 and torch.cuda.get_allocator_backend() == "native"
             ):
                 self._gguf_decode_loan_cache = expert_cache
@@ -1821,13 +1821,40 @@ class Worker(WorkerBase):
             return
         if required > self._deferred_kv_blocks:
             raise RuntimeError("Scheduler requested a block beyond the KV capacity")
-        self._return_gguf_decode_workspace()
-        self._gguf_decode_probe_reserved = None
-        self._gguf_decode_probe_started = False
         next_chunk = kv_cache.num_committed_blocks + self._deferred_kv_step_blocks
         num_blocks = min(max(required, next_chunk), self._deferred_kv_blocks)
+        keep_loan = False
+        if self._gguf_decode_loan_base is not None:
+            base_limit = self._gguf_decode_loan_kv_limit or kv_cache.torch_memory_limit
+            footprint = kv_cache.physical_bytes_for(num_blocks)
+            unused = kv_cache.physical_bytes_for(self._deferred_kv_blocks) - footprint
+            limit = min(kv_cache.torch_memory_limit, base_limit + unused)
+            growth = footprint - kv_cache.physical_bytes_for(
+                kv_cache.num_committed_blocks
+            )
+            free, _ = torch.accelerator.get_memory_info(self.device)
+            keep_loan = (
+                free >= growth + KV_CACHE_NON_TORCH_RESERVE_BYTES
+                and torch.accelerator.memory_reserved(self.device) <= limit
+            )
+            if keep_loan and limit < kv_cache.torch_memory_limit:
+                kv_cache.set_torch_memory_limit(limit)
+        if not keep_loan:
+            self._return_gguf_decode_workspace()
+            self._gguf_decode_probe_reserved = None
+            self._gguf_decode_probe_started = False
         start = time.perf_counter()
-        kv_cache.commit(num_blocks)
+        try:
+            kv_cache.commit(num_blocks)
+        except RuntimeError:
+            if not keep_loan:
+                raise
+            # The driver may reject a physical allocation even if the memory
+            # counters allowed it. KV takes priority over the optional loan.
+            self._return_gguf_decode_workspace()
+            self._gguf_decode_probe_reserved = None
+            self._gguf_decode_probe_started = False
+            kv_cache.commit(num_blocks)
         logger.info(
             "Mapped %d of %d KV cache blocks (%.2f GiB) in %.1f ms.",
             num_blocks,
@@ -1874,10 +1901,21 @@ class Worker(WorkerBase):
         if base is None or limit is None:
             return
         deferred_bytes = 0
+        next_growth_bytes = 0
         if self._deferred_kv_blocks:
+            # Leave the next mapping increment available. Otherwise a single
+            # new block can force an entire hot expert pool to be rebuilt.
+            next_chunk = min(
+                self._deferred_kv_blocks,
+                kv_cache.num_committed_blocks + self._deferred_kv_step_blocks,
+            )
+            next_footprint = kv_cache.physical_bytes_for(next_chunk)
+            next_growth_bytes = next_footprint - kv_cache.physical_bytes_for(
+                kv_cache.num_committed_blocks
+            )
             deferred_bytes = max(
                 kv_cache.physical_bytes_for(self._deferred_kv_blocks)
-                - kv_cache.physical_bytes,
+                - max(kv_cache.physical_bytes, next_footprint),
                 0,
             )
         if workspace + deferred_bytes <= base.nbytes:
@@ -1905,7 +1943,7 @@ class Worker(WorkerBase):
         # The ROCm startup snapshot synchronizes and waits for VRAM to settle.
         # A conservative HIP reading is sufficient for this optional loan.
         free, _ = torch.accelerator.get_memory_info(self.device)
-        free = min(spare, free - KV_CACHE_NON_TORCH_RESERVE_BYTES)
+        free = min(spare, free - KV_CACHE_NON_TORCH_RESERVE_BYTES - next_growth_bytes)
         # The complete loan buffer must fit while the staging buffer is live.
         if free <= base.nbytes:
             return
