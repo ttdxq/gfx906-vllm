@@ -15,7 +15,6 @@ from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
 from multiprocessing.queues import Queue
-from statistics import median
 from typing import Any, TypeVar, cast, get_args
 
 import msgspec
@@ -84,10 +83,9 @@ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.prefill_budget import (
     PREFILL_RUNTIME_HEADROOM,
-    next_prefill_probe,
+    PrefillSample,
     prefill_probe_sizes,
-    prefill_trials_disagree,
-    select_prefill_probe,
+    tune_prefill_probe,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -634,16 +632,15 @@ class EngineCore:
             sizes = prefill_probe_sizes(
                 scheduler.max_num_batched_tokens, decode_batch_tokens
             )
-            first_tokens = tokens
             score_expert_cache = (
                 config.model_config.quantization == "gguf"
                 and config.offload_config.uva.cpu_offload_gb > 0
                 and any(self.collective_rpc("get_gguf_expert_cache_demand"))
             )
 
-            def sample(tokens: int, memory: list[int]) -> tuple[list[int], float]:
+            def sample(tokens: int, memory: list[int] | None) -> list[PrefillSample]:
                 expert_margins = None
-                if score_expert_cache:
+                if score_expert_cache and memory is not None:
                     expert_kv = (
                         required
                         if fixed_kv_after_mm is not None
@@ -658,68 +655,19 @@ class EngineCore:
                         free - need
                         for free, need in zip(memory, expert_kv, strict=True)
                     ]
-                samples: list[tuple[int, float, float | None]] = self.collective_rpc(
+                return self.collective_rpc(
                     "sample_prefill_profile", args=(tokens, expert_margins)
                 )
-                peaks, seconds, coverages = zip(*samples, strict=True)
 
-                def time_trial() -> float:
-                    trial: list[tuple[int, float, float | None]] = self.collective_rpc(
-                        "sample_prefill_profile", args=(tokens, None)
-                    )
-                    return max(seconds for _, seconds, _ in trial)
-
-                trials = [max(seconds), time_trial()]
-                if prefill_trials_disagree(trials):
-                    trials.append(time_trial())
-                rate = tokens / median(trials)
-                logger.info(
-                    "Auto prefill warmed %d tokens at %.1f tokens/s (%d trials)",
-                    tokens,
-                    rate,
-                    len(trials),
-                )
-                coverage = min((c for c in coverages if c is not None), default=0.0)
-                # Favor covering host reads when prefill throughput is close.
-                # Use the most constrained rank that actually offloads experts.
-                score = rate * (1 + coverage)
-                if expert_margins is not None:
-                    logger.info(
-                        "Auto prefill with %d tokens can cover %.1f%% of "
-                        "sampled host expert reads (score %.1f)",
-                        tokens,
-                        100 * coverage,
-                        score,
-                    )
-                return list(peaks), score
-
-            scores: dict[int, float] = {}
-            while True:
-                # Kernel dispatch and padding can make throughput nonmonotonic.
-                peaks, scores[tokens] = sample(tokens, available)
-                larger = next_prefill_probe(tokens, sizes, margins, peaks)
-                if larger is None:
-                    break
-                tokens = larger
-                available, margins = profile(tokens)
-                if min(margins) < 0:
-                    break
-            if score_expert_cache:
-                # A smaller chunk may leave a larger expert pool.
-                smaller = next((size for size in sizes if size < first_tokens), None)
-                if smaller is not None:
-                    tokens = smaller
-                    available, margins = profile(tokens)
-                    if min(margins) >= 0:
-                        _, scores[tokens] = sample(tokens, available)
-            best_tokens = select_prefill_probe(scores)
-            if tokens != best_tokens:
-                # A larger probe can retain workspace. Recheck the winner
-                # with the current allocator state before committing KV.
-                for tokens in (size for size in sizes if size <= best_tokens):
-                    available, margins = profile(tokens)
-                    if min(margins) >= 0:
-                        break
+            tokens, available, margins = tune_prefill_probe(
+                tokens,
+                sizes,
+                available,
+                margins,
+                profile,
+                sample,
+                score_expert_cache=score_expert_cache,
+            )
 
         if fixed_kv_after_mm is not None:
             if min(margins) < 0:
