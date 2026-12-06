@@ -903,7 +903,9 @@ class BlockPool:
         # Remove all hashes from all blocks.
         for block in self.blocks:
             block.reset_hash()
-        self.free_block_queue.reset_cached_head()
+        # Reset also discards eviction priority. Start allocating at low
+        # addresses again so a short request can use a small physical prefix.
+        self.free_block_queue = FreeKVCacheBlockQueue(self.blocks[1:])
 
         if self.metrics_collector:
             self.metrics_collector.reset()

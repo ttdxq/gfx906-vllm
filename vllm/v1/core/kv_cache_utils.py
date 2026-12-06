@@ -520,9 +520,6 @@ class FreeKVCacheBlockQueue:
         target.prev_free_block = prev_block
         self.num_free_blocks += len(blocks)
 
-    def reset_cached_head(self) -> None:
-        self._cached_head = None
-
     def get_all_free_blocks(self) -> list[KVCacheBlock]:
         """Get all free blocks in the free list. Mainly used for testing.
 
