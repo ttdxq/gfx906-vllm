@@ -18,6 +18,9 @@ from vllm.v1.worker.gpu.sample.logprob import (
 )
 
 CHUNK_SIZE = 1024
+# Bound the projection even when the logits use FP32. Gathering vocabulary
+# shards under tensor parallelism can materialize multiple such matrices.
+_LOGITS_CHUNK_BYTES = 256 << 20
 # Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
 # for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
 TOPK_MAX_ELEMENTS = 64 << 20
@@ -36,10 +39,15 @@ class PromptLogprobsWorker:
         max_num_reqs: int,
         device: torch.device,
         logprobs_mode: LogprobsMode = "raw_logprobs",
+        *,
+        vocab_size: int,
     ):
         self.max_num_reqs = max_num_reqs
         self.device = device
         self.logprobs_mode = logprobs_mode
+        self.logits_chunk_size = max(
+            1, min(CHUNK_SIZE, _LOGITS_CHUNK_BYTES // (vocab_size * 4))
+        )
 
         self.uses_prompt_logprobs = np.zeros(self.max_num_reqs, dtype=bool)
         self.num_prompt_logprobs = np.zeros(self.max_num_reqs, dtype=np.int32)
@@ -106,8 +114,8 @@ class PromptLogprobsWorker:
             lo = max(start, chunk_start)
             hi = min(chunk_end, prompt_len - 1)
             base = int(input_batch.query_start_loc_np[i]) - chunk_start
-            for a in range(lo, hi, CHUNK_SIZE):
-                b = min(a + CHUNK_SIZE, hi)
+            for a in range(lo, hi, self.logits_chunk_size):
+                b = min(a + self.logits_chunk_size, hi)
                 logits = logits_fn(hidden_states[base + a : base + b])
                 ids = req.token_ids[a - start : b - start]
                 req.scores[a - start : b - start] = (
@@ -115,6 +123,7 @@ class PromptLogprobsWorker:
                     if logits_mode
                     else compute_token_logprobs(logits, ids)
                 )
+                del logits
             if chunk_end >= prompt_len:
                 req.scores.masked_fill_(req.pad, float("-inf"))
                 out[req_id] = req.scores
@@ -174,6 +183,7 @@ class PromptLogprobsWorker:
                 logits_fn,
                 max_num_prompt_logprobs,
                 self.logprobs_mode,
+                chunk_size=self.logits_chunk_size,
             )
         )
 
@@ -293,6 +303,8 @@ def compute_prompt_logprobs_with_chunking(
     logits_fn: Callable[[torch.Tensor], torch.Tensor],
     num_prompt_logprobs: int,
     logprobs_mode: LogprobsMode = "raw_logprobs",
+    *,
+    chunk_size: int = CHUNK_SIZE,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Since materializing the full prompt logits can take too much memory,
     # we compute it in chunks.
@@ -302,8 +314,8 @@ def compute_prompt_logprobs_with_chunking(
     ranks: torch.Tensor | None = None
     logits_mode = logprobs_mode in ("raw_logits", "processed_logits")
     prompt_token_ids = prompt_token_ids.to(torch.int64)
-    for start_idx in range(0, num_tokens, CHUNK_SIZE):
-        end_idx = start_idx + CHUNK_SIZE
+    for start_idx in range(0, num_tokens, chunk_size):
+        end_idx = start_idx + chunk_size
         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
         requested_num = (

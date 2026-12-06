@@ -2601,13 +2601,17 @@ mul_mat_vec_iq_lut(const uint8_t * __restrict__ vx,
         static_assert(VECS == 1);
         const int token = blockIdx.z / top_k;
         const int expert = topk_ids[blockIdx.z];
+        dst += (size_t)blockIdx.z * nrows;
+        if (expert < 0) {
+            if (lane == 0) dst[row] = 0;
+            return;
+        }
         if constexpr (INDIRECT) {
             vx = reinterpret_cast<const uint8_t *>(expert_ptrs[expert]);
         } else {
             vx += (size_t)expert * nrows * nb * block_bytes;
         }
         y = (const block_q8_1 *)((const int *)y + (size_t)token * token_stride);
-        dst += (size_t)blockIdx.z * nrows;
     }
     const uint8_t * wrow = vx + (size_t)row * nb * block_bytes;
     float tmp[VECS] = {};

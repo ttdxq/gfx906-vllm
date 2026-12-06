@@ -9,10 +9,13 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.platforms.interface import Platform
+from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheGroup,
@@ -26,7 +29,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     measure_kv_cache_bytes,
     pad_kv_cache_segments,
 )
-from vllm.v1.worker.utils import allocate_kv_cache
+from vllm.v1.worker.utils import allocate_kv_cache, copy_kv_cache_blocks_inplace
 
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"
@@ -113,6 +116,82 @@ def test_views_stay_valid_across_commits(vmm, layout):
         # Grow-only and clamped to capacity.
         kv_cache.commit(NUM_BLOCKS + 5)
         assert kv_cache.num_committed_blocks == NUM_BLOCKS
+    finally:
+        kv_cache.free()
+
+
+@requires_cuda
+def test_warmup_shrink_reuses_mappings_and_resets_retained_blocks(vmm):
+    layout = KVCacheLayout.BLNHC
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    granule = granule_size(device.index)
+    _, spec = _make_config(layout)
+    blocks_per_granule = granule // (NUM_LAYERS * spec.page_size_bytes)
+    config, _ = _make_config(layout, num_blocks=3 * blocks_per_granule)
+    kv_cache = ExtensibleKVCache(config, device, layout)
+    try:
+        view = kv_cache.allocate(kv_cache.size)
+        kv_cache.commit(blocks_per_granule)
+        kv_cache.commit(2 * blocks_per_granule)
+        keep_bytes = kv_cache.buffer.num_bytes
+        assert kv_cache.buffer.num_physical_chunks == 2
+        view[:keep_bytes].fill_(17)
+        kv_cache.commit(3 * blocks_per_granule)
+
+        kv_cache.commit(2 * blocks_per_granule, shrink=True)
+
+        assert kv_cache.buffer.num_physical_chunks == 2
+        assert kv_cache.physical_bytes == 2 * granule
+        assert torch.count_nonzero(view[:keep_bytes]) == 0
+    finally:
+        kv_cache.free()
+
+
+@pytest.mark.parametrize("src,dst", [(91, 31), (31, 91)])
+def test_deferred_mapping_includes_both_copy_endpoints(src, dst):
+    output = SimpleNamespace(
+        new_block_ids_to_zero=[30],
+        scheduled_new_reqs=[SimpleNamespace(block_ids=([10], [20]))],
+        scheduled_cached_reqs=SimpleNamespace(new_block_ids=[None, ([50],)]),
+        kv_cache_block_copies=[KVCacheBlockCopy(src, dst)],
+    )
+    assert extensible_kv_cache.scheduled_kv_block_requirement(output) == 92
+    output.kv_cache_block_copies = None
+    assert extensible_kv_cache.scheduled_kv_block_requirement(output) == 51
+
+
+@requires_cuda
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
+def test_deferred_mapping_keeps_final_block_geometry(vmm, layout):
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    config, _ = _make_config(layout, num_blocks=1500)
+    config = pad_kv_cache_segments(config, layout, granule_size(device.index))
+    kv_cache = ExtensibleKVCache(config, device, layout)
+    try:
+        kv_cache.commit(2)
+        backing = kv_cache.physical_bytes
+        final = copy.copy(config)
+        final.num_blocks = 721
+        views = kv_cache.committed_views(final, layout, defer_mapping=True)
+        assert views is not None
+        assert kv_cache.physical_bytes == backing
+        assert all(view.shape[0] == final.num_blocks for view in views.values())
+
+        kv_cache.commit(513)
+        for index, cache in enumerate(views.values(), 1):
+            cache[1].fill_(index)
+        copy_kv_cache_blocks_inplace(
+            views.values(), final.num_blocks, [KVCacheBlockCopy(1, 512)]
+        )
+        for index, cache in enumerate(views.values(), 1):
+            assert cache[512].eq(index).all()
+
+        kv_cache.trim(2)
+        assert kv_cache.physical_bytes == backing
+        kv_cache.commit(513)
+        for index, cache in enumerate(views.values(), 1):
+            assert cache[1].eq(index).all()
+            assert torch.count_nonzero(cache[512]) == 0
     finally:
         kv_cache.free()
 
@@ -241,11 +320,32 @@ def test_measure_kv_cache_bytes():
     assert measure_kv_cache_bytes(requested_memory=2 * gib, **common) == 0
 
 
+def test_committable_blocks_uses_profiled_warmup_margin(monkeypatch):
+    mib = 1 << 20
+    monkeypatch.setattr(
+        extensible_kv_cache.current_platform,
+        "free_device_memory",
+        lambda device: 5120 * mib,
+    )
+    cache = SimpleNamespace(
+        buffer=SimpleNamespace(device=torch.device("cpu")),
+        physical_bytes=32 * mib,
+        reserved_headroom_bytes=1824 * mib,
+        num_committed_blocks=2,
+        blocks_within=lambda size: size // (16 * mib),
+    )
+    assert (
+        ExtensibleKVCache.committable_blocks(cache, margin_floor_bytes=3072 * mib) == 16
+    )
+    assert (
+        ExtensibleKVCache.committable_blocks(cache, margin_floor_bytes=1536 * mib)
+        == 112
+    )
+
+
 @requires_cuda
 def test_sizing_step_measures_torch_reserve_growth():
-    """A step whose large transient no longer fits the segment freed by the
-    previous one (split by a buffer the step keeps) grows torch's reservation
-    by both, while its allocated transient shows only one."""
+    """A split segment kept by warmup is charged to physical memory once."""
     from vllm.v1.worker.gpu.warmup import _measure_sizing_step
 
     mib = 1 << 20
@@ -263,8 +363,9 @@ def test_sizing_step_measures_torch_reserve_growth():
         del workspace
 
     assert kv_cache.reserved_headroom_bytes == 512 * mib
-    # Two 512 MiB segments, less the 100 MiB the step leaves allocated.
-    assert kv_cache.torch_reserve_growth_bytes == 924 * mib
+    # The 100 MiB allocation keeps its full 512 MiB segment reserved.
+    # Only the second segment is returned to the device after warmup.
+    assert kv_cache.torch_reserve_growth_bytes == 512 * mib
 
 
 @requires_cuda
@@ -291,8 +392,83 @@ def test_measured_kv_capacity_probe_keeps_allocator_uncapped(vmm):
         kv_cache.free()
 
 
-@pytest.mark.parametrize("expert_growth", [None, 0, 1])
-def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
+@pytest.mark.parametrize(
+    ("auto_prefill", "growth_mib", "expert_cache", "multimodal", "blocks"),
+    [
+        (True, 2048, True, False, 32),
+        (False, 2048, True, False, 20),
+        (True, 2048, False, False, 32),
+        (True, 2048, False, True, 20),
+        (True, 0, True, False, 24),
+    ],
+)
+def test_sizing_probe_reuses_measured_prefill_workspace(
+    monkeypatch, auto_prefill, growth_mib, expert_cache, multimodal, blocks
+):
+    module = extensible_kv_cache
+    mib = 1 << 20
+    monkeypatch.setattr(module, "KV_CACHE_MARGIN_FLOOR_BYTES", 3072 * mib)
+    monkeypatch.setattr(module, "KV_CACHE_NON_TORCH_RESERVE_BYTES", 1024 * mib)
+    monkeypatch.setattr(module.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(module.torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(module.torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        module.current_platform, "free_device_memory", lambda device: 7168 * mib
+    )
+    cache = SimpleNamespace(
+        reserved_headroom_bytes=1536 * mib,
+        torch_reserve_growth_bytes=growth_mib * mib,
+        physical_bytes=512 * mib,
+        blocks_within=lambda size: size // (128 * mib),
+    )
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(auto_prefill_chunk_size=auto_prefill),
+        model_config=SimpleNamespace(
+            multimodal_config=MultiModalConfig() if multimodal else None
+        ),
+        parallel_config=SimpleNamespace(),
+    )
+    assert (
+        module.measure_kv_cache_blocks(
+            cache,
+            config,
+            torch.device("cpu"),
+            init_free_memory=32768 * mib,
+            requested_memory=32768 * mib,
+            expert_cache=SimpleNamespace() if expert_cache else None,
+            probe_only=True,
+        )
+        == blocks
+    )
+
+
+@pytest.mark.parametrize(
+    (
+        "expert_growth",
+        "peer_capacity",
+        "kv_reservation",
+        "committed",
+        "pool_budget",
+        "requested_gib",
+    ),
+    [
+        (None, 4, 3, 4, 1, 10),
+        (0, 4, 3, 4, 1, 10),
+        (1, 4, 3, 3, 1, 10),
+        (None, 2, 3, 2, 2, 10),
+        (1, 2, 3, 2, 2, 10),
+        (1, 2, 3, 2, 2, 8),
+    ],
+)
+def test_measured_sizing_caps_torch_memory(
+    monkeypatch,
+    expert_growth,
+    peer_capacity,
+    kv_reservation,
+    committed,
+    pool_budget,
+    requested_gib,
+):
     """Torch's caching allocator may grow into what stays free once the cache
     is extended, less multimodal IPC memory and the non-torch reserve,
     rather than caching fragmented segments until other allocations fail."""
@@ -312,11 +488,10 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
     accelerator = extensible_kv_cache.torch.accelerator
     monkeypatch.setattr(accelerator, "synchronize", lambda *args: None)
     monkeypatch.setattr(accelerator, "empty_cache", lambda: None)
-    monkeypatch.setattr(accelerator, "get_memory_info", lambda *args: (free_memory, 0))
     monkeypatch.setattr(
         extensible_kv_cache.current_platform,
         "free_device_memory",
-        Platform.free_device_memory,
+        lambda _: free_memory,
     )
     monkeypatch.setattr(
         accelerator, "memory_reserved", lambda *args: 8 * gib - free_memory
@@ -334,12 +509,16 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         cache_config=SimpleNamespace(gpu_memory_utilization=None),
+        scheduler_config=SchedulerConfig(
+            max_model_len=16, is_encoder_decoder=False, auto_prefill_chunk_size=True
+        ),
         kv_transfer_config=None,
     )
 
-    def reserve_extra_memory(budget):
+    def reserve_extra_memory(budget, *, free_bytes):
         nonlocal free_memory
-        assert budget == gib
+        assert budget == pool_budget * gib
+        assert free_bytes == free_memory
         assert expert_growth is not None
         growth = expert_growth * gib
         free_memory -= growth
@@ -350,19 +529,22 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, expert_growth):
         vllm_config,
         torch.device("cpu"),
         init_free_memory=10 * gib,
-        requested_memory=10 * gib,
+        requested_memory=requested_gib * gib,
         expert_cache=(
             None
             if expert_growth is None
             else SimpleNamespace(reserve_extra_memory=reserve_extra_memory)
         ),
-        reserved_kv_blocks=3,
+        reserve_kv_blocks=lambda capacity: min(capacity, kv_reservation),
+        agree_kv_blocks=lambda capacity: min(capacity, peer_capacity),
     )
 
-    assert num_blocks == 4 - (expert_growth or 0)
-    # Extending KV and growing the expert pool together take 3 GiB. IPC keeps 1.
-    left_free = 2 * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
-    assert limits == [(2 + (expert_growth or 0)) * gib + left_free]
+    assert num_blocks == committed
+    # The cap accounts for the common KV size, local expert growth and 1 GiB IPC.
+    physical_limit = (8 - committed) * gib
+    physical_limit -= extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    configured_limit = (requested_gib - 2 - committed) * gib
+    assert limits == [min(physical_limit, configured_limit)]
 
 
 @pytest.mark.parametrize(
@@ -410,6 +592,7 @@ def test_measured_sizing_warns_when_utilization_withholds_memory(
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         cache_config=SimpleNamespace(gpu_memory_utilization=utilization),
+        scheduler_config=SchedulerConfig(max_model_len=16, is_encoder_decoder=False),
         kv_transfer_config=None,
     )
 
@@ -471,6 +654,7 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         cache_config=SimpleNamespace(gpu_memory_utilization=None),
+        scheduler_config=SchedulerConfig(max_model_len=16, is_encoder_decoder=False),
         kv_transfer_config=None,
     )
     measure = functools.partial(

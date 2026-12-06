@@ -135,8 +135,10 @@ def _read_used(path: str) -> int | None:
         return None
 
 
-def exact_free_memory(device: torch.device | None = None) -> int | None:
-    """Free bytes by the exact VRAM count, or None where there is none.
+def exact_memory_info(
+    device: torch.device | None = None,
+) -> tuple[int, int] | None:
+    """Corrected free bytes and the corresponding total, if available.
 
     At least free memory as HIP reports it, plus what that hides: the total less
     the exact count less HIP's free memory, sampled until it stops rising. An
@@ -177,4 +179,4 @@ def exact_free_memory(device: torch.device | None = None) -> int | None:
             free / (1 << 30),
             hidden / (1 << 30),
         )
-    return free + hidden
+    return free + hidden, total

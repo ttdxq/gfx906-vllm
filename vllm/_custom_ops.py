@@ -1139,7 +1139,6 @@ if hasattr(torch.ops._C, "ggml_mul_mat_vec_a8"):
         fused_silu: bool = False,
         quant_x: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        tokens = X.size(0)
         return torch.empty((tokens * top_k, row), dtype=X.dtype, device=W.device)
 
 
@@ -2767,6 +2766,11 @@ def ggml_moe_a8(
     fused_silu: bool = False,
     quant_x: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """Multiply grouped experts, optionally taking the activations from quant_x.
+
+    For prequantized activations, X can have zero rows. Its dtype and column
+    count describe the original activations without retaining their storage.
+    """
     return torch.ops._C.ggml_moe_a8(
         X,
         W,

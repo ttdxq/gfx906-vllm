@@ -11,17 +11,22 @@ PREFILL_RUNTIME_HEADROOM = 512 * MiB_bytes
 # The measured peak of each admitted forward is used to size the cache.
 _PROFILE_FIXED_BYTES = 512 * MiB_bytes
 _PROFILE_BYTES_PER_TOKEN = 512 * 1024
+_PREFILL_SCORE_TOLERANCE = 0.03
+
+
+def estimate_prefill_probe_bytes(tokens: int) -> int:
+    return _PROFILE_FIXED_BYTES + tokens * _PROFILE_BYTES_PER_TOKEN
 
 
 def prefill_probe_sizes(
     max_num_batched_tokens: int,
-    max_num_seqs: int,
+    decode_batch_tokens: int,
     free_memory: int | None = None,
     *,
     reserved_memory: int = 0,
 ) -> list[int]:
     """Try faster chunks first, with enough slots for a full decode batch."""
-    minimum = min(max_num_batched_tokens, max(max_num_seqs, 256))
+    minimum = min(max_num_batched_tokens, max(decode_batch_tokens, 256))
     candidates = {max_num_batched_tokens, 12288, 8192, 4096, 2048, 768, minimum}
     return [
         tokens
@@ -29,8 +34,7 @@ def prefill_probe_sizes(
         if minimum <= tokens <= max_num_batched_tokens
         and (
             free_memory is None
-            or _PROFILE_FIXED_BYTES + tokens * _PROFILE_BYTES_PER_TOKEN
-            <= free_memory - reserved_memory
+            or estimate_prefill_probe_bytes(tokens) <= free_memory - reserved_memory
         )
     ]
 
@@ -51,3 +55,13 @@ def next_prefill_probe(
         ),
         None,
     )
+
+
+def prefill_trials_disagree(seconds: list[float]) -> bool:
+    return max(seconds) > min(seconds) * (1 + _PREFILL_SCORE_TOLERANCE)
+
+
+def select_prefill_probe(scores: dict[int, float]) -> int:
+    """Prefer a smaller workspace among effectively tied scores."""
+    threshold = (1 - _PREFILL_SCORE_TOLERANCE) * max(scores.values())
+    return min(tokens for tokens, score in scores.items() if score >= threshold)

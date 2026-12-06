@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Target for the temporary workspace of the PyTorch sorting fallback.
+_SORT_WORKSPACE_BYTES = 128 << 20
+
 
 def register_top_k_top_p_warmups() -> None:
     """Register every native accelerator sampling kernel used at runtime."""
@@ -252,6 +255,29 @@ def apply_top_k_top_p_pytorch(
             # Avoid sorting vocab for top-k only case.
             return apply_top_k_only(logits, k)
 
+    num_rows, vocab_size = logits.shape
+    # Budget for radix sort scratch as well as the values and int64 indices.
+    # The scratch is backend-dependent, so this is a sizing estimate.
+    bytes_per_row = max(1, vocab_size * 3 * (logits.element_size() + 8))
+    rows_per_chunk = max(1, _SORT_WORKSPACE_BYTES // bytes_per_row)
+    if num_rows <= rows_per_chunk:
+        return _sort_and_mask_logits(logits, k, p)
+
+    if p is not None:
+        p = p.expand(num_rows)
+    for start in range(0, num_rows, rows_per_chunk):
+        rows = slice(start, start + rows_per_chunk)
+        _sort_and_mask_logits(
+            logits[rows],
+            k[rows] if k is not None else None,
+            p[rows] if p is not None else None,
+        )
+    return logits
+
+
+def _sort_and_mask_logits(
+    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+) -> torch.Tensor:
     logits_sort, logits_idx = logits.sort(dim=-1, descending=False)
 
     if k is not None:

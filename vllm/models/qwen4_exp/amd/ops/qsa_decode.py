@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Eager native submission of the existing single-token QSA kernel chain.
+"""Eager native submission of the existing decode QSA kernel chain.
 
+One to four query rows share a recorded plan per row count, so ordinary
+decode and speculative verification both replay it.
 Enabled by default on gfx906 with FP16 caches; disable with
 VLLM_QWEN4EXP_NATIVE_QSA_DECODE=0.
 Inputs and metadata are rebound on every call; per-stream workspaces retain
-ordinary compiled HIP kernels, without GPU graph capture. The existing top-k
-selection remains unordered, so long-context attention retains its existing
-FP16 reduction-order variability.
+ordinary compiled HIP kernels, without GPU graph capture. Group selection
+and expansion replay in positional order, including native top-k followed
+by cutoff tie resolution on long rows.
 """
 
 import struct
@@ -30,7 +32,8 @@ def qsa_topk(op, logits, next_n, lengths, indices, rows, stride0, stride1, topk)
     op(logits, next_n, lengths, indices, rows, stride0, stride1, topk)
     recorder = _RECORDER.get()
     if recorder is not None:
-        assert next_n == rows == 1
+        # Decode verification scores several query rows, one next_n each.
+        assert next_n == 1
         slots = [recorder.tensor(t) for t in (logits, lengths, indices)]
         assert all(offset == 0 for _, offset in slots)
         recorder.plan.add_topk([slot for slot, _ in slots] + [topk])
@@ -155,6 +158,7 @@ def run_qsa_decode(attn, hidden, positions, qkv, output, gate, main, raw, compre
         (columns + 127) // 128 * 128,
     )
     projected_q, raw_keys = indexer.project(hidden)
+    num_tokens = hidden.shape[0]
     anchors = [
         projected_q,
         raw_keys,
@@ -196,7 +200,7 @@ def run_qsa_decode(attn, hidden, positions, qkv, output, gate, main, raw, compre
         indexer._select(
             q,
             compressed,
-            attn.topk_indices_buffer[:1],
+            attn.topk_indices_buffer[:num_tokens],
             max_seq_len=columns * indexer.compress_ratio,
         )
         attn.impl.forward(
@@ -211,9 +215,11 @@ def run_qsa_decode(attn, hidden, positions, qkv, output, gate, main, raw, compre
     plans = getattr(attn, "_native_decode_plans", None)
     if plans is None:
         attn._native_decode_plans = plans = QSADecodePlans()
-    # The key must use the same capacity as the recorded workspace and grid.
+    # The key must use the same capacity, query rows and decode shape as the
+    # recorded workspace and grid.
     selection_config = (
         columns,
-        compressed.num_prefills == 0 and compressed.decode_query_len == 1,
+        num_tokens,
+        compressed.num_prefills == 0 and compressed.decode_query_len == num_tokens,
     )
     plans.run(anchors, selection_config, body)

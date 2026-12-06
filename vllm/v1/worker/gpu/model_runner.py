@@ -569,6 +569,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.max_num_reqs,
                 self.device,
                 logprobs_mode=self.model_config.logprobs_mode,
+                vocab_size=self.vocab_size,
             )
             self.structured_outputs_worker = StructuredOutputsWorker(
                 max_num_logits=self.max_num_reqs * self.decode_query_len,
@@ -1191,7 +1192,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         start_time = time.perf_counter()
         with freeze_gc_for_cudagraph_capture():
             torch.accelerator.empty_cache()
-            start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
+            start_free_gpu_memory = current_platform.free_device_memory(self.device)
 
             with self.maybe_setup_dummy_loras(self.lora_config):
                 if capture_encoder:
@@ -1235,7 +1236,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Warmup activations stay cached on the capture streams, which
             # nothing allocates from after capture; release them.
             torch.accelerator.empty_cache()
-            end_free_gpu_memory = torch.accelerator.get_memory_info()[0]
+            end_free_gpu_memory = current_platform.free_device_memory(self.device)
 
         if not profile_only:
             # Lock workspace to prevent resizing during execution. A resize after

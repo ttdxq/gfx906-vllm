@@ -17,14 +17,13 @@ from dataclasses import dataclass
 from math import gcd
 
 import torch
-import triton
-import triton.language as tl
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
     _STAGING,
     GGUFMoEStaging,
 )
+from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 
@@ -128,6 +127,7 @@ def _observe_routes(
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = offsets < N
     experts = tl.load(ids + offsets, valid, other=0)
+    valid = valid & (experts >= 0)
     tl.atomic_add(counts + experts, 1.0, valid, sem="relaxed")
     if DECODE:
         hit = tl.load(resident + experts, valid, other=0)
@@ -423,19 +423,22 @@ class GGUFMoEExpertCache:
         return sources
 
     def reserve_extra_memory(
-        self, available_bytes: int, *, capacity_limit: int | None = None
+        self,
+        available_bytes: int,
+        *,
+        free_bytes: int,
+        capacity_limit: int | None = None,
     ) -> int:
         """Grow the shared allocation within measured spare memory at startup."""
         with self.pool.lock:
             if not self.entries or self.pool.max_bytes <= 0:
                 return 0
             current = self.pool.buffer.numel() if self.pool.buffer is not None else 0
-            free, _ = torch.cuda.mem_get_info(self.device)
             target = _cache_growth_target(
                 current,
                 current + self.extra_memory_demand(),
                 available_bytes,
-                free,
+                free_bytes,
                 capacity_limit=capacity_limit,
             )
             if target <= current:
@@ -465,6 +468,15 @@ class GGUFMoEExpertCache:
             entry.counts.numel() * entry.pair_bytes for entry in self.entries.values()
         )
         return max(0, weights - current)
+
+    def restore_pool(self, buffer: torch.Tensor, limit: int) -> None:
+        """End a decode loan before prefill reuses the shared staging buffer."""
+        with self.pool.lock:
+            self.pool.buffer = buffer
+            self.pool.max_bytes = limit
+            self.pool.generation += 1
+            self.ready = False
+            self._pending_refresh.clear()
 
     def sample_routes(self) -> tuple[list[list[float]], list[int]]:
         entries = list(self.entries.values())

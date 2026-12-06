@@ -278,6 +278,118 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
     assert attn._native_decode_plans.replays == 8 - builds
 
 
+@pytest.mark.parametrize("token_topk", [32, 2048])
+@torch.inference_mode()
+def test_native_qsa_two_token_decode_matches_generic_path(
+    tmp_path, dist_init, monkeypatch, token_topk
+):
+    """Speculative verification replays a recorded two-row chain over fresh
+    inputs and keeps the generic path's outputs and cache updates."""
+    from vllm.forward_context import set_forward_context
+
+    torch.manual_seed(4047)
+    attn, vllm_config = _attention(tmp_path, False, token_topk, 32)
+    generic, _ = _attention(tmp_path, False, token_topk, 32)
+    generic.load_state_dict(attn.state_dict())
+    generic.kv_cache.copy_(attn.kv_cache)
+    generic.indexer.raw_key_cache.kv_cache.copy_(attn.indexer.raw_key_cache.kv_cache)
+    generic.indexer.compressed_key_cache.kv_cache.copy_(
+        attn.indexer.compressed_key_cache.kv_cache
+    )
+    steps = 8
+    for step in range(steps):
+        first = 31 + 2 * step
+        pos = torch.tensor([first, first + 1], device="cuda")
+        mapping = torch.zeros(2, device="cuda", dtype=torch.int32)
+        table = torch.arange(attn.kv_cache.shape[0], device="cuda", dtype=torch.int32)[
+            None
+        ]
+        lengths = torch.tensor([first + 2], device="cuda", dtype=torch.int32)
+        decode = dict(
+            num_actual_tokens=2,
+            num_decodes=1,
+            num_decode_tokens=2,
+            num_prefills=0,
+            num_prefill_tokens=0,
+            max_query_len=2,
+            decode_query_len=2,
+            max_seq_len=first + 2,
+            storage_block_size=4,
+            compress_ratio=4,
+        )
+        raw = QSAIndexerMetadata(
+            slot_mapping=torch.tensor([4 + first % 4, 4 + (first + 1) % 4], device="cuda"),
+            common_slot_mapping=pos.clone(),
+            block_table=torch.tensor([[1]], device="cuda", dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 2], device="cuda", dtype=torch.int32),
+            logical_positions=pos,
+            token_to_req=mapping,
+            seq_lens=lengths,
+            visible_blocks=torch.tensor([(first + 2) // 4], device="cuda"),
+            k_work_metadata=torch.empty((0, 2), device="cuda", dtype=torch.int32),
+            **decode,
+        )
+        compressed = QSAIndexerMetadata(
+            slot_mapping=torch.tensor(
+                [p // 4 if p % 4 == 3 else -1 for p in (first, first + 1)], device="cuda"
+            ),
+            k_work_metadata=torch.tensor([[0, 0]], device="cuda", dtype=torch.int32),
+            common_slot_mapping=pos.clone(),
+            block_table=table,
+            token_to_req=mapping,
+            logical_positions=pos,
+            seq_lens=lengths,
+            query_start_loc=raw.query_start_loc,
+            visible_blocks=raw.visible_blocks,
+            **decode,
+        )
+        main = Qwen4ExpQSAMetadata(
+            slot_mapping=pos,
+            block_table=table,
+            num_actual_tokens=2,
+            max_query_len=2,
+        )
+        metadata = {
+            attn.layer_name: main,
+            attn.indexer.raw_key_cache.prefix: raw,
+            attn.indexer.compressed_key_cache.prefix: compressed,
+        }
+        hidden = torch.randn(2, 640, device="cuda", dtype=torch.float16)
+        qkv = torch.randn(2, 2 * 13 * 256, device="cuda", dtype=torch.float16)
+        outputs = []
+        for layer, native in ((attn, "1"), (generic, "0")):
+            monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_QSA_DECODE", native)
+            output = torch.full(
+                (2, 12, 256), float("nan"), device="cuda", dtype=torch.float16
+            )
+            gate = torch.empty_like(output)
+            with set_forward_context(metadata, vllm_config, num_tokens=2):
+                layer._run_qsa(
+                    hidden, pos, None, None, None, output, qkv=qkv, gate=gate
+                )
+            outputs.append((output, gate))
+        for actual, wanted in zip(outputs[0], outputs[1]):
+            torch.testing.assert_close(actual, wanted, rtol=2e-3, atol=2e-3)
+    for actual, wanted in (
+        (attn.kv_cache, generic.kv_cache),
+        (attn.indexer.raw_key_cache.kv_cache, generic.indexer.raw_key_cache.kv_cache),
+        (
+            attn.indexer.compressed_key_cache.kv_cache,
+            generic.indexer.compressed_key_cache.kv_cache,
+        ),
+    ):
+        torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+    torch.testing.assert_close(
+        attn.topk_indices_buffer[:2].sort(dim=1).values.int(),
+        generic.topk_indices_buffer[:2].sort(dim=1).values.int(),
+        rtol=0,
+        atol=0,
+    )
+    # Every step allocates fresh inputs; only the recording should build.
+    assert attn._native_decode_plans.builds == 1
+    assert attn._native_decode_plans.replays == steps - 1
+
+
 @torch.inference_mode()
 def test_eager_qsa_forward_preserves_compiled_boundary(tmp_path, dist_init):
     """Eager profile calls and Dynamo graphs use their intended QSA entry."""

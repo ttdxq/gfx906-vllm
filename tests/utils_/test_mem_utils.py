@@ -6,6 +6,7 @@ import pytest
 import torch
 from vllm_test_utils.monitor import monitor
 
+from vllm.platforms.interface import Platform
 from vllm.utils.mem_utils import (
     MemorySnapshot,
     device_memory_info,
@@ -146,6 +147,9 @@ def test_memory_snapshot_integrated_gpu_accounting(
         )
         mock_platform.is_integrated_gpu.return_value = True
         mock_platform.is_cuda.return_value = is_cuda
+        mock_platform.get_device_memory_info.side_effect = (
+            Platform.get_device_memory_info
+        )
         mock_accelerator.memory_stats.return_value = {
             "allocated_bytes.all.peak": 0,
         }
@@ -188,6 +192,9 @@ def test_memory_snapshot_uses_cuda_on_discrete_gpu(is_cuda: bool, is_wsl: bool):
         )
         mock_platform.is_integrated_gpu.return_value = False
         mock_platform.is_cuda.return_value = is_cuda
+        mock_platform.get_device_memory_info.side_effect = (
+            Platform.get_device_memory_info
+        )
         mock_accelerator.memory_stats.return_value = {
             "allocated_bytes.all.peak": 0,
         }

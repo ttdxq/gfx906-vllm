@@ -1649,12 +1649,20 @@ def test_chunked_prompt_logprobs_match_unchunked(
     logits = logits.float() / vocab_size
     prompt_token_ids = torch.randint(vocab_size, (num_tokens,), device=device)
 
+    projected_rows = []
+
+    def project(hidden_states):
+        projected_rows.append(len(hidden_states))
+        return hidden_states
+
     token_ids, logprobs, ranks = compute_prompt_logprobs_with_chunking(
         prompt_token_ids,
         logits,
-        lambda hidden_states: hidden_states,
+        project,
         num_prompt_logprobs,
+        chunk_size=CHUNK_SIZE - 1,
     )
+    assert projected_rows == [CHUNK_SIZE - 1] * 2 + [5]
 
     num_logprobs = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
     expected = compute_topk_scores(logits, num_logprobs, prompt_token_ids)

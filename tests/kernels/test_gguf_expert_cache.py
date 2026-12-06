@@ -65,17 +65,21 @@ def test_flash_gguf_default_policy_uses_text_config(tmp_path, variant):
 
 
 @pytest.mark.parametrize("top_k", [2, 10])
-@pytest.mark.parametrize("num_tokens", [1, 2, 3, 5])
+@pytest.mark.parametrize(
+    "num_tokens,experts", [(1, 16), (2, 16), (3, 16), (5, 16), (12, 96)]
+)
 @pytest.mark.parametrize("cache_env", [None, "1"])
 @torch.inference_mode()
-def test_cached_fused_moe_matches_original(monkeypatch, top_k, num_tokens, cache_env):
+def test_cached_fused_moe_matches_original(
+    monkeypatch, top_k, num_tokens, experts, cache_env
+):
     from vllm.model_executor.layers.quantization import gguf as gg
     from vllm.model_executor.layers.quantization import gguf_moe_expert_cache as ec
     from vllm.model_executor.layers.quantization import gguf_moe_staging as gs
 
     device = torch.device("cuda", torch.cuda.current_device())
     module = torch.nn.Module()
-    for name, shape in [("w1", (16, 512, 256)), ("w2", (16, 256, 256))]:
+    for name, shape in [("w1", (experts, 512, 256)), ("w2", (experts, 256, 256))]:
         packed = gguf.quantize(
             (torch.randn(shape) * 0.01).numpy(), gguf.GGMLQuantizationType.Q8_0
         )
@@ -88,13 +92,23 @@ def test_cached_fused_moe_matches_original(monkeypatch, top_k, num_tokens, cache
     cache = GGUFMoEExpertCache(device, pool)
     monkeypatch.setitem(gs._STAGING, device, pool)
     monkeypatch.setitem(ec._CACHES, device, cache)
-    prompt = torch.randint(16, (32, top_k), device=device, dtype=torch.int32)
+    prompt = torch.randint(experts, (32, top_k), device=device, dtype=torch.int32)
     x = torch.randn(num_tokens, 256, device=device, dtype=torch.float16)
     routes = prompt[:num_tokens]
     weights = torch.softmax(torch.randn(num_tokens, top_k, device=device), dim=-1)
     args = (x, module.w1, module.w2, weights, routes, 8, 8, "silu", True, True)
     monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE", "0")
-    expected = gg.fused_moe_gguf(*args, expert_cache_default=True).clone()
+    cache_supported = False
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        cache_supported = on_gfx906()
+    sparse = 4 * num_tokens * top_k <= experts
+    with monkeypatch.context() as reference:
+        if sparse and cache_supported:
+            # Compare the same MMVQ arithmetic with and without resident pointers.
+            reference.setattr(gg, "_gguf_moe_mmq_min_tokens", lambda: num_tokens + 1)
+        expected = gg.fused_moe_gguf(*args, expert_cache_default=True).clone()
     assert cache.steps == 0
     if cache_env is None:
         monkeypatch.delenv("VLLM_GGUF_MOE_EXPERT_CACHE", raising=False)
@@ -108,12 +122,7 @@ def test_cached_fused_moe_matches_original(monkeypatch, top_k, num_tokens, cache
             expert_cache_decode_tokens=num_tokens,
         )
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    cache_supported = False
-    if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx906
-
-        cache_supported = on_gfx906()
-    assert cache.steps == (3 if cache_supported and num_tokens < 5 else 0)
+    assert cache.steps == (3 if cache_supported and (num_tokens < 5 or sparse) else 0)
 
 
 @pytest.mark.parametrize("interval", [1, 4])
@@ -209,6 +218,29 @@ def test_expert_cache_retains_refreshes_and_rebuilds(monkeypatch, interval):
         pytest.raises(RuntimeError, match="one eager model stream"),
     ):
         cache.observe(layers[0].w1, layers[0].w2, routes)
+
+
+@torch.inference_mode()
+def test_padding_routes_survive_compact_staging_without_counting_as_experts():
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    w1 = torch.arange(8, dtype=torch.uint8, device=device).view(8, 1, 1)
+    w2 = w1.clone()
+    pool = GGUFMoEStaging(device, 2**20)
+    cache = GGUFMoEExpertCache(device, pool)
+    routes = torch.tensor([[3, -1], [-1, 0]], dtype=torch.int32, device=device)
+    cache.observe(w1, w2, routes, is_decode=False)
+    (entry,) = cache.entries.values()
+    torch.testing.assert_close(
+        entry.counts,
+        torch.tensor([1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], device=device),
+    )
+
+    with pool.lease(routes, 8, compact=True):
+        staged = pool.stage(w1, True)
+        remapped = pool.remap_topk_ids(routes)
+        torch.testing.assert_close(remapped >= 0, routes >= 0)
+        valid = routes >= 0
+        torch.testing.assert_close(staged[remapped[valid]], w1[routes[valid]])
 
 
 @torch.inference_mode()

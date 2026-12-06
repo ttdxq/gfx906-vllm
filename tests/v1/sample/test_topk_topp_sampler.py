@@ -9,6 +9,7 @@ from torch import Generator
 from tests.utils import large_gpu_mark
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import HAS_TRITON
+from vllm.v1.sample.ops import topk_topp_sampler
 from vllm.v1.sample.ops.topk_topp_sampler import (
     apply_top_k_top_p,
     apply_top_k_top_p_cpu,
@@ -80,6 +81,33 @@ def test_topk_impl_equivalence():
     result2 = apply_top_k_top_p_pytorch(logits=logits.clone(), k=k, p=no_op_top_p)
 
     assert torch.allclose(result1, result2)
+
+
+@pytest.mark.parametrize("mode", ["topk", "topp", "both", "broadcast_p"])
+def test_pytorch_sort_chunking(monkeypatch, mode):
+    generator = Generator(device=DEVICE_TYPE).manual_seed(42)
+    # Include ties, masked logits and a strided view of a large vocabulary.
+    storage = torch.randint(
+        -8, 9, (7, 16384), device=DEVICE_TYPE, generator=generator
+    ).float()
+    logits = storage[:, ::2]
+    logits[:, 2::16] = -torch.inf
+    vocab_size = logits.shape[1]
+    k = None
+    if mode in ("topk", "both", "broadcast_p"):
+        k = torch.tensor([1, 17, vocab_size, 11, 20, 5, 3], device=DEVICE_TYPE)
+    p = None
+    if mode == "broadcast_p":
+        p = torch.tensor([0.8], device=DEVICE_TYPE)
+    elif mode != "topk":
+        p = torch.tensor([0.2, 0.7, 1.0, 0.9, 0.6, 0.5, 0.1], device=DEVICE_TYPE)
+
+    expected = apply_top_k_top_p_pytorch(logits.clone(), k, p)
+    monkeypatch.setattr(topk_topp_sampler, "_SORT_WORKSPACE_BYTES", 108 * vocab_size)
+    result = apply_top_k_top_p_pytorch(logits, k, p)
+
+    assert result is logits
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(

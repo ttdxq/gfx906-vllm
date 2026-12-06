@@ -295,6 +295,52 @@ def test_native_gguf_moe_decode_preserves_expert_order_and_graph(
             torch.testing.assert_close(observed, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("qtype", [12, 21])  # Q4_K and IQ3_S
+@torch.inference_mode()
+def test_gguf_moe_vec_zeros_padding_on_graph_replay(monkeypatch, qtype):
+    monkeypatch.setenv("VLLM_GGUF_MOE_IQ3_S_LUT", "1")
+    tokens, top_k, experts, cols, rows = 3, 2, 4, 256, 67
+    w = _packed_moe_test_weights(qtype, experts, rows, cols)
+    ptrs = torch.arange(experts, device="cuda") * w.stride(0) + w.data_ptr()
+    x = torch.linspace(-0.05, 0.05, tokens * top_k * cols, device="cuda")
+    quant_x = ops.ggml_quantize_row_q8_1(x.view(tokens * top_k, cols))
+    valid = torch.tensor([[0, 3], [1, 2], [3, 1]], device="cuda", dtype=torch.int32)
+    ids = valid.clone()
+    weights = torch.full_like(ids, 0.5, dtype=torch.float32)
+    dtype = torch.float32
+
+    def weighted(routes, gains):
+        return ops.ggml_moe_q8_vec_weighted_sum(
+            quant_x, w, routes, gains, top_k, qtype, rows, tokens, cols, dtype
+        )
+
+    def forward():
+        routed = ids.view(-1, 1)
+        return (
+            ops.ggml_moe_q8_vec(
+                quant_x, w, routed, 1, qtype, rows, tokens * top_k, cols, dtype
+            ),
+            torch.ops._C.ggml_moe_q8_vec_indirect(
+                quant_x, ptrs, routed, qtype, rows, tokens * top_k, cols, dtype
+            ),
+            weighted(ids, weights),
+        )
+
+    unpadded = forward()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = forward()
+    for mask in ([[True, True], [False, True], [False, False]], [[False] * 2] * 3):
+        padding = torch.tensor(mask, device="cuda")
+        ids.copy_(valid.masked_fill(padding, -1))
+        expected_weighted = weighted(valid, weights.masked_fill(padding, 0))
+        graph.replay()
+        for result, reference in zip(actual[:2], unpadded[:2]):
+            expected = reference.masked_fill(padding.view(-1, 1), 0)
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual[2], expected_weighted, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("qtype", [6, 8, 12, 13, 14, 17, 23])
 @pytest.mark.parametrize("with_gate", [False, True])
 @pytest.mark.parametrize("native_activation", [False, True])
@@ -576,14 +622,20 @@ def test_grouped_moe_prefill_reuses_quantized_input(
     )
     original_quant_x = quant_x.clone()
     ignored_input = torch.full_like(x, float("nan"))
+    empty_input = x.new_empty((0, cols))
+
+    ignored = ops.ggml_moe_a8(
+        ignored_input,
+        *args,
+        block_size=block_size,
+        fused_silu=fused_silu,
+        quant_x=quant_x,
+    )
+    torch.testing.assert_close(ignored, expected, atol=0, rtol=0)
 
     def run():
         return ops.ggml_moe_a8(
-            ignored_input,
-            *args,
-            block_size=block_size,
-            fused_silu=fused_silu,
-            quant_x=quant_x,
+            empty_input, *args, block_size=block_size, quant_x=quant_x
         )
 
     torch.testing.assert_close(run(), expected, atol=0, rtol=0)
@@ -595,10 +647,9 @@ def test_grouped_moe_prefill_reuses_quantized_input(
     assert torch.equal(quant_x, original_quant_x)
     torch.library.opcheck(
         torch.ops._C.ggml_moe_a8.default,
-        (ignored_input, *args),
+        (empty_input, *args),
         kwargs={
             "block_size": block_size,
-            "fused_silu": fused_silu,
             "quant_x": quant_x,
         },
         test_utils=("test_faketensor",),
@@ -653,6 +704,8 @@ def test_grouped_moe_prefill_fake_kernels_follow_gguf_capability(dtype):
         (x, weight, *aligned, 2, 129, 1, 3),
         test_utils=("test_faketensor",),
     )
+    with pytest.raises(RuntimeError, match="one row per token without quant_x"):
+        ops.ggml_moe_a8(x[:0], weight, *aligned, 2, 129, 1, 3)
 
 
 @pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES[:5])
@@ -1704,6 +1757,41 @@ def test_mixed_format_candidates_preserve_sharded_stride_and_graph(monkeypatch, 
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@torch.inference_mode()
+def test_grouped_planar_shards_use_the_output_stride(dtype):
+    """A same-type planar group narrower than the layer must stride output rows by
+    the whole output width; q/k as Q4_K followed by v as Q6_K is the common case."""
+    if "gfx906" not in getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""):
+        pytest.skip("gfx906 planar routing")
+    q4_k, q6_k = gguf.GGMLQuantizationType.Q4_K, gguf.GGMLQuantizationType.Q6_K
+    cols = 512
+    # (q, k, v): q and k form one group; the second order keeps every group alone.
+    for layout in (((q4_k, 64), (q4_k, 32), (q6_k, 32)), ((q4_k, 64), (q6_k, 32), (q4_k, 32))):
+        data = [_quantized_test_rows(t, rows, cols) for t, rows in layout]
+        types = [t for t, _ in layout]
+        weights = []
+        for d, (t, _) in zip(data, layout):
+            raw = torch.tensor(d, device="cuda")
+            packed = torch.ops._C.ggml_planar_pack(raw, int(t), d.shape[0], cols)
+            _TEST_WEIGHT_STORAGE.extend([raw, packed])
+            weights.append(packed)
+        rows = sum(d.shape[0] for d in data)
+        x = torch.randn((4, cols), device="cuda", dtype=dtype) * 0.1
+        q = ops.ggml_quantize_row_q8_1(x)
+        expected = torch.cat(
+            [_quantized_dot_reference(d, t, q, cols) for d, t in zip(data, types)],
+            dim=1,
+        )
+        atol, rtol = (0.001, 2e-4) if dtype == torch.float32 else (0.02, 0.01)
+        for batch in (1, 2, 3, 4):
+            # Poisoned output: a wrong stride leaves part of a row unwritten.
+            y = torch.full((batch, rows), float("nan"), device="cuda", dtype=dtype)
+            ops.ggml_mul_mat_vec_q8_sharded_out(weights, q[:batch], y, types, cols)
+            torch.testing.assert_close(y.cpu().double(), expected[:batch], atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @torch.inference_mode()
 def test_shared_activation_preserves_all_formats_and_graph(monkeypatch, dtype):
@@ -1874,9 +1962,10 @@ def test_q8_1_weight_type_is_rejected():
     # Q2_0 ships the dequant and MoE vec kernels only; the other native
     # formats cover MMVQ, MMQ and dequant alike.
     vec_only = {gguf.GGMLQuantizationType.Q2_0}
-    assert set(_NATIVE_WEIGHT_TYPES) | vec_only == gguf_layer.MMVQ_QUANT_TYPES
+    assert set(_NATIVE_WEIGHT_TYPES) == gguf_layer.MMVQ_QUANT_TYPES
     assert set(_NATIVE_WEIGHT_TYPES) == gguf_layer.MMQ_QUANT_TYPES
     assert set(_NATIVE_WEIGHT_TYPES) | vec_only == gguf_layer.DEQUANT_TYPES
+    assert set(_NATIVE_WEIGHT_TYPES) | vec_only == gguf_layer.MOE_MMVQ_QUANT_TYPES
     assert qtype not in gguf_layer.MMVQ_QUANT_TYPES
     assert qtype not in gguf_layer.MMQ_QUANT_TYPES
     assert qtype not in gguf_layer.DEQUANT_TYPES

@@ -55,6 +55,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor, xxhash, xxhash_cbor
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block,
@@ -113,6 +114,30 @@ from vllm.v1.metrics.stats import CachingMetrics, PrefixCacheStats
 from vllm.v1.request import Request
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_backed_block_floor_retains_unpinned_readable_blocks():
+    pool = BlockPool(8, enable_caching=False, hash_block_size=16)
+    first, second, last = pool.get_new_blocks(3)
+    assert pool.backed_block_floor() == last.block_id + 1
+
+    pool.unpin_blocks([last], lambda block: None)
+    pool.free_blocks([second])
+    assert pool.backed_block_floor() == last.block_id + 1
+
+    pool.free_blocks([first])
+    assert pool.reset_prefix_cache()
+    assert pool.backed_block_floor() == 1
+
+
+def test_prefix_reset_restores_low_address_allocation():
+    pool = BlockPool(9, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(8)
+    pool.free_blocks(reversed(blocks[1:]))
+    assert not pool.reset_prefix_cache()
+    pool.free_blocks(blocks[:1])
+    assert pool.reset_prefix_cache()
+    assert [block.block_id for block in pool.get_new_blocks(8)] == list(range(1, 9))
 
 
 def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():

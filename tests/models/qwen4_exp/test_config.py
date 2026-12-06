@@ -183,27 +183,38 @@ def test_gguf_mtp_adapter_maps_standalone_checkpoint() -> None:
     name_map = Qwen4ExpMTPGGUFAdapter.build_name_map_for_text_config(text_config)
 
     assert name_map["blk.48.nextn.eh_proj.weight"] == "mtp.eh_proj.weight"
-    assert (
-        name_map["blk.48.nextn.enorm.weight"]
-        == "mtp.pre_fc_norm_embedding.weight"
-    )
-    assert (
-        name_map["blk.48.nextn.hnorm.weight"]
-        == "mtp.pre_fc_norm_hidden.weight"
-    )
+    assert name_map["blk.48.nextn.enorm.weight"] == "mtp.pre_fc_norm_embedding.weight"
+    assert name_map["blk.48.nextn.hnorm.weight"] == "mtp.pre_fc_norm_hidden.weight"
     assert (
         name_map["blk.48.nextn.hc_head_down.weight"]
         == "mtp.hyper_connection_mixer.input_mix_weight_down.weight"
     )
-    assert (
-        name_map["blk.48.attn_q.weight"]
-        == "mtp.layers.0.self_attn.q_proj.weight"
-    )
+    assert name_map["blk.48.attn_q.weight"] == "mtp.layers.0.self_attn.q_proj.weight"
     assert (
         name_map["blk.48.ffn_gate_exps.weight"]
         == "mtp.layers.0.mlp.experts.0.gate_proj.weight"
     )
     assert "blk.49.nextn.eh_proj.weight" not in name_map
+
+
+def test_gguf_mtp_adapter_preserves_input_norm_gain(tmp_path) -> None:
+    from vllm.model_executor.model_loader.gguf_adapters import (
+        Qwen4ExpMTPGGUFAdapter,
+    )
+
+    _text_config(architectures=["Qwen4ExpForCausalLM"]).save_pretrained(tmp_path)
+    model_config = ModelConfig(model=str(tmp_path), dtype="half", max_model_len=4096)
+    adapter = Qwen4ExpMTPGGUFAdapter()
+    name_map = adapter.build_name_map(model_config)
+    gains = {
+        name_map["blk.2.nextn.enorm.weight"]: torch.tensor([-0.25, 1.5]).repeat(8),
+        name_map["blk.2.nextn.hnorm.weight"]: torch.tensor([0.5, 1.25]).repeat(16),
+    }
+
+    restored = dict(adapter.transform_weights(iter(gains.items()), model_config))
+
+    for name, gain in gains.items():
+        torch.testing.assert_close(restored[name] + 1, gain, rtol=0, atol=0)
 
 
 def test_moe_sp_rejects_pipeline_parallel() -> None:
@@ -254,11 +265,12 @@ def test_qwen4_exp_mtp_returns_sample_and_multi_streams(
 
         model.pre_fc_norm_embedding = NormStub(model.hidden_size)
         model.pre_fc_norm_hidden = NormStub(model.hc_count * model.hidden_size)
+        model.fc_embedding = torch.nn.Identity()
+        model.fc_hidden = torch.nn.Identity()
     else:
         model.pre_fc_norm_embedding = torch.nn.Identity()
         model.pre_fc_norm_hidden = torch.nn.Identity()
-    model.fc_embedding = torch.nn.Identity()
-    model.fc_hidden = torch.nn.Identity()
+        model.eh_proj = lambda x: (x[..., model.hidden_size :], None)
 
     def decoder(**kwargs):
         """Check that the embedding residual shares the hidden state's token slice."""
@@ -353,7 +365,9 @@ def test_qwen4_exp_mtp_remaps_quark_layer_names(backend: str) -> None:
         "layer_quant_config": {"mtp.layers.0.self_attn.q_proj": {}},
     }
     vllm_config = SimpleNamespace(
-        speculative_config=SimpleNamespace(draft_model_config=object())
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(quantization=None)
+        )
     )
     with (
         patch.object(

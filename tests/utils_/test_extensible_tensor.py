@@ -230,6 +230,37 @@ def test_release_physical_keeps_addresses() -> None:
         et.free()
 
 
+@create_new_process_for_each_test("spawn")
+def test_trim_preserves_shared_granules_and_releases_unused_chunks() -> None:
+    _skip_unless_vmm()
+    probe = ExtensibleTensor(max_num_bytes=1, device="cuda")
+    granule = probe.granularity
+    probe.free()
+    capacity = 3 * granule // 2
+    tensor = ExtensibleTensor(2 * capacity, device="cuda", num_segments=2)
+    try:
+        keep = granule // 4
+        tensor.resize_segments_([granule, keep], zero_new=True)
+        prefixes = [tensor.segment_view(i)[:keep] for i in range(2)]
+        for i, prefix in enumerate(prefixes, 17):
+            prefix.fill_(i)
+        tensor.resize_per_segment_(capacity, zero_new=True)
+        assert tensor.physical_bytes == 3 * granule
+
+        tensor.trim_segments_([keep, keep])
+        assert tensor.physical_bytes == 2 * granule
+        assert tensor.num_bytes == 2 * keep
+        tensor.resize_per_segment_(capacity, zero_new=True)
+        assert tensor.physical_bytes == 3 * granule
+        for segment, prefix in enumerate(prefixes):
+            view = tensor.segment_view(segment)
+            assert view.data_ptr() == prefix.data_ptr()
+            assert prefix.eq(17 + segment).all()
+            assert view[keep:].eq(0).all()
+    finally:
+        tensor.free()
+
+
 @pytest.mark.skipif(torch.version.hip is not None, reason="CUDA driver export")
 @pytest.mark.parametrize("posix_fd_importer", [False, True])
 @create_new_process_for_each_test("spawn")
@@ -278,16 +309,19 @@ def test_only_posix_fd_importers_get_a_posix_fd(posix_fd_importer: bool) -> None
 
 
 class _FailingDriver:
-    """Delegates to the real driver, recording access grants and failing the
-    n-th physical allocation with an error `_map_chunk_at` does not retry."""
+    """Delegates to the real driver with one injected allocation/access error."""
 
     class Failure(Exception):
         pass
 
-    def __init__(self, driver, fail_on_create: int) -> None:
+    def __init__(
+        self, driver, *, fail_on_create: int = 0, fail_on_access: int = 0
+    ) -> None:
         self._driver = driver
         self._fail_on_create = fail_on_create
+        self._fail_on_access = fail_on_access
         self.creates = 0
+        self.access_attempts = 0
         self.access_grants: list[tuple[int, int]] = []
 
     def __getattr__(self, name):
@@ -300,8 +334,11 @@ class _FailingDriver:
         return self._driver.create(size, device_index, export_handle_types)
 
     def set_access(self, ptr: int, size: int, device_index: int) -> None:
-        self.access_grants.append((ptr, size))
+        self.access_attempts += 1
+        if self.access_attempts == self._fail_on_access:
+            raise self.Failure("simulated access grant failure")
         self._driver.set_access(ptr, size, device_index)
+        self.access_grants.append((ptr, size))
 
 
 @create_new_process_for_each_test("spawn")
@@ -336,6 +373,37 @@ def test_failed_commit_leaves_no_inaccessible_granules() -> None:
         torch.accelerator.synchronize()
     finally:
         et.free()
+
+
+@create_new_process_for_each_test("spawn")
+def test_failed_access_grant_releases_only_the_new_chunk() -> None:
+    _skip_unless_vmm()
+    probe = ExtensibleTensor(max_num_bytes=1, device="cuda")
+    granularity = probe.granularity
+    probe.free()
+    tensor = ExtensibleTensor(max_num_bytes=2 * granularity, device="cuda")
+    try:
+        tensor.resize_segments_([granularity], zero_new=True)
+        prefix = tensor.full_view()[:granularity]
+        prefix.fill_(17)
+        torch.accelerator.synchronize()
+        tensor._buffer._driver = _FailingDriver(
+            tensor._buffer._driver, fail_on_access=1
+        )
+
+        with pytest.raises(_FailingDriver.Failure, match="access grant failure"):
+            tensor.resize_segments_([2 * granularity], zero_new=True)
+        assert tensor.num_physical_chunks == 1
+        assert tensor.physical_bytes == granularity
+        assert tensor.num_bytes == granularity
+        assert prefix.eq(17).all()
+
+        tensor.resize_segments_([2 * granularity], zero_new=True)
+        assert tensor.num_physical_chunks == 2
+        assert prefix.eq(17).all()
+        assert tensor.full_view()[granularity:].eq(0).all()
+    finally:
+        tensor.free()
 
 
 @create_new_process_for_each_test("spawn")

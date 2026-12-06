@@ -3662,7 +3662,8 @@ def _model_output(scheduler, output, sampled):
     )
 
 
-def test_spec_decode_padding_first_decode_step():
+@pytest.mark.parametrize("prefill_threshold", [0, 2])
+def test_spec_decode_padding_first_decode_step(prefill_threshold):
     """A request taking its first decode step (whole prompt already computed via
     a prefix-cache hit) is padded with placeholder (-1) spec tokens so it enters
     the worker with the same 1 + num_spec_tokens shape as the other speculative
@@ -3673,6 +3674,7 @@ def test_spec_decode_padding_first_decode_step():
         num_speculative_tokens=num_spec,
         enable_prefix_caching=True,
         block_size=16,
+        long_prefill_token_threshold=prefill_threshold,
     )
     # Two identical 33-token prompts: 2 full blocks (32 tokens) get cached, so a
     # second identical request hits num_computed == num_prompt_tokens - 1.
@@ -10012,7 +10014,7 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
 
 
 @pytest.mark.parametrize(
-    ("capacity", "max_seqs", "free_mib", "expected"),
+    ("capacity", "decode_batch_tokens", "free_mib", "expected"),
     [
         (16384, 1, 6656, [12288, 8192, 4096, 2048, 768, 256]),
         (16384, 1, 4608, [8192, 4096, 2048, 768, 256]),
@@ -10023,12 +10025,16 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
         (4096, 32, 2559, [2048, 768, 256]),
         (4096, 32, 895, [256]),
         (4096, 1024, 2560, [4096, 2048, 1024]),
+        (4096, 256 * 3, 2560, [4096, 2048, 768]),
         (192, 1, 1024, [192]),
         (4096, 32, 639, []),
     ],
 )
-def test_prefill_probe_sizes(capacity, max_seqs, free_mib, expected):
-    assert prefill_probe_sizes(capacity, max_seqs, free_mib * MiB_bytes) == expected
+def test_prefill_probe_sizes(capacity, decode_batch_tokens, free_mib, expected):
+    assert (
+        prefill_probe_sizes(capacity, decode_batch_tokens, free_mib * MiB_bytes)
+        == expected
+    )
 
 
 @pytest.mark.parametrize(

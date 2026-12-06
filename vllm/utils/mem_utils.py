@@ -163,7 +163,9 @@ class MemorySnapshot:
         self.torch_peak = stats.get("allocated_bytes.all.peak", 0)
         self.torch_allocated = stats.get("allocated_bytes.all.current", 0)
 
-        self.free_memory, self.total_memory = device_memory_info(device)
+        self.free_memory, self.total_memory = current_platform.get_device_memory_info(
+            device
+        )
 
         self.cuda_memory = self.total_memory - self.free_memory
 
@@ -235,7 +237,7 @@ class MemoryProfilingResult:
             f"{format_gib(self.non_kv_cache_memory)}GiB; "
             f"torch peak memory increase: "
             f"{format_gib(self.torch_peak_increase)}GiB; "
-            f"total consumed (from mem_get_info): "
+            f"total consumed (from device memory): "
             f"{format_gib(self.total_consumed)}GiB; "
             f"weights memory: {format_gib(self.weights_memory)}GiB."
         )

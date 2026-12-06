@@ -465,12 +465,12 @@ def _prepare_prefill_inputs_kernel(
 
     query_start = tl.load(query_start_loc_ptr + req_idx)
     query_end = tl.load(query_start_loc_ptr + req_idx + 1)
-    query_len = query_end - query_start
+    scheduled_len = query_end - query_start
     seq_len = tl.load(seq_lens_ptr + req_idx)
 
     # Get the true query length and next token after accounting for rejected tokens.
     num_rejected = tl.load(num_rejected_ptr + req_idx)
-    query_len -= num_rejected
+    query_len = scheduled_len - num_rejected
 
     num_sampled = tl.load(num_sampled_ptr + req_idx)
     if num_sampled > 0:
@@ -480,23 +480,20 @@ def _prepare_prefill_inputs_kernel(
         # Get the next prefill token.
         next_token = tl.load(next_prefill_tokens_ptr + req_state_idx)
 
-    # Shift target_input_ids by one.
-    for i in range(1, query_len, BLOCK_SIZE):
+    # The draft still processes the scheduled rows with the target metadata.
+    # Give rejected rows the sampled token and their original positions.
+    for i in range(0, scheduled_len, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
-        mask = block < query_len
-        input_ids = tl.load(target_input_ids_ptr + query_start + block, mask=mask)
-        tl.store(draft_input_ids_ptr + query_start + block - 1, input_ids, mask=mask)
+        mask = block < scheduled_len
+        shift = block + 1 < query_len
+        input_ids = tl.load(target_input_ids_ptr + query_start + block + 1, mask=shift)
+        ids = tl.where(shift, input_ids, next_token)
+        tl.store(draft_input_ids_ptr + query_start + block, ids, mask=mask)
+        target_pos = tl.load(target_positions_ptr + query_start + block, mask=mask)
+        tl.store(draft_positions_ptr + query_start + block, target_pos, mask=mask)
 
     last_token_index = query_start + query_len - 1
     tl.store(last_token_indices_ptr + req_idx, last_token_index)
-    tl.store(draft_input_ids_ptr + last_token_index, next_token)
-
-    # Copy positions.
-    for i in range(0, query_len, BLOCK_SIZE):
-        block = i + tl.arange(0, BLOCK_SIZE)
-        mask = block < query_len
-        target_pos = tl.load(target_positions_ptr + query_start + block, mask=mask)
-        tl.store(draft_positions_ptr + query_start + block, target_pos, mask=mask)
 
     # Copy query start locations.
     tl.store(draft_query_start_loc_ptr + req_idx, query_start)

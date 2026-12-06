@@ -1349,13 +1349,18 @@ class Platform:
         raise NotImplementedError
 
     @classmethod
-    def free_device_memory(cls, device: torch.device | None = None) -> int:
-        """Free bytes on device (None: the current one) to size memory from.
-        Platforms whose reported free memory is too low override this.
-        """
+    def get_device_memory_info(
+        cls, device: torch.device | None = None
+    ) -> tuple[int, int]:
+        """Return the free and total bytes used for memory sizing."""
         from vllm.utils.mem_utils import device_memory_info
 
-        return device_memory_info(device)[0]
+        return device_memory_info(device)
+
+    @classmethod
+    def free_device_memory(cls, device: torch.device | None = None) -> int:
+        """Free bytes on device (None: the current one) to size memory from."""
+        return cls.get_device_memory_info(device)[0]
 
     @classmethod
     def get_punica_wrapper(cls) -> str:

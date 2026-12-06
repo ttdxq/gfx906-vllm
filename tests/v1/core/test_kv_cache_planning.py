@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-import math
 import mmap
 from dataclasses import replace
 from types import SimpleNamespace
@@ -50,6 +49,10 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
 )
+from vllm.v1.core.sched.prefill_budget import (
+    prefill_trials_disagree,
+    select_prefill_probe,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     DFlashSlidingWindowManager,
@@ -79,6 +82,16 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_prefill_selection_prefers_smaller_workspace_with_similar_scores():
+    scores = {4096: 1262.5, 8192: 1421.7, 16384: 1422.3}
+    assert select_prefill_probe(scores) == 8192
+
+
+def test_prefill_slow_trial_triggers_a_third_measurement():
+    assert prefill_trials_disagree([8.7, 35.0])
+    assert not prefill_trials_disagree([8.7, 8.8])
 
 
 @pytest.mark.parametrize("gpu_block_size", [32, 64])
@@ -2370,8 +2383,22 @@ def test_prefill_kv_requirement_matches_hybrid_cache_planner():
     assert {tensor.size for tensor in planned.kv_cache_tensors} == {required}
 
 
-@pytest.mark.parametrize("active_seqs", [None, 2])
-def test_expert_pool_preserves_full_context_concurrency_and_watermark(active_seqs):
+@pytest.mark.parametrize(
+    ("active_seqs", "capacity", "expected_blocks"),
+    [
+        (None, 250, 221),
+        (2, 250, 148),
+        (None, 150, 148),
+        (None, 147, 147),
+        (None, 100, 75),
+        (None, 74, 74),
+        (None, 70, 70),
+        (None, 40, 40),
+    ],
+)
+def test_expert_pool_preserves_full_context_concurrency_and_watermark(
+    active_seqs, capacity, expected_blocks
+):
     config = VllmConfig(
         model_config=ModelConfig(max_model_len=1024),
         scheduler_config=SchedulerConfig(
@@ -2384,16 +2411,32 @@ def test_expert_pool_preserves_full_context_concurrency_and_watermark(active_seq
     )
     config.cache_config.kv_cache_layout = "LBNHC"
     spec = new_kv_cache_spec(block_size=16)
-    layer_configs = [{"attn": full_layer(spec)}]
+    layer_configs = [{"attn": full_layer(spec)}] * 2
     groups = get_global_kv_cache_groups(config, layer_configs)
-    (required,) = get_kv_cache_memory_requirements(
-        config, layer_configs, groups, reserve_concurrency=True
+    per_request, _ = get_kv_cache_memory_requirements(config, layer_configs, groups)
+    bytes_per_block = per_request // 65
+    required = get_kv_cache_memory_requirements(
+        config,
+        layer_configs,
+        groups,
+        available_memory=[capacity * bytes_per_block, 2 * capacity * bytes_per_block],
     )
-    (planned,) = get_kv_cache_configs(config, layer_configs, [required])
-    watermark_blocks = int(config.scheduler_config.watermark * planned.num_blocks)
-    needed = (active_seqs or 3) * (1024 // 16)
-    assert planned.num_blocks - watermark_blocks - 1 >= needed
-    assert planned.num_blocks == math.ceil((needed + 1) / (1 - 0.125))
+    assert required == [expected_blocks * bytes_per_block] * 2
+
+
+def test_prefill_probe_kv_requirement_caps_context_without_changing_model_limit():
+    config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    config.cache_config.kv_cache_layout = "LBNHC"
+    layer_configs = [{"attn": full_layer(new_kv_cache_spec(block_size=16))}]
+    groups = get_global_kv_cache_groups(config, layer_configs)
+    (full_requirement,) = get_kv_cache_memory_requirements(
+        config, layer_configs, groups
+    )
+    (probe_requirement,) = get_kv_cache_memory_requirements(
+        config, layer_configs, groups, max_model_len=256
+    )
+    assert probe_requirement == 17 * (full_requirement // 65)
+    assert config.model_config.max_model_len == 1024
 
 
 @pytest.mark.parametrize(

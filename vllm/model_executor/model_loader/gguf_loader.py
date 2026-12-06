@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
 from collections.abc import Generator
+from copy import copy
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -28,12 +30,111 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+if TYPE_CHECKING:
+    from vllm.config import CacheConfig, ParallelConfig, SchedulerConfig
+    from vllm.config.engram import EngramConfig
+
 logger = init_logger(__name__)
 
 
+def _gguf_placement_bytes(model: ModelConfig, host_ple: bool) -> tuple[int, int]:
+    from vllm.transformers_utils.gguf_utils import get_gguf_shard_files, read_gguf
+
+    packed_experts = other_weights = 0
+    name_map = get_weights_adapter(model).build_name_map(model)
+    for shard in get_gguf_shard_files(model.model):
+        for tensor in read_gguf(shard).tensors:
+            param = name_map.get(tensor.name)
+            if param is None or (
+                host_ple and param.endswith(".ngram_embedding.weight")
+            ):
+                continue
+            if len(tensor.shape) == 3 and "experts" in param.split("."):
+                packed_experts += tensor.n_bytes
+            else:
+                other_weights += tensor.n_bytes
+    return packed_experts, other_weights
+
+
+def estimate_gguf_expert_offload_gib(
+    model: ModelConfig,
+    draft: ModelConfig | None,
+    parallel: "ParallelConfig",
+    cache: "CacheConfig",
+    scheduler: "SchedulerConfig",
+    engram: "EngramConfig | None",
+) -> float:
+    """Estimate the initial expert offload before workers can profile live memory."""
+    from vllm import envs
+    from vllm.platforms import current_platform
+    from vllm.utils.platform_utils import is_uva_available
+    from vllm.v1.core.sched.prefill_budget import (
+        PREFILL_RUNTIME_HEADROOM,
+        estimate_prefill_probe_bytes,
+    )
+
+    if (
+        not current_platform.is_rocm()
+        or model.quantization != "gguf"
+        or not model.is_moe
+        or model.dtype != torch.float16
+        or model.enable_sleep_mode
+        or (
+            model.multimodal_config is not None
+            and not model.multimodal_config.language_model_only
+        )
+        or parallel.nnodes != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.data_parallel_size != 1
+        or parallel.enable_expert_parallel
+        or parallel.use_ubatching
+        or parallel.distributed_executor_backend not in (None, "mp", "uni")
+        or envs.VLLM_WEIGHT_OFFLOADING_DISABLE_UVA
+        or not os.path.isfile(model.model)
+        or (
+            draft is not None
+            and (draft.quantization != "gguf" or not os.path.isfile(draft.model))
+        )
+    ):
+        return 0.0
+    from vllm.platforms.rocm import get_vram_info_stateless, on_gfx906
+
+    if not on_gfx906() or not is_uva_available():
+        return 0.0
+
+    host_ple = engram is None or engram.cpu_offload or engram.disk_offload
+    experts, other = _gguf_placement_bytes(model, host_ple)
+    if experts == 0:
+        return 0.0
+    tp = parallel.tensor_parallel_size
+    # Expert projections are TP-sharded on this path. Other tensors can be
+    # replicated or expanded during loading, so charge their packed size in full.
+    weights = (experts + tp - 1) // tp + other
+    if draft is not None and draft.model != model.model:
+        draft_experts, draft_other = _gguf_placement_bytes(draft, host_ple)
+        weights += (draft_experts + tp - 1) // tp + draft_other
+    device_ids = parallel.assigned_physical_gpu_ids or [
+        current_platform.device_id_to_physical_device_id(i) for i in range(tp)
+    ]
+    try:
+        vram = get_vram_info_stateless(device_ids[:tp])
+    except Exception as exc:
+        logger.debug("Cannot query free VRAM for automatic GGUF placement: %s", exc)
+        return 0.0
+    utilization = cache.gpu_memory_utilization or 1.0
+    budget = min(min(free, int(total * utilization)) for free, total in vram)
+    # Fully resident models with ample room retain their normal execution path.
+    if weights <= budget - PREFILL_RUNTIME_HEADROOM:
+        return 0.0
+    probe_tokens = min(scheduler.max_num_batched_tokens, model.max_model_len, 12288)
+    workspace = estimate_prefill_probe_bytes(probe_tokens) + PREFILL_RUNTIME_HEADROOM
+    kv = cache.kv_cache_memory_bytes or 2 * PREFILL_RUNTIME_HEADROOM
+    needed = max(0, weights + workspace + kv - budget)
+    return min((experts + tp - 1) // tp, needed) / (1 << 30)
+
+
 class GGUFModelLoader(BaseModelLoader):
-    """
-    Model loader that can load GGUF files. This is useful for loading models
+    """Model loader that can load GGUF files. This is useful for loading models
     that are quantized with GGUF and saved in the GGUF format. This loader
     supports loading both full models and sharded models.
     """
@@ -83,8 +184,7 @@ class GGUFModelLoader(BaseModelLoader):
         )
 
     def _get_gguf_weights_map(self, model_config: ModelConfig):
-        """
-        GGUF uses this naming convention for their tensors from HF checkpoint:
+        """GGUF uses this naming convention for their tensors from HF checkpoint:
         `blk.N.BB.weight` and `blk.N.BB.bias`
         where N signifies the block number of a layer, and BB signifies the
         attention/mlp layer components.
@@ -117,8 +217,7 @@ class GGUFModelLoader(BaseModelLoader):
         model_name_or_path: str,
         gguf_to_hf_name_map: dict[str, str],
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        """
-        Iterate over GGUF model weights, loading from both main model file and
+        """Iterate over GGUF model weights, loading from both main model file and
         mmproj.gguf for multimodal models.  Family-specific tensor transforms
         (fused-tensor splits, layout permutations) are applied by the matched
         weights adapter.
@@ -155,6 +254,8 @@ class GGUFModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         prefix: str = "",
     ) -> nn.Module:
+        from vllm.model_executor.layers.quantization.gguf import GGUFConfig
+
         device_config = vllm_config.device_config
         local_model_path = self._prepare_weights(model_config)
         gguf_weights_map = self._get_gguf_weights_map(model_config)
@@ -181,7 +282,17 @@ class GGUFModelLoader(BaseModelLoader):
             "GGUF unquantized modules: %s",
             unquant_names,
         )
-        vllm_config.quant_config.unquantized_modules.extend(unquant_names)
+        if model_config is not vllm_config.model_config:
+            # MTP constructors also need the target model configuration.
+            # Keep it in the loader context but scope the quantization to the
+            # checkpoint being loaded.
+            vllm_config = copy(vllm_config)
+            vllm_config.quant_config = VllmConfig.get_quantization_config(
+                model_config, self.load_config
+            )
+        quant_config = vllm_config.quant_config
+        assert isinstance(quant_config, GGUFConfig)
+        quant_config.unquantized_modules.extend(unquant_names)
 
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):

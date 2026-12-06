@@ -180,14 +180,17 @@ class _WarmupBlockIds:
         num_blocks = 1 + num_reqs * self._blocks_per_pool(block_counts)[0]
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
 
-    def alloc(self, block_counts: Sequence[int]) -> tuple[list[int], ...]:
+    def alloc(
+        self, block_counts: Sequence[int], *, leading_nulls: Sequence[int] = ()
+    ) -> tuple[list[int], ...]:
         block_ids = []
-        for pool_id, num_blocks in zip(self._pool_ids, block_counts):
+        for i, (pool_id, num_blocks) in enumerate(zip(self._pool_ids, block_counts)):
             num_usable = self._capacities[pool_id] - 1
             start = self._num_allocated[pool_id]
             self._num_allocated[pool_id] += num_blocks
             block_ids.append(
-                [
+                [0] * (leading_nulls[i] if leading_nulls else 0)
+                + [
                     1 + i % num_usable if num_usable else 0
                     for i in range(start, start + num_blocks)
                 ]
@@ -297,10 +300,25 @@ def run_mixed_prefill_decode_warmup(
         decode - prefill
         for decode, prefill in zip(decode_block_counts, decode_prefill_block_counts)
     ]
-    prefill_block_counts = [
-        [block_count(prefill_len, s) for s in kv_cache_groups]
-        for prefill_len in prefill_lens
+    # Fresh Mamba prefills with prefix caching leave earlier state columns
+    # null. Keep the checkpoint, final state and draft slots at their logical
+    # columns without allocating physical blocks for the skipped prefix.
+    prefill_block_limits = [
+        group.max_allocated_blocks_per_request(model_runner.vllm_config)
+        if isinstance(group.manager_config.params, MambaManager.Params)
+        and group.manager_config.params.enable_prefix_caching
+        else sys.maxsize
+        for group in kv_cache_groups
     ]
+    prefill_block_counts = []
+    prefill_leading_nulls = []
+    for prefill_len in prefill_lens:
+        logical = [block_count(prefill_len, group) for group in kv_cache_groups]
+        physical = [
+            min(count, limit) for count, limit in zip(logical, prefill_block_limits)
+        ]
+        prefill_block_counts.append(physical)
+        prefill_leading_nulls.append([a - b for a, b in zip(logical, physical)])
     blocks = _WarmupBlockIds(model_runner)
 
     def _required_block_counts() -> list[int]:
@@ -314,6 +332,7 @@ def run_mixed_prefill_decode_warmup(
     ):
         prefill_lens.pop()
         prefill_block_counts.pop()
+        prefill_leading_nulls.pop()
     num_tokens = decode_scheduled_tokens + sum(prefill_lens)
     prefill_req_ids = [
         f"{req_id_prefix}_prefill_{i}_" for i in range(len(prefill_lens))
@@ -385,8 +404,8 @@ def run_mixed_prefill_decode_warmup(
         mixed_output.scheduled_spec_decode_tokens = {
             req_id: [0] * num_spec_steps for req_id in decode_req_ids
         }
-    for req_id, prefill_len, block_counts in zip(
-        prefill_req_ids, prefill_lens, prefill_block_counts
+    for req_id, prefill_len, block_counts, leading_nulls in zip(
+        prefill_req_ids, prefill_lens, prefill_block_counts, prefill_leading_nulls
     ):
         prefill_token_ids = _warmup_token_ids(model_runner, prefill_len)
         mixed_output.scheduled_new_reqs.append(
@@ -396,7 +415,7 @@ def run_mixed_prefill_decode_warmup(
                 mm_features=[],
                 sampling_params=prefill_sampling_params,
                 pooling_params=None,
-                block_ids=blocks.alloc(block_counts),
+                block_ids=blocks.alloc(block_counts, leading_nulls=leading_nulls),
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=prefill_token_ids,
@@ -421,7 +440,7 @@ def run_mixed_prefill_decode_warmup(
                 )
             with context:
                 _run_step(worker_execute_model, worker_sample_tokens, mixed_output)
-            _run_step(worker_execute_model, None, cleanup_output)
+                _run_step(worker_execute_model, None, cleanup_output)
     finally:
         model_runner.kv_connector.set_disabled(False)
     return True
@@ -497,11 +516,7 @@ def run_context_prefill_warmup(
 
 @contextmanager
 def _measure_sizing_step(model_runner: GPUModelRunner) -> Iterator[None]:
-    """Record how far a sizing step grows torch's reservation from an emptied
-    cache, as serving starts once the cache is sized. Unlike the allocated
-    peak, this includes fragmentation, e.g. a large per-layer workspace that
-    no longer fits the segments freed around it. Allocations the step keeps
-    are not counted."""
+    """Measure reservation growth above the footprint kept after warmup."""
     kv_cache = model_runner.extensible_kv_cache
     if kv_cache is None:
         yield
@@ -511,17 +526,16 @@ def _measure_sizing_step(model_runner: GPUModelRunner) -> Iterator[None]:
     gc.collect()
     torch.accelerator.empty_cache()
     torch.accelerator.reset_peak_memory_stats(device)
-    stats = torch.accelerator.memory_stats(device)
-    reserved_before = stats.get("reserved_bytes.all.current", 0)
-    allocated_before = stats.get("allocated_bytes.all.current", 0)
     yield
     stats = kv_cache.record_transient_peak()
-    left_allocated = max(
-        stats.get("allocated_bytes.all.current", 0) - allocated_before, 0
-    )
+    # A live tensor can pin an entire allocator segment. The retained segment
+    # already reduces physical free memory used for final KV sizing.
+    gc.collect()
+    torch.accelerator.empty_cache()
+    retained = torch.accelerator.memory_reserved(device)
     kv_cache.torch_reserve_growth_bytes = max(
         kv_cache.torch_reserve_growth_bytes,
-        stats.get("reserved_bytes.all.peak", 0) - reserved_before - left_allocated,
+        stats.get("reserved_bytes.all.peak", 0) - retained,
     )
 
 

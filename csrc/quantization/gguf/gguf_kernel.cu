@@ -2298,9 +2298,11 @@ static void ggml_mul_mat_vec_q8_grouped_dispatch(
         if (ptrs[i] == nullptr || rows[i] <= 0) {
           continue;
         }
+        // Y is [vecs, dst_stride]: a group narrower than the layer must keep
+        // the stride of the whole output, not its own row count.
         ggml_mul_mat_vec_q8_dispatch<scalar_t>(
             ptrs[i], quant_X, dst + row_offset, col, rows[i], vecs, type,
-            stream, total_rows);
+            stream, dst_stride > 0 ? dst_stride : total_rows);
         row_offset += rows[i];
       }
       return;
@@ -3129,6 +3131,8 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
               "GGUF MoE block_size must be 0 (legacy), 32, or 64");
   TORCH_CHECK(block_size == 0 || X.scalar_type() == at::ScalarType::Half,
               "GGUF MoE wide tiles require FP16 activations");
+  TORCH_CHECK(quant_x.has_value() || X.size(0) == tokens,
+              "GGUF MoE input must have one row per token without quant_x");
   int64_t col = X.sizes()[1];
   if (fused_silu) {
     TORCH_CHECK(col % 2 == 0 && X.is_contiguous(),
@@ -3567,6 +3571,9 @@ static __global__ void moe_vec_q_weighted_sum(
   for (int k = 0; k < topk; ++k) {
     const int flat_idx = token * topk + k;
     const int expert = topk_ids[flat_idx];
+    if (expert < 0) {
+      continue;
+    }
     const block_q_t* x =
         ((const block_q_t*)vx) + expert * nrows * blocks_per_row;
     const block_q8_1* y =

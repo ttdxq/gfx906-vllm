@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from threading import Lock
@@ -40,6 +40,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
+    MIN_STAGING_TOKENS,
     GGUFMoEStaging,
     get_gguf_moe_staging,
     use_gfx906_gguf_expert_cache,
@@ -1084,8 +1085,8 @@ def _fused_mul_mat_gguf(
             and current_platform.is_rocm()
             and x.ndim == 2
             and x.shape[0] <= 4
-            and x.shape[1] == 3072
-            and qweight.shape == (2560, 3072)
+            and qweight.shape in ((2560, 3072), (2048, 4096))
+            and x.shape[1] == qweight.shape[1]
             and x.dtype == qweight.dtype == torch.float16
             and x.device == qweight.device
             and x.stride(1) == qweight.stride(1) == 1
@@ -2104,8 +2105,13 @@ def _fused_moe_gguf(
             if is_decode is None:
                 is_decode = 0 < num_tokens <= expert_cache_decode_tokens
             entry = None
-            # Preserve grouped MMQ when a large decode batch can reuse experts.
-            if not is_decode or not (
+            # For sparse decode batches even disjoint routes touch only a
+            # fraction of the experts. Grouped MMQ reads the original weights,
+            # whereas indirect MMVQ keeps using the resident expert rows.
+            sparse_routes = (
+                num_tokens < MIN_STAGING_TOKENS and 4 * topk_ids.numel() <= w1.shape[0]
+            )
+            if not is_decode or sparse_routes or not (
                 _gguf_moe_use_mmq(qweight_type, num_tokens)
                 or _gguf_moe_use_mmq(qweight_type2, num_tokens)
             ):
@@ -2318,12 +2324,10 @@ def _fused_moe_gguf_impl(
             offloaded,
             product_top_k,
             tokens,
-            fused_silu=False,
             quant_x=None,
         ):
-            dispatch_input = inp[:, : inp.shape[1] // 2] if fused_silu else inp
             token_tile = _gguf_moe_prefill_token_tile(
-                dispatch_input, weight_type, topk_ids.numel(), E, weight.shape[1]
+                inp, weight_type, topk_ids.numel(), E, weight.shape[1]
             )
             block_size = token_tile or ops.ggml_moe_get_block_size(weight_type)
             if block_size not in alignments:
@@ -2339,7 +2343,6 @@ def _fused_moe_gguf_impl(
                 product_top_k,
                 tokens,
                 block_size=token_tile,
-                fused_silu=fused_silu,
                 quant_x=quant_x,
             )
 
@@ -2365,20 +2368,28 @@ def _fused_moe_gguf_impl(
             and activation == "silu"
             and _env_flag("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", True)
         )
-        if not fused_silu:
+        quant_x = None
+        if w2_mmq:
+            # Down only consumes Q8_1. Free the floating routed gate/up
+            # activations before allocating the down output.
+            if fused_silu:
+                quant_x = timer.record(
+                    "quant_w2", lambda: ops.ggml_silu_and_mul_quantize_row_q8_1(out)
+                )
+                input_cols = out.shape[1] // 2
+            else:
+                out = timer.record("act", lambda: act(out))
+                quant_x = timer.record(
+                    "quant_w2", lambda: ops.ggml_quantize_row_q8_1(out)
+                )
+                input_cols = out.shape[1]
+            out = x.new_empty((0, input_cols))
+        else:
             out = timer.record("act", lambda: act(out))
         down_rows = w2.shape[1]
         band_rows = _gguf_moe_down_rows(x, down_rows, top_k) if w2_mmq else down_rows
         if band_rows < down_rows:
             staged = staging.stage(w2, w2_offloaded) if staging is not None else w2
-            quant_x = timer.record(
-                "quant_w2",
-                lambda: (
-                    ops.ggml_silu_and_mul_quantize_row_q8_1(out)
-                    if fused_silu
-                    else ops.ggml_quantize_row_q8_1(out)
-                ),
-            )
             result = torch.empty_like(x)
             for start in range(0, down_rows, band_rows):
                 weight = staged[:, start : start + band_rows]
@@ -2390,7 +2401,6 @@ def _fused_moe_gguf_impl(
                     False,
                     1,
                     num_tokens * top_k,
-                    fused_silu=fused_silu,
                     quant_x=quant_x,
                 )
                 reduced = (
@@ -2414,7 +2424,7 @@ def _fused_moe_gguf_impl(
                     w2_offloaded,
                     1,
                     num_tokens * top_k,
-                    fused_silu=fused_silu,
+                    quant_x=quant_x,
                 )
                 if w2_mmq
                 else ops.ggml_moe_a8_vec(
@@ -2649,15 +2659,17 @@ def _fused_moe_gguf_impl(
             inp = x[tok].reshape((1,) + x.shape[1:])
             current_hidden_state = None
             for ww, ii in zip(w, idx):
-                expert_up = w1[ii]
+                expert = ii.clamp_min(0)
+                expert_up = w1[expert]
 
                 out = fused_mul_mat_gguf(inp, expert_up, qweight_type)
                 out = act(out)
 
-                expert_down = w2[ii]
+                expert_down = w2[expert]
                 current_state = fused_mul_mat_gguf(
                     out, expert_down, qweight_type2
                 ).mul_(ww)
+                current_state = torch.where(ii >= 0, current_state, 0)
                 if current_hidden_state is None:
                     current_hidden_state = current_state
                 else:
@@ -3461,12 +3473,42 @@ class GGUFEmbeddingMethod(GGUFLinearMethod):
 class GGUFUninitializedParameter(UninitializedParameter):
     cls_to_become = Parameter
     data_container: list[torch.Tensor]
+    _cpu_offload: (
+        tuple[
+            Callable[[Parameter], bool],
+            Callable[[Sequence[int], torch.device, torch.dtype], torch.Tensor | None]
+            | None,
+        ]
+        | None
+    ) = None
 
-    def defer_cpu_offload(self, callback: Callable[[Parameter], bool]) -> None:
-        self._cpu_offload_callback = callback
+    def defer_cpu_offload(
+        self,
+        callback: Callable[[Parameter], bool],
+        allocate: Callable[
+            [Sequence[int], torch.device, torch.dtype], torch.Tensor | None
+        ]
+        | None = None,
+    ) -> None:
+        self._cpu_offload = callback, allocate
 
     def materialize(self, shape, device=None, dtype=None) -> None:
-        callback = self.__dict__.pop("_cpu_offload_callback", None)
+        placement = self._cpu_offload
+        if placement is None:
+            super().materialize(shape, device=device, dtype=dtype)
+            return
+        del self._cpu_offload
+        callback, allocate = placement
+        if allocate is not None:
+            view = allocate(
+                shape,
+                torch.device(device) if device is not None else self.device,
+                dtype if dtype is not None else self.dtype,
+            )
+            if view is not None:
+                self.data = view
+                self._vllm_is_uva_offloaded = True
+                self.__class__ = self.cls_to_become
+                return
         super().materialize(shape, device=device, dtype=dtype)
-        if callback is not None:
-            callback(self)
+        callback(self)

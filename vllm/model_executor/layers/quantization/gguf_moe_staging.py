@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+MIN_STAGING_TOKENS = 32
 
 
 @triton.jit
@@ -119,8 +120,14 @@ class GGUFMoEStaging:
                 # A nearly dense route does not save enough transfer to pay for
                 # the unique/remap work and the compact kernel indexing.
                 if route_ids.numel() * 4 < expert_count * 3:
-                    self._route_ids = route_ids
-                    self._route_index = route_index.to(topk_ids.dtype).view_as(topk_ids)
+                    # Stage a valid row for the sentinel slot and keep it
+                    # masked in the routes consumed by the kernels.
+                    self._route_ids = route_ids.clamp_min(0)
+                    self._route_index = (
+                        route_index.to(topk_ids.dtype)
+                        .view_as(topk_ids)
+                        .masked_fill(topk_ids < 0, -1)
+                    )
                     self._route_count = route_ids.numel()
                     # Both compact projections have one packed row per expert.
                     scratch_bytes = (scratch_bytes // expert_count) * self._route_count
@@ -260,7 +267,7 @@ def get_gguf_moe_staging(
     if (
         not (w1_offloaded or w2_offloaded)
         or not x.is_cuda
-        or x.shape[0] < 32
+        or x.shape[0] < MIN_STAGING_TOKENS
         or topk_ids.numel() < 2 * w1.shape[0]
         or torch.cuda.is_current_stream_capturing()
     ):

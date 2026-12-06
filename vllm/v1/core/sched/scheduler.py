@@ -843,7 +843,10 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            if 0 < long_prefill_token_threshold < num_new_tokens:
+            if (
+                0 < long_prefill_token_threshold < num_new_tokens
+                and request.num_computed_tokens < request.num_tokens - 1
+            ):
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
@@ -1399,7 +1402,9 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
 
-                    if 0 < long_prefill_token_threshold < num_new_tokens:
+                    if not pad_spec_decode and (
+                        0 < long_prefill_token_threshold < num_new_tokens
+                    ):
                         num_new_tokens = long_prefill_token_threshold
 
                     # chunked prefill has to be enabled explicitly to allow
@@ -1809,6 +1814,11 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens, new_reqs_data, scheduled_encoder_inputs
             ),
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
+            kv_backed_block_floor=(
+                self.kv_cache_manager.block_pool.backed_block_floor()
+                if self.kv_cache_config.deferred_backing and self.finished_req_ids
+                else None
+            ),
             has_sync_kv_loads=has_sync_kv_loads,
             has_pending_kv_transfers=bool(self._kv_transfer_req_ids),
             kv_cache_block_copies=pending_kv_cache_block_copies,

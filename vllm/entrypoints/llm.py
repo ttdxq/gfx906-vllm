@@ -130,7 +130,8 @@ class LLM(
         cpu_offload_gb: The size (GiB) of CPU memory to use for offloading
             the model weights. This virtually increases the GPU memory space
             you can use to hold the model weights, at the cost of CPU-GPU data
-            transfer for every forward pass.
+            transfer for every forward pass. When omitted, supported GGUF MoE
+            models may select expert offloading automatically.
         offload_group_size: Prefetch offloading: Group every N layers
             together. Offload last `offload_num_in_group` layers of each group.
             Default is 0 (disabled).
@@ -204,7 +205,7 @@ class LLM(
         chat_template: Path | str | None = None,
         seed: int = 0,
         gpu_memory_utilization: float | None = None,
-        cpu_offload_gb: float = 0,
+        cpu_offload_gb: float | None = None,
         offload_group_size: int = 0,
         offload_num_in_group: int = 1,
         offload_prefetch_step: int = 1,

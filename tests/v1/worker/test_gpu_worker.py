@@ -39,6 +39,40 @@ def test_gpu_worker_requires_triton(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("loading_weights", "original", "limit_rounding"),
+    [
+        (True, "expandable_segments:False", True),
+        (False, "expandable_segments:False", False),
+        (True, "pinned_max_round_threshold_mb:128", False),
+        (True, "pinned_max_cached_size_mb:32", False),
+    ],
+)
+def test_scoped_weight_allocator_pinned_rounding(
+    monkeypatch, loading_weights, original, limit_rounding
+):
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(gpu_worker.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(gpu_worker, "is_torch_equal_or_newer", lambda _: True)
+    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(
+        torch._C, "_accelerator_getAllocatorSettings", lambda: original, raising=False
+    )
+    applied = []
+    monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", applied.append)
+    worker = object.__new__(gpu_worker.Worker)
+    expected = original + ",max_split_size_mb:128"
+    if limit_rounding:
+        expected += ",pinned_max_round_threshold_mb:64"
+    with (
+        pytest.raises(ValueError, match="load failed"),
+        worker._scoped_allocator_max_split(128, loading_weights=loading_weights),
+    ):
+        assert applied == [expected]
+        raise ValueError("load failed")
+    assert applied[-1] == original
+
+
+@pytest.mark.parametrize(
     "fallback,free_memory,requested",
     [(False, 100, 72), (True, 100, 92), (True, 80, 92)],
 )
@@ -708,6 +742,8 @@ def test_execute_model_waits_previous_pp_send_before_forward(
         iteration_timer=None,
         _pp_send_work=[previous_tensor_send],
         _pp_transport=None,
+        _deferred_kv_blocks=0,
+        _gguf_decode_loan_cache=None,
     )
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=4, num_scheduled_tokens={"r0": 4}
@@ -717,6 +753,157 @@ def test_execute_model_waits_previous_pp_send_before_forward(
 
     assert log == ["wait:prev-tensor", "forward", "isend"]
     assert worker._pp_send_work == [tensor_handle]
+
+
+@pytest.mark.parametrize("new_prefill", [False, True])
+def test_gguf_workspace_is_restored_before_prefill(new_prefill):
+    req_id = "decode-request"
+    buffer = object()
+    cache = Mock()
+    worker = object.__new__(gpu_worker.Worker)
+    worker.vllm_config = SimpleNamespace(uniform_decode_query_len=3)
+    worker.model_runner = SimpleNamespace(
+        req_states=SimpleNamespace(
+            req_id_to_index={req_id: 0}, prefill_len=SimpleNamespace(np=[8])
+        )
+    )
+    worker._gguf_decode_loan_cache = cache
+    worker._gguf_decode_loan_kv_limit = None
+    worker._gguf_decode_loan_shape = (req_id, 1, 4)
+    worker._gguf_decode_loan_base = (buffer, 512)
+    worker._gguf_decode_loan_pool = object()
+    worker._gguf_decode_probe_reserved = None
+    output = SimpleNamespace(
+        total_num_scheduled_tokens=2 if new_prefill else 1,
+        scheduled_new_reqs=[object()] if new_prefill else [],
+        scheduled_cached_reqs=SimpleNamespace(
+            num_reqs=1,
+            req_ids=[req_id],
+            num_output_tokens=[1],
+            num_computed_tokens=[8 if new_prefill else 7],
+        ),
+        num_scheduled_tokens={req_id: 1},
+    )
+    worker._update_gguf_decode_workspace(output)
+    cache.restore_pool.assert_called_once_with(buffer, 512)
+    assert worker._gguf_decode_loan_base is None
+    assert worker._gguf_decode_loan_pool is None
+    assert worker._gguf_decode_loan_shape is None
+
+
+@pytest.mark.parametrize("grew", [False, True])
+def test_gguf_decode_workspace_measures_stable_batch_and_bounds_loan(monkeypatch, grew):
+    cache = Mock()
+    base = SimpleNamespace(nbytes=512)
+    cache.pool.buffer = base
+    cache.pool.max_bytes = 512
+    cache.extra_memory_demand.return_value = 2048
+    cache.reserve_extra_memory.return_value = 1024 if grew else 0
+    worker = object.__new__(gpu_worker.Worker)
+    worker.device = torch.device("cuda:0")
+    worker.vllm_config = SimpleNamespace(uniform_decode_query_len=3)
+    worker.model_runner = SimpleNamespace(
+        req_states=SimpleNamespace(
+            req_id_to_index={"r0": 0}, prefill_len=SimpleNamespace(np=[8])
+        ),
+        extensible_kv_cache=SimpleNamespace(
+            torch_reserve_growth_bytes=2048, torch_memory_limit=4096
+        ),
+    )
+    worker._gguf_decode_loan_cache = cache
+    worker._deferred_kv_blocks = 0
+    worker._gguf_decode_loan_shape = None
+    worker._gguf_decode_loan_base = None
+    worker._gguf_decode_loan_pool = None
+    worker._gguf_decode_probe_reserved = None
+    worker._gguf_decode_probe_started = False
+    output = SimpleNamespace(
+        total_num_scheduled_tokens=3,
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            num_reqs=1,
+            req_ids=["r0"],
+            num_output_tokens=[1],
+            num_computed_tokens=[8],
+        ),
+        num_scheduled_tokens={"r0": 3},
+    )
+    empty_cache = Mock()
+    probe = Mock()
+    pool = object()
+    use_pool = Mock(return_value=nullcontext())
+    monkeypatch.setattr(torch.cuda, "MemPool", lambda: pool)
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", use_pool)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", empty_cache)
+    monkeypatch.setattr(torch.accelerator, "reset_peak_memory_stats", probe)
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: 2176)
+    monkeypatch.setattr(torch.accelerator, "max_memory_reserved", lambda _: 2432)
+    monkeypatch.setattr(
+        torch.accelerator,
+        "get_memory_info",
+        lambda _: (gpu_worker.KV_CACHE_NON_TORCH_RESERVE_BYTES + 1536, 4096),
+    )
+
+    worker._update_gguf_decode_workspace(output)
+    probe.assert_not_called()
+    worker._update_gguf_decode_workspace(output)
+    probe.assert_called_once_with(worker.device)
+    cache.reserve_extra_memory.assert_not_called()
+    worker._update_gguf_decode_workspace(output)
+    cache.reserve_extra_memory.assert_called_once_with(1664, free_bytes=1536)
+    use_pool.assert_called_once_with(pool, worker.device)
+    assert worker._gguf_decode_loan_base == ((base, 512) if grew else None)
+    assert worker._gguf_decode_loan_pool is (pool if grew else None)
+    worker._update_gguf_decode_workspace(output)
+    cache.reserve_extra_memory.assert_called_once()
+    empty_cache.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "room,allocation_fails,expected_return",
+    [(900, False, False), (5, False, True), (900, True, True)],
+)
+def test_keep_decode_workspace_during_kv_growth(
+    monkeypatch, room, allocation_fails, expected_return
+):
+    cache = SimpleNamespace(
+        num_committed_blocks=10,
+        physical_bytes_for=lambda blocks: blocks * 10,
+        torch_memory_limit=1250,
+        set_torch_memory_limit=Mock(),
+        commit=Mock(),
+    )
+    worker = object.__new__(gpu_worker.Worker)
+    worker.model_runner = SimpleNamespace(extensible_kv_cache=cache)
+    worker.device = torch.device("cuda:0")
+    worker._gguf_decode_loan_base = object()
+    worker._gguf_decode_loan_kv_limit = 1000
+    worker._deferred_kv_blocks = 40
+    worker._deferred_kv_step_blocks = 10
+    monkeypatch.setattr(worker, "_return_gguf_decode_workspace", Mock())
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: 1190)
+    monkeypatch.setattr(
+        torch.accelerator,
+        "get_memory_info",
+        lambda _: (gpu_worker.KV_CACHE_NON_TORCH_RESERVE_BYTES + room, 8000),
+    )
+    cache.physical_bytes = 100
+    if allocation_fails:
+        cache.commit.side_effect = [RuntimeError("allocation failed"), None]
+    output = SimpleNamespace(
+        total_num_scheduled_tokens=1,
+        kv_backed_block_floor=None,
+        new_block_ids_to_zero=[11],
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(new_block_ids=[]),
+        kv_cache_block_copies=None,
+    )
+    worker._resize_deferred_kv_cache(output)
+    assert worker._return_gguf_decode_workspace.called is expected_return
+    if not expected_return:
+        cache.set_torch_memory_limit.assert_called_once_with(1200)
+    assert cache.commit.call_count == (2 if allocation_fails else 1)
+    cache.commit.assert_called_with(20)
 
 
 @pytest.mark.parametrize("is_last_rank", [False, True])
@@ -993,7 +1180,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
             num_committed_blocks=8,
             physical_bytes=0,
             commit=lambda num_blocks, defragment, shrink: None,
-            committed_views=lambda config, layout, sizes: {"device": new_device},
+            committed_views=lambda config, layout, sizes, **kw: {"device": new_device},
         ),
         kv_cache_config=SimpleNamespace(
             num_blocks=4,

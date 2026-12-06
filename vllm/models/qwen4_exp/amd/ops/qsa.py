@@ -307,6 +307,67 @@ def _qsa_mqa_paged_rows_kernel(
 
 
 @triton.jit
+def _qsa_select_ordered_groups(
+    logits_ptr,
+    lengths_ptr,
+    blocks_ptr,
+    stride_row,
+    stride_column,
+    stride_output,
+    columns,
+    K: tl.constexpr,
+    K_TILE: tl.constexpr,
+    TILE: tl.constexpr,
+    HAVE_TOPK: tl.constexpr,
+):
+    """Resolve cutoff ties by group index and emit groups in position order."""
+    row = tl.program_id(0)
+    length = tl.minimum(tl.load(lengths_ptr + row), columns)
+    ranks = tl.arange(0, K_TILE)
+    output = blocks_ptr + row * stride_output + ranks
+    if length <= K:
+        tl.store(output, tl.where(ranks < length, ranks, -1), ranks < K)
+    else:
+        offsets = tl.arange(0, TILE)
+        scores_row = logits_ptr + row * stride_row
+        if HAVE_TOPK:
+            # Long rows already have a native selection. Its cutoff is
+            # independent of the order in which tied groups were emitted.
+            selected = tl.load(output, ranks < K, other=0)
+            best = tl.load(
+                scores_row + selected * stride_column,
+                (ranks < K) & (selected >= 0) & (selected < length),
+                other=-float("inf"),
+            )
+        else:
+            scores = tl.load(
+                scores_row + offsets * stride_column,
+                offsets < length,
+                other=-float("inf"),
+            )
+            scores = tl.where(scores == scores, scores, -float("inf"))
+            best = tl.topk(scores, K_TILE)
+        best = tl.where(best == best, best, -float("inf"))
+        cutoff = tl.min(tl.where(ranks < K, best, float("inf")), 0)
+        ties = K - tl.sum(((ranks < K) & (best > cutoff)).to(tl.int32), 0)
+        written = 0
+        for start in range(0, length, TILE):
+            ids = start + offsets
+            scores = tl.load(
+                scores_row + ids * stride_column, ids < length, other=-float("inf")
+            )
+            scores = tl.where(scores == scores, scores, -float("inf"))
+            equal = (ids < length) & (scores == cutoff)
+            keep = (ids < length) & (
+                (scores > cutoff) | (equal & (tl.cumsum(equal.to(tl.int32)) <= ties))
+            )
+            dest = written + tl.cumsum(keep.to(tl.int32)) - 1
+            tl.store(blocks_ptr + row * stride_output + dest, ids, keep & (dest < K))
+            written += tl.sum(keep.to(tl.int32), 0)
+            ties -= tl.sum(equal.to(tl.int32), 0)
+
+
+@triton.jit
 def _expand_qsa_indices_kernel(
     block_indices_ptr,
     query_positions_ptr,
@@ -349,12 +410,17 @@ def _expand_qsa_indices_kernel(
     is_expanded = columns < expanded_count
     block_rank = columns // COMPRESS_RATIO
     offset = columns % COMPRESS_RATIO
-    safe_rank = tl.minimum(block_rank, BLOCK_TOPK - 1)
-    block = tl.load(
-        block_indices_ptr + row * stride_blocks_row + safe_rank * stride_blocks_column,
-        mask=(row < rows) & is_expanded,
-        other=-1,
-    )
+    if block_indices_ptr is None:
+        block = block_rank
+    else:
+        safe_rank = tl.minimum(block_rank, BLOCK_TOPK - 1)
+        block = tl.load(
+            block_indices_ptr
+            + row * stride_blocks_row
+            + safe_rank * stride_blocks_column,
+            mask=(row < rows) & is_expanded,
+            other=-1,
+        )
     expanded = block * COMPRESS_RATIO + offset
     tail_offset = columns - expanded_count
     is_tail = (
@@ -973,7 +1039,7 @@ def qsa_mqa_paged(
 
 
 def expand_qsa_block_indices_cuda(
-    block_indices: torch.Tensor,
+    block_indices: torch.Tensor | None,
     query_positions: torch.Tensor,
     sequence_lengths: torch.Tensor,
     token_to_req: torch.Tensor,
@@ -981,14 +1047,19 @@ def expand_qsa_block_indices_cuda(
     token_topk: int,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Expand compressed blocks and compact the causal tail of the open group."""
-    if not block_indices.is_cuda or not HAS_TRITON:
+    """Expand selected blocks, or all visible blocks when selection is implicit."""
+    if (
+        not HAS_TRITON
+        or not query_positions.is_cuda
+        or (block_indices is not None and not block_indices.is_cuda)
+    ):
         raise RuntimeError("QSA index expansion requires a GPU and Triton")
     if token_topk % compress_ratio:
         raise ValueError("QSA token top-k must be divisible by compression ratio")
     block_topk = token_topk // compress_ratio
     output_width = token_topk + compress_ratio - 1
-    if block_indices.shape != (query_positions.numel(), block_topk):
+    rows = query_positions.numel()
+    if block_indices is not None and block_indices.shape != (rows, block_topk):
         raise ValueError("QSA compressed top-k has an invalid shape")
     if token_to_req.shape != query_positions.shape:
         raise ValueError("QSA request mapping must match query positions")
@@ -996,28 +1067,28 @@ def expand_qsa_block_indices_cuda(
         raise ValueError("QSA request sequence lengths must be nonempty")
     if out is None:
         out = torch.empty(
-            (block_indices.shape[0], output_width),
+            (rows, output_width),
             dtype=torch.int32,
-            device=block_indices.device,
+            device=query_positions.device,
         )
-    elif out.shape != (block_indices.shape[0], output_width):
+    elif out.shape != (rows, output_width):
         raise ValueError("QSA expansion output has an invalid shape")
-    if not block_indices.shape[0]:
+    if not rows:
         return out
     column_block = 256
     launch_qsa(
         _expand_qsa_indices_kernel,
-        (block_indices.shape[0], triton.cdiv(output_width, column_block)),
+        (rows, triton.cdiv(output_width, column_block)),
         block_indices,
         query_positions,
         sequence_lengths,
         token_to_req,
         out,
-        block_indices.stride(0),
-        block_indices.stride(1),
+        block_indices.stride(0) if block_indices is not None else 0,
+        block_indices.stride(1) if block_indices is not None else 0,
         out.stride(0),
         out.stride(1),
-        block_indices.shape[0],
+        rows,
         sequence_lengths.shape[0],
         BLOCK_TOPK=block_topk,
         COMPRESS_RATIO=compress_ratio,
@@ -1058,6 +1129,22 @@ def qsa_select_paged_tokens(
     if columns == 0:
         return out.fill_(-1)
     block_topk = token_topk // compress_ratio
+    if (
+        current_platform.is_rocm()
+        and max_seq_len is not None
+        and max_seq_len // compress_ratio <= min(block_topk, columns)
+    ):
+        # ROCm top-k emits every visible group in positional order when all
+        # fit. The open group's causal tail is expanded in the same launch.
+        return expand_qsa_block_indices_cuda(
+            None,
+            query_positions,
+            sequence_lengths,
+            token_to_req,
+            compress_ratio,
+            token_topk,
+            out,
+        )
     _, logit_stride = _gfx906_prefill_score_layout(
         q, k_cache, columns, single_row_decode
     )
@@ -1068,8 +1155,10 @@ def qsa_select_paged_tokens(
     blocks_buffer = torch.empty(
         (chunk_rows, block_topk), dtype=torch.int32, device=q.device
     )
-    topk_workspace = torch.empty(
-        (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
+    topk_workspace = (
+        torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device)
+        if current_platform.is_cuda()
+        else None
     )
     for row_start in range(0, rows, rows_per_chunk):
         row_end = min(row_start + rows_per_chunk, rows)
@@ -1110,6 +1199,38 @@ def qsa_select_paged_tokens(
                 topk_workspace,
                 block_topk,
                 columns,
+            )
+        elif logits.is_cuda and current_platform.is_rocm() and block_topk > 0:
+            k_tile = triton.next_power_of_2(block_topk)
+            have_topk = columns > 2048
+            if have_topk:
+                qsa_topk(
+                    ops.top_k_per_row_decode,
+                    logits,
+                    1,
+                    visible_blocks,
+                    blocks,
+                    blocks.shape[0],
+                    logits.stride(0),
+                    logits.stride(1),
+                    block_topk,
+                )
+            launch_qsa(
+                _qsa_select_ordered_groups,
+                (blocks.shape[0],),
+                logits,
+                visible_blocks,
+                blocks,
+                logits.stride(0),
+                logits.stride(1),
+                blocks.stride(0),
+                columns,
+                K=block_topk,
+                K_TILE=k_tile,
+                TILE=1024
+                if have_topk
+                else max(k_tile, triton.next_power_of_2(columns)),
+                HAVE_TOPK=have_topk,
             )
         else:
             qsa_topk(
@@ -1209,7 +1330,9 @@ def qsa_sparse_paged_attention(
     if cdna_bf16 and base_programs >= 32:
         # Size the split grid for roughly 2048 programs on CDNA3 and CDNA4.
         block_n = 16
-        target_splits = min(16, triton.next_power_of_2(triton.cdiv(2048, base_programs)))
+        target_splits = min(
+            16, triton.next_power_of_2(triton.cdiv(2048, base_programs))
+        )
         partial_warps = 2 if base_programs <= 128 else 1
         if cdna_version == 4 and base_programs <= 128:
             target_splits = triton.next_power_of_2(triton.cdiv(1024, base_programs))
@@ -1226,6 +1349,15 @@ def qsa_sparse_paged_attention(
         block_n, target_splits, partial_warps = 64, 1, 2
         if cdna_version in (3, 4):
             partial_warps = 1
+    if (
+        on_gfx906()
+        and q.dtype == k_cache.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and base_programs > 512
+    ):
+        # The wide single-split dot spills registers on gfx906.
+        block_n = 16
     if (
         on_gfx906()
         and q.dtype == torch.float16

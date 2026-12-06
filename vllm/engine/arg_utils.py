@@ -584,7 +584,7 @@ class EngineArgs:
     )
     disable_sliding_window: bool = ModelConfig.disable_sliding_window
     offload_backend: str = OffloadConfig.offload_backend
-    cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
+    cpu_offload_gb: float | None = None
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
     offload_num_in_group: int = PrefetchOffloadConfig.offload_num_in_group
@@ -1476,7 +1476,11 @@ class EngineArgs:
         offload_group.add_argument(
             "--offload-backend", **offload_kwargs["offload_backend"]
         )
-        offload_group.add_argument("--cpu-offload-gb", **uva_kwargs["cpu_offload_gb"])
+        cpu_offload_kwargs = {
+            **uva_kwargs["cpu_offload_gb"],
+            "default": None,
+        }
+        offload_group.add_argument("--cpu-offload-gb", **cpu_offload_kwargs)
         offload_group.add_argument(
             "--cpu-offload-params", **uva_kwargs["cpu_offload_params"]
         )
@@ -2693,9 +2697,8 @@ class EngineArgs:
         watermark_config = self.create_watermark_config()
 
         auto_prefill_chunk_size = (
-            speculative_config is None
-            and self._supports_auto_prefill_chunk_size(model_config, parallel_config)
-        )
+            speculative_config is None or speculative_config.method == "mtp"
+        ) and self._supports_auto_prefill_chunk_size(model_config, parallel_config)
         self._set_default_max_num_seqs_and_batched_tokens_args(
             usage_context,
             model_config,
@@ -2923,11 +2926,50 @@ class EngineArgs:
                 self.max_cudagraph_capture_size
             )
 
+        cpu_offload_gb = self.cpu_offload_gb
+        cpu_offload_params = self.cpu_offload_params
+        if (
+            cpu_offload_gb is None
+            and not cpu_offload_params
+            and self.offload_backend == "auto"
+            and self.offload_group_size == 0
+            and current_platform.is_rocm()
+            and model_config.quantization == "gguf"
+            and compilation_config.mode is None
+            and compilation_config.cudagraph_mode is None
+            and compilation_config.cudagraph_capture_sizes is None
+            and compilation_config.max_cudagraph_capture_size is None
+            and compilation_config.prefill_cudagraph_capture_token_sizes is None
+            and compilation_config.max_prefill_cudagraph_capture_tokens is None
+            and compilation_config.decode_cudagraph_capture_request_sizes is None
+            and compilation_config.max_decode_cudagraph_capture_requests is None
+        ):
+            from vllm.model_executor.model_loader.gguf_loader import (
+                estimate_gguf_expert_offload_gib,
+            )
+
+            cpu_offload_gb = estimate_gguf_expert_offload_gib(
+                model_config,
+                speculative_config.draft_model_config if speculative_config else None,
+                parallel_config,
+                cache_config,
+                scheduler_config,
+                self.engram_config,
+            )
+            if cpu_offload_gb > 0:
+                cpu_offload_params = {"experts"}
+                model_config.enforce_eager = True
+                logger.info(
+                    "Estimated %.2f GiB per GPU for GGUF expert offload. "
+                    "Using eager execution for the expert cache.",
+                    cpu_offload_gb,
+                )
+
         offload_config = OffloadConfig(
             offload_backend=self.offload_backend,
             uva=UVAOffloadConfig(
-                cpu_offload_gb=self.cpu_offload_gb,
-                cpu_offload_params=self.cpu_offload_params,
+                cpu_offload_gb=cpu_offload_gb if cpu_offload_gb is not None else 0,
+                cpu_offload_params=cpu_offload_params,
             ),
             prefetch=PrefetchOffloadConfig(
                 offload_group_size=self.offload_group_size,

@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import itertools
 import sys
+from bisect import bisect_left
 from collections.abc import Sequence
 from contextlib import suppress
 from typing import Any
@@ -81,13 +82,19 @@ class _VirtualBuffer:
             if unmapped and run_start is None:
                 run_start = g
             elif not unmapped and run_start is not None:
-                self._map_chunk_at(
-                    run_start * self.granularity, (g - run_start) * self.granularity
-                )
+                offset = run_start * self.granularity
+                size = (g - run_start) * self.granularity
+                handle = self._map_chunk_at(offset, size)
                 # Grant before recording the run as mapped: a failure in a
                 # later run must not leave these granules mapped but
                 # inaccessible, since later commits would skip them.
-                self._grant_access(*self._run_bounds(run_start, g))
+                try:
+                    self._grant_access(*self._run_bounds(run_start, g))
+                except Exception:
+                    self._driver.unmap(self.base_ptr + offset, size)
+                    self._driver.release(handle)
+                    raise
+                self._handles.append((handle, offset, size))
                 self._mapped_granules.update(range(run_start, g))
                 run_start = None
 
@@ -111,7 +118,7 @@ class _VirtualBuffer:
             self.device_index,
         )
 
-    def _map_chunk_at(self, offset: int, size: int) -> None:
+    def _map_chunk_at(self, offset: int, size: int) -> int:
         """Create one physical chunk of `size` bytes and map it at `offset`."""
         driver = self._driver
         driver.ensure_context(self.device_index)
@@ -129,20 +136,40 @@ class _VirtualBuffer:
         except RuntimeError:
             driver.release(handle)
             raise
-        # Access is granted by the caller, per contiguous run.
-        self._handles.append((handle, offset, size))
+        return handle
+
+    def retain_ranges(self, ranges: Sequence[tuple[int, int]]) -> None:
+        """Release chunks disjoint from the sorted, non-overlapping ranges."""
+        starts = [start for start, _ in ranges]
+        discard = []
+        for handle, offset, size in self._handles:
+            index = bisect_left(starts, offset + size) - 1
+            if index < 0 or ranges[index][1] <= offset:
+                discard.append((handle, offset, size))
+        if not discard:
+            return
+
+        driver = self._driver
+        driver.ensure_context(self.device_index)
+        torch.accelerator.synchronize(self.device_index)
+        unmapped = set()
+        try:
+            for handle, offset, size in discard:
+                driver.unmap(self.base_ptr + offset, size)
+                unmapped.add(offset)
+                first = offset // self.granularity
+                self._mapped_granules.difference_update(
+                    range(first, first + size // self.granularity)
+                )
+                driver.release(handle)
+        finally:
+            self._handles = [
+                chunk for chunk in self._handles if chunk[1] not in unmapped
+            ]
 
     def release_physical(self) -> None:
         """Unmap and release all physical memory, keeping the VA reservation."""
-        driver = self._driver
-        driver.ensure_context(self.device_index)
-        if self._handles:
-            torch.accelerator.synchronize(self.device_index)
-        for handle, offset, size in self._handles:
-            driver.unmap(self.base_ptr + offset, size)
-            driver.release(handle)
-        self._handles = []
-        self._mapped_granules = set()
+        self.retain_ranges(())
 
     def free(self) -> None:
         if self._freed:
@@ -305,13 +332,17 @@ class ExtensibleTensor:
             self._buffer.base_ptr, self._max_num_bytes, self._device_index
         )
 
-    def segment_view(self, index: int) -> torch.Tensor:
-        """Uint8 tensor over one segment's committed prefix, sized exactly to it."""
+    def segment_view(self, index: int, *, num_bytes: int | None = None) -> torch.Tensor:
+        """View a segment prefix; explicitly sized views may span unmapped bytes."""
         if not 0 <= index < self.num_segments:
             raise IndexError(f"Segment {index} out of range ({self.num_segments}).")
+        if num_bytes is None:
+            num_bytes = self._committed[index]
+        if not 0 <= num_bytes <= self._segment_capacities[index]:
+            raise ValueError("Segment view exceeds reserved capacity.")
         return uint8_tensor_from_ptr(
             self._buffer.base_ptr + self._segment_offsets[index],
-            self._committed[index],
+            num_bytes,
             self._device_index,
         )
 
@@ -348,6 +379,21 @@ class ExtensibleTensor:
             full = self.full_view()
             for start, end in grown:
                 full[start:end].zero_()
+
+    def trim_segments_(self, sizes: Sequence[int]) -> None:
+        """Shrink prefixes in place, releasing only wholly unused chunks."""
+        if len(sizes) != self.num_segments or any(
+            not 0 <= size <= old for size, old in zip(sizes, self._committed)
+        ):
+            raise ValueError("Trim sizes must be within each committed prefix.")
+        self._committed = list(sizes)
+        self._buffer.retain_ranges(
+            [
+                (start, start + size)
+                for start, size in zip(self._segment_offsets, sizes)
+                if size
+            ]
+        )
 
     def release_physical(self) -> None:
         """Drop all physical pages but keep the reservation and its views."""

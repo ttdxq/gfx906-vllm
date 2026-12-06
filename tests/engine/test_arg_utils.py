@@ -53,6 +53,13 @@ def test_optional_type():
     assert optional_type_func("42") == 42
 
 
+@pytest.mark.parametrize(("value", "budget"), [(None, None), ("0", 0.0), ("1.5", 1.5)])
+def test_cpu_offload_budget_distinguishes_automatic_and_explicit(value, budget):
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = [] if value is None else ["--cpu-offload-gb", value]
+    assert EngineArgs.from_cli_args(parser.parse_args(args)).cpu_offload_gb == budget
+
+
 def test_watermark_config_cli():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args(

@@ -195,6 +195,21 @@ def _query_total_memory_from_amdsmi(physical_device_id: int) -> int:
     return amdsmi_get_gpu_memory_total(handle, AmdSmiMemoryType.VRAM)
 
 
+@with_amdsmi_context
+def get_vram_info_stateless(physical_device_ids: list[int]) -> list[tuple[int, int]]:
+    """Return free and total VRAM bytes without creating a HIP context."""
+    from amdsmi import amdsmi_get_gpu_memory_usage
+
+    handles = amdsmi_get_processor_handles()
+    result = []
+    for device_id in physical_device_ids:
+        handle = handles[device_id]
+        total = amdsmi_get_gpu_memory_total(handle, AmdSmiMemoryType.VRAM)
+        used = amdsmi_get_gpu_memory_usage(handle, AmdSmiMemoryType.VRAM)
+        result.append((max(0, total - used), total))
+    return result
+
+
 def _get_gcn_arch() -> str:
     """Get GCN arch via amdsmi (no CUDA init), fallback to torch.cuda.
     Called once at module level; result stored in _GCN_ARCH.
@@ -1213,9 +1228,11 @@ class RocmPlatform(Platform):
         return torch.cuda.max_memory_allocated(device)
 
     @classmethod
-    def free_device_memory(cls, device: torch.device | None = None) -> int:
-        free = rocm_device_memory.exact_free_memory(device)
-        return super().free_device_memory(device) if free is None else free
+    def get_device_memory_info(
+        cls, device: torch.device | None = None
+    ) -> tuple[int, int]:
+        exact = rocm_device_memory.exact_memory_info(device)
+        return super().get_device_memory_info(device) if exact is None else exact
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
