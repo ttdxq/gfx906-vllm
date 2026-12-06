@@ -79,17 +79,47 @@ def _is_integrated_gpu(device: torch.device) -> bool:
 _BYTE_CONTAINERS = frozenset(
     {torch.uint8, torch.int8, torch.float8_e8m0fnu, torch.float4_e2m1fn_x2}
 )
+_ROCM_WEIGHT_COPY_CHUNK_BYTES = 32 * 1024 * 1024
+
+
+def _copy_through_host_buffer(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+    chunk_size = _ROCM_WEIGHT_COPY_CHUNK_BYTES // max(
+        src.element_size(), dst.element_size()
+    )
+    if src.numel() <= chunk_size:
+        return dst.copy_(src.clone(memory_format=torch.contiguous_format))
+
+    if src.is_contiguous() and dst.is_contiguous():
+        src_flat = src.view(-1)
+        dst_flat = dst.view(-1)
+        staging = torch.empty(chunk_size, dtype=src.dtype, device="cpu")
+        for offset in range(0, src_flat.numel(), chunk_size):
+            chunk = src_flat[offset : offset + chunk_size]
+            host = staging[: chunk.numel()].copy_(chunk)
+            dst_flat[offset : offset + chunk_size].copy_(host)
+        return dst
+
+    # Bisect the largest dimension to bound the host copy for any weight shape.
+    dim = max(range(src.ndim), key=src.size)
+    first = src.size(dim) // 2
+    last = src.size(dim) - first
+    _copy_through_host_buffer(dst.narrow(dim, 0, first), src.narrow(dim, 0, first))
+    _copy_through_host_buffer(
+        dst.narrow(dim, first, last), src.narrow(dim, first, last)
+    )
+    return dst
 
 
 def copy_weight_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
     """`dst.copy_(src)` for weight loaders.
 
     Model-specific weight loaders should call this instead of `.copy_()` when
-    copying a checkpoint tensor to the device. Off integrated GPUs it is a
-    plain `copy_`, except that a copy between two byte containers (`uint8`,
-    `int8`, `float8_e8m0fnu`, `float4_e2m1fn_x2`) keeps the bytes, where
-    `copy_` would convert E8M0 scales by value. Float8 value formats still
-    convert by value.
+    copying a checkpoint tensor to the device. Copies between byte
+    containers (`uint8`, `int8`, `float8_e8m0fnu`, `float4_e2m1fn_x2`)
+    preserve the bytes. Float8 value formats still convert by value.
+
+    On ROCm, stage external pageable CPU storage through ordinary host
+    memory. Direct copies from file mappings can return incorrect bytes.
 
     On integrated GPUs, a host-to-device copy straight from a safetensors mmap
     takes its page faults inside the driver copy, which is several times slower
@@ -104,6 +134,16 @@ def copy_weight_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
         and dst.dtype in _BYTE_CONTAINERS
     ):
         src = src.view(dst.dtype)
+    if (
+        dst.device.type == "cuda"
+        and src.device.type == "cpu"
+        and current_platform.is_rocm()
+        and src.layout == torch.strided
+        and dst.layout == torch.strided
+        and not src.untyped_storage().resizable()
+        and not src.is_pinned()
+    ):
+        return _copy_through_host_buffer(dst, src.expand(dst.shape))
     if (
         src.device.type == "cpu"
         and src.dtype == dst.dtype

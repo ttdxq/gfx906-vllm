@@ -3,9 +3,11 @@
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import safe_open, save_file
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
     MPLinearKernel,
@@ -25,6 +27,7 @@ from vllm.model_executor.utils import (
     retire_parameter,
     set_kernel_parameter,
 )
+from vllm.platforms import current_platform
 
 
 @pytest.fixture
@@ -523,6 +526,50 @@ def test_copy_weight_prefault_maps_the_mmap_view(
         assert mapped_bytes() < src.nbytes
         copy_weight_(torch.empty_like(src, device="meta"), src)
         assert mapped_bytes() >= src.nbytes
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm H2D staging")
+@pytest.mark.parametrize(
+    "contiguous", [True, False], ids=["slabs", "strided_broadcast"]
+)
+def test_copy_weight_stages_mmap_in_bounded_chunks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, contiguous: bool
+) -> None:
+    chunk_bytes = 32
+    monkeypatch.setattr(
+        "vllm.model_executor.utils._ROCM_WEIGHT_COPY_CHUNK_BYTES", chunk_bytes
+    )
+    path = tmp_path / "weights"
+    path.write_bytes(bytes(range(128)))
+    mapped = torch.from_numpy(np.memmap(path, mode="c", dtype=np.uint8)).reshape(8, 16)
+    source = mapped if contiguous else mapped[3:4, ::2]
+    staged_bytes = []
+    staging_pointers = set()
+
+    class ObserveDeviceCopies(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.copy_.default and args[0].is_cuda:
+                dst, src = args[:2]
+                assert src.device.type == "cpu"
+                assert src.untyped_storage().resizable()
+                staging_pointers.add(src.untyped_storage().data_ptr())
+                staged_bytes.append(
+                    src.numel() * max(src.element_size(), dst.element_size())
+                )
+            return func(*args, **(kwargs or {}))
+
+    for dtype in (torch.int8, torch.float16):
+        dst = torch.empty((8, 16 if contiguous else 5), dtype=dtype, device="cuda")
+        if not contiguous:
+            dst = dst.T
+        staging_pointers.clear()
+        with ObserveDeviceCopies():
+            assert copy_weight_(dst, source) is dst
+        torch.testing.assert_close(dst.cpu(), source.expand(dst.shape).to(dtype))
+        if contiguous:
+            assert len(staging_pointers) == 1
+    assert len(staged_bytes) > 2
+    assert max(staged_bytes) <= chunk_bytes
 
 
 @pytest.mark.parametrize(

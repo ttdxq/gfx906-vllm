@@ -27,6 +27,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.utils import copy_weight_
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -382,7 +383,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                         f"Shape mismatch for {name}: expected "
                         f"{tuple(buffer.shape)}, got {tuple(loaded_weight.shape)}"
                     )
-                buffer.copy_(loaded_weight.to(device=buffer.device, dtype=buffer.dtype))
+                copy_weight_(buffer, loaded_weight)
                 loaded.add(name)
                 continue
             if name.startswith(shard_prefix) and name.endswith(".weight"):
