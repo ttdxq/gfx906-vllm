@@ -795,6 +795,30 @@ def test_qsa_select_bounds_columns_to_max_seq_len(
 
 
 @requires_qsa_kernels
+def test_qsa_skips_scoring_when_all_visible_groups_fit(monkeypatch):
+    device = "cuda"
+    args = (
+        torch.randn(6, 2, 32, dtype=torch.float16, device=device),
+        torch.randn(2, 8, 1, 32, dtype=torch.float16, device=device),
+        torch.tensor([[1], [0]], dtype=torch.int32, device=device),
+        torch.tensor([0, 0, 0, 1, 1, -1], dtype=torch.int32, device=device),
+        torch.tensor([0, 15, 18, 3, 6, 0], dtype=torch.int32, device=device),
+        torch.tensor([19, 7], dtype=torch.int32, device=device),
+        16,
+        4,
+    )
+    expected = qsa_ops.qsa_select_paged_tokens(*args)
+
+    def unexpected_score(*args, **kwargs):
+        pytest.fail("All visible groups fit in the selection")
+
+    monkeypatch.setattr(qsa_ops, "qsa_mqa_paged", unexpected_score)
+    actual = qsa_ops.qsa_select_paged_tokens(*args, max_seq_len=19)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@requires_qsa_kernels
 def test_qsa_prefill_peak_fits_one_score_slice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -814,11 +838,11 @@ def test_qsa_prefill_peak_fits_one_score_slice(
     expected = qsa_ops.qsa_select_paged_tokens(*args).sort(dim=1).values
 
     monkeypatch.setattr(qsa_ops, "_LOGITS_WORKSPACE_BYTES", workspace_bytes)
-    torch.cuda.synchronize()
-    before = torch.cuda.memory_allocated(q.device)
-    torch.cuda.reset_peak_memory_stats(q.device)
+    torch.accelerator.synchronize()
+    before = torch.accelerator.memory_allocated(q.device)
+    torch.accelerator.reset_peak_memory_stats(q.device)
     actual = qsa_ops.qsa_select_paged_tokens(*args)
-    peak = torch.cuda.max_memory_allocated(q.device) - before
+    peak = torch.accelerator.max_memory_allocated(q.device) - before
 
     # The score matrix dominates the temporary memory. Allow space for top-k
     # scratch, but require adjacent score slices not to overlap.
@@ -887,9 +911,7 @@ def test_qsa_sparse_paged_attention_matches_reference(
     indexer_budget = 2048
     indexer_compress_ratio = 4
     selection_width = indexer_budget + indexer_compress_ratio - 1
-    q = torch.randn(
-        num_rows, num_query_heads, head_dim, device="cuda", dtype=dtype
-    )
+    q = torch.randn(num_rows, num_query_heads, head_dim, device="cuda", dtype=dtype)
     kv_cache = torch.randn(
         num_cache_blocks,
         page_size,

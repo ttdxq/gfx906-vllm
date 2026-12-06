@@ -349,12 +349,17 @@ def _expand_qsa_indices_kernel(
     is_expanded = columns < expanded_count
     block_rank = columns // COMPRESS_RATIO
     offset = columns % COMPRESS_RATIO
-    safe_rank = tl.minimum(block_rank, BLOCK_TOPK - 1)
-    block = tl.load(
-        block_indices_ptr + row * stride_blocks_row + safe_rank * stride_blocks_column,
-        mask=(row < rows) & is_expanded,
-        other=-1,
-    )
+    if block_indices_ptr is None:
+        block = block_rank
+    else:
+        safe_rank = tl.minimum(block_rank, BLOCK_TOPK - 1)
+        block = tl.load(
+            block_indices_ptr
+            + row * stride_blocks_row
+            + safe_rank * stride_blocks_column,
+            mask=(row < rows) & is_expanded,
+            other=-1,
+        )
     expanded = block * COMPRESS_RATIO + offset
     tail_offset = columns - expanded_count
     is_tail = (
@@ -973,7 +978,7 @@ def qsa_mqa_paged(
 
 
 def expand_qsa_block_indices_cuda(
-    block_indices: torch.Tensor,
+    block_indices: torch.Tensor | None,
     query_positions: torch.Tensor,
     sequence_lengths: torch.Tensor,
     token_to_req: torch.Tensor,
@@ -981,14 +986,19 @@ def expand_qsa_block_indices_cuda(
     token_topk: int,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Expand compressed blocks and compact the causal tail of the open group."""
-    if not block_indices.is_cuda or not HAS_TRITON:
+    """Expand selected blocks, or all visible blocks when selection is implicit."""
+    if (
+        not HAS_TRITON
+        or not query_positions.is_cuda
+        or (block_indices is not None and not block_indices.is_cuda)
+    ):
         raise RuntimeError("QSA index expansion requires a GPU and Triton")
     if token_topk % compress_ratio:
         raise ValueError("QSA token top-k must be divisible by compression ratio")
     block_topk = token_topk // compress_ratio
     output_width = token_topk + compress_ratio - 1
-    if block_indices.shape != (query_positions.numel(), block_topk):
+    rows = query_positions.numel()
+    if block_indices is not None and block_indices.shape != (rows, block_topk):
         raise ValueError("QSA compressed top-k has an invalid shape")
     if token_to_req.shape != query_positions.shape:
         raise ValueError("QSA request mapping must match query positions")
@@ -996,28 +1006,28 @@ def expand_qsa_block_indices_cuda(
         raise ValueError("QSA request sequence lengths must be nonempty")
     if out is None:
         out = torch.empty(
-            (block_indices.shape[0], output_width),
+            (rows, output_width),
             dtype=torch.int32,
-            device=block_indices.device,
+            device=query_positions.device,
         )
-    elif out.shape != (block_indices.shape[0], output_width):
+    elif out.shape != (rows, output_width):
         raise ValueError("QSA expansion output has an invalid shape")
-    if not block_indices.shape[0]:
+    if not rows:
         return out
     column_block = 256
     launch_qsa(
         _expand_qsa_indices_kernel,
-        (block_indices.shape[0], triton.cdiv(output_width, column_block)),
+        (rows, triton.cdiv(output_width, column_block)),
         block_indices,
         query_positions,
         sequence_lengths,
         token_to_req,
         out,
-        block_indices.stride(0),
-        block_indices.stride(1),
+        block_indices.stride(0) if block_indices is not None else 0,
+        block_indices.stride(1) if block_indices is not None else 0,
         out.stride(0),
         out.stride(1),
-        block_indices.shape[0],
+        rows,
         sequence_lengths.shape[0],
         BLOCK_TOPK=block_topk,
         COMPRESS_RATIO=compress_ratio,
@@ -1058,6 +1068,22 @@ def qsa_select_paged_tokens(
     if columns == 0:
         return out.fill_(-1)
     block_topk = token_topk // compress_ratio
+    if (
+        current_platform.is_rocm()
+        and max_seq_len is not None
+        and max_seq_len // compress_ratio <= min(block_topk, columns)
+    ):
+        # ROCm top-k emits every visible group in positional order when all
+        # fit. The open group's causal tail is expanded in the same launch.
+        return expand_qsa_block_indices_cuda(
+            None,
+            query_positions,
+            sequence_lengths,
+            token_to_req,
+            compress_ratio,
+            token_topk,
+            out,
+        )
     _, logit_stride = _gfx906_prefill_score_layout(
         q, k_cache, columns, single_row_decode
     )
