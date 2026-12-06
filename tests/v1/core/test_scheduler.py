@@ -3662,7 +3662,8 @@ def _model_output(scheduler, output, sampled):
     )
 
 
-def test_spec_decode_padding_first_decode_step():
+@pytest.mark.parametrize("prefill_threshold", [0, 2])
+def test_spec_decode_padding_first_decode_step(prefill_threshold):
     """A request taking its first decode step (whole prompt already computed via
     a prefix-cache hit) is padded with placeholder (-1) spec tokens so it enters
     the worker with the same 1 + num_spec_tokens shape as the other speculative
@@ -3673,6 +3674,7 @@ def test_spec_decode_padding_first_decode_step():
         num_speculative_tokens=num_spec,
         enable_prefix_caching=True,
         block_size=16,
+        long_prefill_token_threshold=prefill_threshold,
     )
     # Two identical 33-token prompts: 2 full blocks (32 tokens) get cached, so a
     # second identical request hits num_computed == num_prompt_tokens - 1.
