@@ -160,6 +160,22 @@ def tune_prefill_probe(
         record_measurement(tokens, samples, available)
         if (
             stop_when_saturated
+            and len(context_measurements) > 1
+            and all(capacity < 1 for _, capacity in context_measurements.values())
+        ):
+            rate, capacity = context_measurements[tokens]
+            # The next doubling is useful only while its modest rate gain
+            # pays for the KV capacity it displaces. Ignore small variations
+            # in the measured score and preserve material throughput gains.
+            if any(
+                prev_rate >= rate * (1 - 2 * _PREFILL_SCORE_TOLERANCE)
+                and capacity < prev_capacity * (1 - _PREFILL_SCORE_TOLERANCE)
+                and scores[tokens] * capacity < scores[prev] * prev_capacity
+                for prev, (prev_rate, prev_capacity) in context_measurements.items()
+            ):
+                break
+        if (
+            stop_when_saturated
             and len(scores) > 1
             and select_prefill_probe(scores) < tokens
         ):

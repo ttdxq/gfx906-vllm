@@ -166,6 +166,36 @@ def test_prefill_slow_trial_triggers_a_third_measurement():
     assert not prefill_trials_disagree([8.7, 8.8])
 
 
+@pytest.mark.parametrize(("larger_rate", "expect_largest"), [(105, False), (125, True)])
+def test_auto_context_stops_when_a_larger_probe_displaces_too_much_kv(
+    larger_rate, expect_largest
+):
+    sizes = [4096, 2048, 1024]
+    rates = {1024: 100, 2048: larger_rate, 4096: 140}
+    memory = {1024: 900, 2048: 700, 4096: 600}
+    sampled = set()
+
+    def profile(tokens):
+        return [memory[tokens]], [1000]
+
+    def sample(tokens, available):
+        sampled.add(tokens)
+        return [(1, tokens / rates[tokens], None)]
+
+    selected, _, _ = tune_prefill_probe(
+        sizes[-1],
+        sizes,
+        *profile(sizes[-1]),
+        profile,
+        sample,
+        score_expert_cache=False,
+        stop_when_saturated=True,
+        full_context_bytes=[2000],
+    )
+    assert (sizes[0] in sampled) == expect_largest
+    assert selected == (4096 if expect_largest else 1024)
+
+
 @pytest.mark.parametrize(("tokens", "expected_samples"), [(16384, []), (8192, [8192])])
 def test_prefill_skips_ranking_when_only_one_probe_can_fit(tokens, expected_samples):
     memory = [12 * GiB_bytes, 9 * GiB_bytes]
