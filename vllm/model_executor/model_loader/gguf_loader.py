@@ -28,6 +28,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     get_gguf_weight_type_map,
     gguf_quant_weights_iterator,
 )
+from vllm.transformers_utils.gguf_utils import reuse_gguf_metadata
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 if TYPE_CHECKING:
@@ -248,6 +249,7 @@ class GGUFModelLoader(BaseModelLoader):
             self._get_weights_iterator(model_config, local_model_path, gguf_weights_map)
         )
 
+    @reuse_gguf_metadata()
     def load_model(
         self,
         vllm_config: VllmConfig,

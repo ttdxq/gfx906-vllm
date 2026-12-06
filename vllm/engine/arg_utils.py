@@ -123,6 +123,7 @@ from vllm.platforms import CpuArchEnum, current_platform
 from vllm.plugins import load_general_plugins
 from vllm.ray.lazy_utils import is_in_ray_actor, is_ray_initialized
 from vllm.transformers_utils.config import maybe_override_with_speculators
+from vllm.transformers_utils.gguf_utils import reuse_gguf_metadata
 from vllm.transformers_utils.repo_utils import get_model_path
 from vllm.transformers_utils.utils import is_cloud_storage, is_gguf
 from vllm.utils.argparse_utils import (
@@ -2287,6 +2288,7 @@ class EngineArgs:
             config = dataclasses.replace(config, log_level=self.log_level)
         return config
 
+    @reuse_gguf_metadata()
     def create_engine_config(
         self,
         usage_context: UsageContext | None = None,

@@ -12,7 +12,24 @@ from vllm.config import ModelConfig
 from vllm.config.load import LoadConfig
 from vllm.model_executor.model_loader.gguf_loader import GGUFModelLoader
 from vllm.model_executor.model_loader.weight_utils import download_gguf
-from vllm.transformers_utils.gguf_utils import maybe_patch_hf_config_from_gguf
+from vllm.transformers_utils.gguf_utils import (
+    maybe_patch_hf_config_from_gguf,
+    read_gguf,
+    reuse_gguf_metadata,
+)
+
+
+def test_gguf_readers_are_scoped_and_keep_writable_mappings_private(tmp_path):
+    path = tmp_path / "weights.gguf"
+    with patch("gguf.GGUFReader", side_effect=lambda *a, **kw: object()):
+        with reuse_gguf_metadata():
+            reader = read_gguf(path)
+            with reuse_gguf_metadata():
+                assert read_gguf(str(path)) is reader
+            assert read_gguf(path, "c") is not read_gguf(path, "c")
+            assert read_gguf(path, "r+") is not reader
+        with reuse_gguf_metadata():
+            assert read_gguf(path) is not reader
 
 
 @pytest.fixture
