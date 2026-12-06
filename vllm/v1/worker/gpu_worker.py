@@ -1413,10 +1413,7 @@ class Worker(WorkerBase):
                 # enough live KV to measure the additional paged workspaces.
                 torch.accelerator.empty_cache()
                 kv_cache.warmup_committable_blocks = _min_across_ranks(
-                    kv_cache.committable_blocks(
-                        margin_floor_bytes=KV_CACHE_NON_TORCH_RESERVE_BYTES
-                        + PREFILL_RUNTIME_HEADROOM
-                    )
+                    kv_cache.committable_blocks()
                 )
             if index or not after_capture:
                 run_kv_cache_sizing_warmup(
