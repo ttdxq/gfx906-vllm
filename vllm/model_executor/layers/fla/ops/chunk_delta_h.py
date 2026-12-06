@@ -31,6 +31,23 @@ def _is_gfx906_rocm() -> bool:
     )
 
 
+def _prune_chunk_delta_h_configs(
+    configs: list[triton.Config], named_args: dict, **kwargs
+) -> list[triton.Config]:
+    args = named_args | kwargs
+    if (
+        current_platform.is_rocm()
+        and (args["K"], args["V"], args["BT"]) == (128, 128, 64)
+        and all(args[name].dtype == torch.float16 for name in ("k", "w", "v"))
+        and triton.runtime.driver.active.get_current_target().arch == "gfx906"
+    ):
+        # The two 64-wide K tiles each pipeline a K load and a W load.
+        # At three stages their FP16 buffers alone occupy 64 KiB, and
+        # the dot operands need additional LDS. gfx906 has 64 KiB per block.
+        return [config for config in configs if config.num_stages == 2]
+    return configs
+
+
 def _chunk_gated_delta_rule_fwd_h_eager(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -137,6 +154,7 @@ def _chunk_gated_delta_rule_fwd_h_eager(
         for BV in [32, 64]
     ],
     key=["H", "K", "V", "BT"],
+    prune_configs_by={"early_config_prune": _prune_chunk_delta_h_configs},
     use_cuda_graph=use_cuda_graph,
 )
 @triton.jit(do_not_specialize=["T"])
