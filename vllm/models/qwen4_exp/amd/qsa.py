@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
+from weakref import WeakValueDictionary
 
 import torch
 from torch import nn
@@ -31,7 +32,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.gguf import (
     try_gguf_sigmoid_gated_out_proj_mmvq,
 )
-from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
 from vllm.platforms import current_platform
@@ -73,6 +74,10 @@ from ..common.qsa_indexer import (
     qsa_kv_cache_dtype,
 )
 from .qsa_indexer import QSAIndexer
+
+_QSA_ROPE_CACHE: WeakValueDictionary[tuple[Any, ...], RotaryEmbedding] = (
+    WeakValueDictionary()
+)
 
 
 def _rdna4_sparse_wmma_geometry(
@@ -622,11 +627,29 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        spec_config = vllm_config.speculative_config
+        target_config = (
+            spec_config and spec_config.target_model_config
+        ) or model_config
+        mm_config = target_config.multimodal_config
+        rope_factor = mrope_positions_factor(vllm_config)
+        rope_parameters = config.rope_parameters or {}
+        self._can_trim_rope_cache = (
+            vllm_config.cache_config.enable_extensible_kv_cache
+            and vllm_config.kv_transfer_config is None
+            and current_platform.opaque_attention_op()
+            and rope_factor == 1
+            and (mm_config is None or not mm_config.enable_mm_embeds)
+            and rope_parameters.get("rope_type", "default") == "default"
+            and not rope_parameters.get("use_fope")
+        )
+        self._rope_parameters = rope_parameters
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
             max_position=config.max_position_embeddings,
-            rope_parameters=config.rope_parameters,
-            mrope_positions_factor=mrope_positions_factor(vllm_config),
+            rope_parameters=rope_parameters,
+            mrope_positions_factor=rope_factor,
+            cache=_QSA_ROPE_CACHE if self._can_trim_rope_cache else None,
         )
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -703,6 +726,37 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if self.layer_name in static_context:
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         static_context[self.layer_name] = self
+
+    @torch.inference_mode()
+    def trim_rope_cache(
+        self,
+        max_position: int,
+        trimmed: dict[RotaryEmbedding, RotaryEmbedding],
+    ) -> None:
+        # Unfused paths can lift the angle table into the already-compiled model.
+        if not self._can_trim_rope_cache or not self.use_fused_qsa_prepare:
+            return
+        full_rope = self.rotary_emb
+        cache = full_rope.cos_sin_cache
+        if max_position >= cache.size(0):
+            return
+        rotary_emb = trimmed.get(full_rope)
+        if rotary_emb is None:
+            with cache.device:
+                rotary_emb = get_rope(
+                    head_size=self.head_dim,
+                    max_position=max_position,
+                    rope_parameters=self._rope_parameters,
+                    dtype=cache.dtype,
+                    mrope_positions_factor=1,
+                    cache={},
+                )
+            rotary_emb.cos_sin_cache.copy_(cache[:max_position])
+            cache_bf16 = full_rope.cos_sin_cache_bf16
+            if cache_bf16 is not None and rotary_emb.cos_sin_cache_bf16 is not None:
+                rotary_emb.cos_sin_cache_bf16.copy_(cache_bf16[:max_position])
+            trimmed[full_rope] = rotary_emb
+        self.rotary_emb = self.indexer.rotary_emb = rotary_emb
 
     def process_weights_after_loading(
         self, act_dtype: torch.dtype | None = None

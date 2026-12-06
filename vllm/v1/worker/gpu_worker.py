@@ -913,6 +913,7 @@ class Worker(WorkerBase):
             maybe_apply_startup_plan(self)
         elif split_forward:
             self.scheduler_config.max_num_forward_tokens = prefill_tokens
+            self.model_runner.resize_prefill_forward_buffers(prefill_tokens)
         else:
             self.scheduler_config.max_num_scheduled_tokens = prefill_tokens
 

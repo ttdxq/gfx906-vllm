@@ -2,16 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Model-runner state for Qwen4Exp PLE inputs."""
 
+import gc
 from typing import Any
 
 import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
+
+from .qsa import Qwen4ExpQSAAttention
 
 
 class Qwen4ExpModelState(MambaHybridModelState):
@@ -19,6 +23,25 @@ class Qwen4ExpModelState(MambaHybridModelState):
 
     def supports_prefill_forward_split(self) -> bool:
         return self._supports_mamba_prefill_forward_split()
+
+    def trim_rope_cache(self, max_model_len: int) -> None:
+        compilation_config = self.vllm_config.compilation_config
+        # A synthetic warmup or graph can exceed the live per-request context.
+        max_position = (
+            max(
+                max_model_len,
+                compilation_config.max_cudagraph_capture_size or 0,
+                self.scheduler_config.max_num_forward_tokens or self.max_num_tokens,
+            )
+            + self.vllm_config.num_speculative_tokens
+        )
+        trimmed: dict[RotaryEmbedding, RotaryEmbedding] = {}
+        for layer in compilation_config.static_forward_context.values():
+            if isinstance(layer, Qwen4ExpQSAAttention):
+                layer.trim_rope_cache(max_position, trimmed)
+        trimmed.clear()
+        # RoPE custom ops store a bound dispatch method, which forms a cycle.
+        gc.collect()
 
     def __init__(
         self,

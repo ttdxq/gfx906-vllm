@@ -700,6 +700,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         With `extensible=True`, num_blocks is a capacity: address space is
         reserved for it but only the null block is committed before capture.
         """
+        if extensible and not is_profiling:
+            trim_rope_cache = getattr(self.model_state, "trim_rope_cache", None)
+            if trim_rope_cache is not None:
+                with set_current_vllm_config(self.vllm_config):
+                    trim_rope_cache(self.max_model_len)
         # GPUWorker finalizes the PD interleave before KV cache initialization.
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
         kv_cache_config = deepcopy(kv_cache_config)
@@ -1890,6 +1895,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and (self.speculator is None or type(self.speculator) is MTPSpeculator)
             and not self.use_aux_hidden_state_outputs
         )
+
+    def resize_prefill_forward_buffers(self, num_tokens: int) -> None:
+        """Size opted-in buffers before profiling and CUDA graph capture."""
+        resize_model_buffers = getattr(self.model, "resize_forward_buffers", None)
+        if resize_model_buffers is None:
+            return
+        num_rows = max(
+            num_tokens, self.compilation_config.max_cudagraph_capture_size or 0
+        )
+        resize_model_buffers(num_rows)
+        if self.model_state.supports_mm_inputs:
+            self.model_state.encoder_runner.resize_forward_buffers(num_rows)
+        if isinstance(self.speculator, MTPSpeculator):
+            self.speculator.resize_forward_buffers(num_rows)
 
     def _execute_split_prefill(
         self, scheduler_output: SchedulerOutput, max_num_forward_tokens: int

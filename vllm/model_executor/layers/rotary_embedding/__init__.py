@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Rotary Positional Embeddings."""
 
+from collections.abc import MutableMapping
 from typing import Any
 
 import torch
@@ -34,6 +35,8 @@ def get_rope(
     rope_parameters: dict[str, Any] | None = None,
     dtype: torch.dtype | None = None,
     mrope_positions_factor: int = 4,
+    *,
+    cache: MutableMapping[tuple[Any, ...], RotaryEmbedding] | None = None,
 ) -> RotaryEmbedding:
     if dtype is None:
         dtype = torch.get_default_dtype()
@@ -67,8 +70,12 @@ def get_rope(
         dtype,
         mrope_positions_factor,
     )
-    if key in _ROPE_DICT:
-        return _ROPE_DICT[key]
+    if cache is not None:
+        key += (torch.get_default_device(),)
+    rope_cache = _ROPE_DICT if cache is None else cache
+    cached = rope_cache.get(key)
+    if cached is not None:
+        return cached
 
     if scaling_type == "bailing_mrope":
         rotary_emb = BailingMRotaryEmbedding(
@@ -314,5 +321,5 @@ def get_rope(
         )
     else:
         raise ValueError(f"Unknown RoPE scaling type {scaling_type}")
-    _ROPE_DICT[key] = rotary_emb
+    rope_cache[key] = rotary_emb
     return rotary_emb

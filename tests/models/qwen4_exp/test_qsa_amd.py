@@ -10,9 +10,7 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
-from vllm.models.qwen4_exp.amd import (
-    model as _qwen4_exp_model,  # noqa: F401
-)
+from vllm.models.qwen4_exp.amd import model as qwen4_exp_model
 from vllm.models.qwen4_exp.amd import ple_layer as ple_layer_module
 from vllm.models.qwen4_exp.amd import qsa_indexer
 from vllm.models.qwen4_exp.amd.ops import qsa as qsa_ops
@@ -38,6 +36,30 @@ requires_qsa_kernels = pytest.mark.skipif(
     not HAS_TRITON,
     reason="AMD QSA kernels require Triton",
 )
+
+
+@pytest.fixture
+def cpu_dist_init(tmp_path, default_vllm_config):
+    from vllm.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+
+    init_distributed_environment(
+        world_size=1,
+        rank=0,
+        distributed_init_method=(tmp_path / "qsa-rank").as_uri(),
+        local_rank=0,
+        backend="gloo",
+    )
+    try:
+        initialize_model_parallel(1, 1)
+        yield
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
 
 
 def test_qsa_post_load_refreshes_checkpoint_scales(tmp_path, dist_init) -> None:
@@ -99,7 +121,7 @@ def test_qsa_post_load_refreshes_checkpoint_scales(tmp_path, dist_init) -> None:
 
 @pytest.mark.parametrize("indexer_budget", [16, 32])
 def test_qsa_model_reuses_topk_storage_without_aliasing_draft(
-    tmp_path, dist_init, indexer_budget: int
+    tmp_path, cpu_dist_init, indexer_budget: int
 ) -> None:
     from transformers import Qwen4ExpTextConfig
 
@@ -167,6 +189,122 @@ def test_qsa_model_reuses_topk_storage_without_aliasing_draft(
     buffers[0].fill_(7)
     assert torch.equal(buffers[0], torch.full_like(buffers[0], 7))
     assert torch.equal(buffers[1], buffers[0])
+
+    for rows in (12, 64, 8):
+        model.resize_forward_buffers(rows)
+        assert model.topk_indices_buffer is buffers[0] is buffers[1]
+        assert buffers[0].shape == (rows, indexer_budget + 3)
+        assert buffers[0].untyped_storage().nbytes() == expected * rows // 128
+        assert draft.topk_indices_buffer.shape[0] == 128
+
+
+def test_qwen4_mtp_hidden_output_copies_into_resized_buffer(monkeypatch) -> None:
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM, Qwen4ExpModel
+
+    pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(qwen4_exp_model, "get_pp_group", lambda: pp_group)
+
+    class Backbone(torch.nn.Module):
+        forward = Qwen4ExpModel.forward
+        resize_forward_buffers = Qwen4ExpModel.resize_forward_buffers
+
+    def combine_and_mix(hidden_states, _block_output, _injection):
+        return hidden_states, hidden_states[:, :2], None
+
+    backbone = Backbone()
+    backbone.config = SimpleNamespace(hc_count=2, hidden_size=2)
+    backbone.layers = torch.nn.ModuleList()
+    backbone.start_layer = backbone.end_layer = 0
+    backbone.use_hc_sequence_parallel = False
+    backbone.return_mtp_hidden = True
+    backbone.hyper_connection_mixer = SimpleNamespace(combine_and_mix=combine_and_mix)
+    backbone.topk_indices_buffer = None
+    backbone._mtp_hidden_buffer = torch.zeros(8, 4)
+    backbone.forward = torch.compile(
+        backbone.forward, backend="aot_eager", fullgraph=True
+    )
+
+    model = SimpleNamespace(model=backbone)
+    inputs_embeds = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    positions = torch.arange(3)
+    expected_mtp = inputs_embeds.repeat(1, 2)
+    sample_hidden, mtp_hidden = backbone(None, positions, inputs_embeds=inputs_embeds)
+    torch.testing.assert_close(sample_hidden, inputs_embeds)
+    torch.testing.assert_close(mtp_hidden, expected_mtp)
+
+    original_storage = backbone._mtp_hidden_buffer.view_as(backbone._mtp_hidden_buffer)
+    backbone.resize_forward_buffers(4)
+    backbone._mtp_hidden_buffer.fill_(float("nan"))
+    output = Qwen4ExpForCausalLM.forward(
+        model, None, positions, inputs_embeds=inputs_embeds
+    )
+    torch.testing.assert_close(output, inputs_embeds)
+    torch.testing.assert_close(backbone._mtp_hidden_buffer[:3], expected_mtp)
+    assert backbone._mtp_hidden_buffer[3].isnan().all()
+    assert original_storage.count_nonzero() == 0
+
+
+def test_qsa_rope_cache_trims_shared_default_angles_before_capture(
+    tmp_path, cpu_dist_init
+) -> None:
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
+
+    config = Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        hidden_size=128,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=256,
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        eos_token_id=1,
+        ple_layer_ids=[],
+        max_position_embeddings=512,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10_000_000,
+            "partial_rotary_factor": 0.25,
+            "mrope_section": [11, 11, 10],
+            "mrope_interleaved": True,
+        },
+    )
+    config.save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), dtype="half", max_model_len=128),
+    )
+    vllm_config.cache_config.enable_extensible_kv_cache = True
+    with set_current_vllm_config(vllm_config):
+        target, draft, other = [
+            Qwen4ExpQSAAttention(
+                vllm_config=vllm_config,
+                config=config,
+                layer_id=i,
+                prefix=f"model.layers.{i}.self_attn",
+            )
+            for i in range(3)
+        ]
+        original = other.rotary_emb.cos_sin_cache
+        assert target.rotary_emb is draft.rotary_emb is other.rotary_emb
+        trimmed = {}
+        target.trim_rope_cache(130, trimmed)
+        draft.trim_rope_cache(130, trimmed)
+
+    assert target.rotary_emb is target.indexer.rotary_emb is draft.rotary_emb
+    assert draft.rotary_emb is draft.indexer.rotary_emb
+    assert other.rotary_emb.cos_sin_cache is original
+    assert original.shape == (512, 64)
+    cache = target.rotary_emb.cos_sin_cache
+    assert cache.shape == (130, 64)
+    assert cache.untyped_storage().nbytes() == cache.nbytes
+    torch.testing.assert_close(cache, original[:130], rtol=0, atol=0)
 
 
 def test_ple_ngram_embedding_custom_op_uses_resident_weight(

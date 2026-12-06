@@ -61,6 +61,19 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=self.device
         )
 
+    def resize_forward_buffers(self, num_rows: int) -> None:
+        resize_model_buffers = getattr(self.model, "resize_forward_buffers", None)
+        if resize_model_buffers is not None:
+            resize_model_buffers(num_rows)
+        if self.hidden_states.size(0) != num_rows:
+            self.hidden_states = self.hidden_states.new_zeros(
+                (num_rows, self.hidden_size)
+            )
+        if self.inputs_embeds is not None and self.inputs_embeds.size(0) != num_rows:
+            self.inputs_embeds = self.inputs_embeds.new_zeros(
+                (num_rows, self.hidden_size)
+            )
+
     def _prefill_capture_inputs(
         self,
     ) -> tuple[InputBuffers, list[list[AttentionGroup]]]:
