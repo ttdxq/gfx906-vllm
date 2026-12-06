@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+MIN_STAGING_TOKENS = 32
 
 
 @triton.jit
@@ -266,7 +267,7 @@ def get_gguf_moe_staging(
     if (
         not (w1_offloaded or w2_offloaded)
         or not x.is_cuda
-        or x.shape[0] < 32
+        or x.shape[0] < MIN_STAGING_TOKENS
         or topk_ids.numel() < 2 * w1.shape[0]
         or torch.cuda.is_current_stream_capturing()
     ):

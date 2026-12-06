@@ -65,17 +65,21 @@ def test_flash_gguf_default_policy_uses_text_config(tmp_path, variant):
 
 
 @pytest.mark.parametrize("top_k", [2, 10])
-@pytest.mark.parametrize("num_tokens", [1, 2, 3, 5])
+@pytest.mark.parametrize(
+    "num_tokens,experts", [(1, 16), (2, 16), (3, 16), (5, 16), (12, 96)]
+)
 @pytest.mark.parametrize("cache_env", [None, "1"])
 @torch.inference_mode()
-def test_cached_fused_moe_matches_original(monkeypatch, top_k, num_tokens, cache_env):
+def test_cached_fused_moe_matches_original(
+    monkeypatch, top_k, num_tokens, experts, cache_env
+):
     from vllm.model_executor.layers.quantization import gguf as gg
     from vllm.model_executor.layers.quantization import gguf_moe_expert_cache as ec
     from vllm.model_executor.layers.quantization import gguf_moe_staging as gs
 
     device = torch.device("cuda", torch.cuda.current_device())
     module = torch.nn.Module()
-    for name, shape in [("w1", (16, 512, 256)), ("w2", (16, 256, 256))]:
+    for name, shape in [("w1", (experts, 512, 256)), ("w2", (experts, 256, 256))]:
         packed = gguf.quantize(
             (torch.randn(shape) * 0.01).numpy(), gguf.GGMLQuantizationType.Q8_0
         )
@@ -88,13 +92,23 @@ def test_cached_fused_moe_matches_original(monkeypatch, top_k, num_tokens, cache
     cache = GGUFMoEExpertCache(device, pool)
     monkeypatch.setitem(gs._STAGING, device, pool)
     monkeypatch.setitem(ec._CACHES, device, cache)
-    prompt = torch.randint(16, (32, top_k), device=device, dtype=torch.int32)
+    prompt = torch.randint(experts, (32, top_k), device=device, dtype=torch.int32)
     x = torch.randn(num_tokens, 256, device=device, dtype=torch.float16)
     routes = prompt[:num_tokens]
     weights = torch.softmax(torch.randn(num_tokens, top_k, device=device), dim=-1)
     args = (x, module.w1, module.w2, weights, routes, 8, 8, "silu", True, True)
     monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE", "0")
-    expected = gg.fused_moe_gguf(*args, expert_cache_default=True).clone()
+    cache_supported = False
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        cache_supported = on_gfx906()
+    sparse = 4 * num_tokens * top_k <= experts
+    with monkeypatch.context() as reference:
+        if sparse and cache_supported:
+            # Compare the same MMVQ arithmetic with and without resident pointers.
+            reference.setattr(gg, "_gguf_moe_mmq_min_tokens", lambda: num_tokens + 1)
+        expected = gg.fused_moe_gguf(*args, expert_cache_default=True).clone()
     assert cache.steps == 0
     if cache_env is None:
         monkeypatch.delenv("VLLM_GGUF_MOE_EXPERT_CACHE", raising=False)
@@ -108,12 +122,7 @@ def test_cached_fused_moe_matches_original(monkeypatch, top_k, num_tokens, cache
             expert_cache_decode_tokens=num_tokens,
         )
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    cache_supported = False
-    if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx906
-
-        cache_supported = on_gfx906()
-    assert cache.steps == (3 if cache_supported and num_tokens < 5 else 0)
+    assert cache.steps == (3 if cache_supported and (num_tokens < 5 or sparse) else 0)
 
 
 @pytest.mark.parametrize("interval", [1, 4])

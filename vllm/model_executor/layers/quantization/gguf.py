@@ -40,6 +40,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
+    MIN_STAGING_TOKENS,
     GGUFMoEStaging,
     get_gguf_moe_staging,
     use_gfx906_gguf_expert_cache,
@@ -2104,8 +2105,13 @@ def _fused_moe_gguf(
             if is_decode is None:
                 is_decode = 0 < num_tokens <= expert_cache_decode_tokens
             entry = None
-            # Preserve grouped MMQ when a large decode batch can reuse experts.
-            if not is_decode or not (
+            # For sparse decode batches even disjoint routes touch only a
+            # fraction of the experts. Grouped MMQ reads the original weights,
+            # whereas indirect MMVQ keeps using the resident expert rows.
+            sparse_routes = (
+                num_tokens < MIN_STAGING_TOKENS and 4 * topk_ids.numel() <= w1.shape[0]
+            )
+            if not is_decode or sparse_routes or not (
                 _gguf_moe_use_mmq(qweight_type, num_tokens)
                 or _gguf_moe_use_mmq(qweight_type2, num_tokens)
             ):
