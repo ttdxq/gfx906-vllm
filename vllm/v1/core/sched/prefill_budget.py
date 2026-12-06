@@ -30,10 +30,18 @@ def prefill_probe_sizes(
     free_memory: int | None = None,
     *,
     reserved_memory: int = 0,
+    split_forward: bool = False,
 ) -> list[int]:
-    """Try faster chunks first, with enough slots for a full decode batch."""
+    """Provide probe sizes with enough slots for a full decode batch."""
     minimum = min(max_num_batched_tokens, max(decode_batch_tokens, 256))
-    candidates = {max_num_batched_tokens, 12288, 8192, 4096, 2048, 768, minimum}
+    if split_forward:
+        candidates = {max_num_batched_tokens}
+        tokens = minimum
+        while tokens < max_num_batched_tokens:
+            candidates.add(tokens)
+            tokens *= 2
+    else:
+        candidates = {max_num_batched_tokens, 12288, 8192, 4096, 2048, 768, minimum}
     return [
         tokens
         for tokens in sorted(candidates, reverse=True)
@@ -85,18 +93,25 @@ def tune_prefill_probe(
     sample: Callable[[int, list[int] | None], list[PrefillSample]],
     *,
     score_expert_cache: bool,
+    stop_when_saturated: bool = False,
+    full_context_bytes: list[int] | None = None,
 ) -> tuple[int, list[int], list[int]]:
     """Compare warmed rates starting at a probe measured to fit in memory."""
     smaller = (
         next((size for size in sizes if size < tokens), None)
-        if score_expert_cache
+        if score_expert_cache and not stop_when_saturated
         else None
     )
     # The preceding memory profile already measured the workspace at this size.
     if tokens == sizes[0] and smaller is None:
         return tokens, available, margins
 
-    def score(tokens: int, samples: list[PrefillSample]) -> float:
+    scores: dict[int, float] = {}
+    context_measurements: dict[int, tuple[float, float]] = {}
+
+    def record_measurement(
+        tokens: int, samples: list[PrefillSample], memory: list[int]
+    ) -> None:
         def time_trial() -> float:
             return max(seconds for _, seconds, _ in sample(tokens, None))
 
@@ -122,9 +137,18 @@ def tune_prefill_probe(
                 100 * coverage,
                 weighted_rate,
             )
-        return weighted_rate
+        scores[tokens] = weighted_rate
+        if full_context_bytes is not None:
+            capacity = min(
+                (
+                    free / need
+                    for free, need in zip(memory, full_context_bytes, strict=True)
+                    if need
+                ),
+                default=1.0,
+            )
+            context_measurements[tokens] = rate, capacity
 
-    scores: dict[int, float] = {}
     while True:
         # Kernel dispatch and padding can make throughput nonmonotonic.
         samples = sample(tokens, available)
@@ -133,7 +157,13 @@ def tune_prefill_probe(
         if not scores and larger is None and smaller is None:
             # The first sample supplies the peaks, but no ranking is needed.
             return tokens, available, margins
-        scores[tokens] = score(tokens, samples)
+        record_measurement(tokens, samples, available)
+        if (
+            stop_when_saturated
+            and len(scores) > 1
+            and select_prefill_probe(scores) < tokens
+        ):
+            break
         if larger is None:
             break
         tokens = larger
@@ -145,8 +175,33 @@ def tune_prefill_probe(
         tokens = smaller
         available, margins = profile(tokens)
         if min(margins) >= 0:
-            scores[tokens] = score(tokens, sample(tokens, available))
+            record_measurement(tokens, sample(tokens, available), available)
     best_tokens = select_prefill_probe(scores)
+    if context_measurements and all(
+        capacity < 1 for _, capacity in context_measurements.values()
+    ):
+        # Compare relative throughput and capacity changes within the measured
+        # throughput plateau. Leave throughput selection intact if the full
+        # context already fits.
+        peak_rate = max(rate for rate, _ in context_measurements.values())
+        rate_floor = peak_rate * (1 - 2 * _PREFILL_SCORE_TOLERANCE)
+        best_tokens = select_prefill_probe(
+            {
+                tokens: scores[tokens] * capacity
+                for tokens, (rate, capacity) in context_measurements.items()
+                if rate >= rate_floor
+            }
+        )
+        rate, capacity = context_measurements[best_tokens]
+        logger.info(
+            "Auto prefill context trade-off favors %d tokens (%+.1f%% "
+            "throughput versus measured peak %.1f tokens/s, %.1f%% of the "
+            "full-context KV budget on the most constrained GPU)",
+            best_tokens,
+            100 * (rate / peak_rate - 1),
+            peak_rate,
+            100 * capacity,
+        )
     if tokens != best_tokens:
         # A larger probe can retain workspace. Recheck the winner with the
         # current allocator state before committing KV.

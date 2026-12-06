@@ -641,7 +641,7 @@ class Scheduler(SchedulerInterface):
         # to the boundary. A block too wide for one chunk advances sub-block
         # and re-aligns at the next boundary.
         if end < prefill_end:
-            max_prefill_tokens = self.max_num_scheduled_tokens
+            max_prefill_tokens = self._request_prefill_budget(request)
             long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
             if long_prefill_threshold > 0:
                 max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
@@ -727,6 +727,21 @@ class Scheduler(SchedulerInterface):
         if 0 < remaining < self.num_prefill_lookahead:
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
+
+    def _request_prefill_budget(self, request: Request) -> int:
+        """Keep requests that need per-token scores within one physical forward."""
+        forward_tokens = self.scheduler_config.max_num_forward_tokens
+        if forward_tokens is not None:
+            params = request.sampling_params
+            if (
+                params is None
+                or params.prompt_logprobs is not None
+                or params.prompt_logprob_token_ids is not None
+                or request.num_output_placeholders
+                or request.spec_token_ids
+            ):
+                return min(forward_tokens, self.max_num_scheduled_tokens)
+        return self.max_num_scheduled_tokens
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
@@ -849,7 +864,10 @@ class Scheduler(SchedulerInterface):
             ):
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(
-                num_new_tokens, token_budget, input_budget - draft_slots
+                num_new_tokens,
+                token_budget,
+                input_budget - draft_slots,
+                self._request_prefill_budget(request),
             )
 
             # Make sure the input position does not exceed the max model len.
@@ -1365,7 +1383,11 @@ class Scheduler(SchedulerInterface):
                     # compute to a cadence-aligned step.
                     break
                 else:
-                    request_token_budget = min(token_budget, input_budget - draft_slots)
+                    request_token_budget = min(
+                        token_budget,
+                        input_budget - draft_slots,
+                        self._request_prefill_budget(request),
+                    )
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(

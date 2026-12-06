@@ -203,9 +203,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             max_query_len=(
                 int(max_query_len) if input_batch.decode_graph_eligible else None
             ),
-            need_eager=is_profile,
+            need_eager=is_profile or input_batch.logical_prefill_end is not None,
             dp_sync_state=dp_sync_state,
             parallel_config=self.vllm_config.parallel_config,
+            max_num_tokens=self.vllm_config.scheduler_config.max_num_forward_tokens,
         )
         num_tokens_across_dp = (
             prefill_batch_sync.num_tokens_across_dp

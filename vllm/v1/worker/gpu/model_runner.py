@@ -156,6 +156,7 @@ from vllm.v1.worker.gpu.lora_utils import (
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
@@ -178,6 +179,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
 )
+from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
     get_max_chunk_logits,
@@ -1111,11 +1113,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dummy_mm_inputs, mm_budget
                 )
 
-        profile_tokens = self.max_num_tokens
-        if self.scheduler_config.auto_prefill_chunk_size:
-            profile_tokens = (
-                self.scheduler_config.max_num_scheduled_tokens or profile_tokens
-            )
+        profile_tokens = self.scheduler_config.max_num_forward_tokens
+        if profile_tokens is None and self.scheduler_config.auto_prefill_chunk_size:
+            profile_tokens = self.scheduler_config.max_num_scheduled_tokens
+        profile_tokens = profile_tokens or self.max_num_tokens
         hidden_states, sample_hidden_states = self._dummy_run(
             profile_tokens,
             skip_attn=True,
@@ -1866,6 +1867,174 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
+    def supports_prefill_forward_split(self) -> bool:
+        """Whether logical prefill steps can contain several bounded forwards."""
+        return (
+            self.max_num_reqs == 1
+            and self.dp_size == 1
+            and not self.use_pp
+            and self.pcp_manager is None
+            and not self.use_dcp
+            and not self.parallel_config.use_ubatching
+            and not self.parallel_config.enable_eplb
+            and not self.is_pooling_model
+            and not self.is_encoder_decoder
+            and not self.model_config.is_mm_prefix_lm
+            and not self.cache_config.use_replayssm
+            and not self.cache_config.use_kda_recoverssm
+            and self.lora_config is None
+            and self.vllm_config.kv_transfer_config is None
+            and self.vllm_config.ec_transfer_config is None
+            and not self.vllm_config.aux_output_config.enabled
+            and self.model_state.supports_prefill_forward_split()
+            and (self.speculator is None or type(self.speculator) is MTPSpeculator)
+            and not self.use_aux_hidden_state_outputs
+        )
+
+    def _execute_split_prefill(
+        self, scheduler_output: SchedulerOutput, max_num_forward_tokens: int
+    ) -> None:
+        num_tokens = scheduler_output.total_num_scheduled_tokens
+        if (
+            not self.supports_prefill_forward_split()
+            or len(scheduler_output.num_scheduled_tokens) != 1
+            or scheduler_output.scheduled_spec_decode_tokens
+        ):
+            raise RuntimeError("Oversized scheduler step is not a splittable prefill.")
+        req_id = next(iter(scheduler_output.num_scheduled_tokens))
+        req_idx = self.req_states.req_id_to_index[req_id]
+        computed_tokens = int(self.req_states.num_computed_tokens_np[req_idx])
+        prefill_len = int(self.req_states.prefill_len.np[req_idx])
+        prefill_end = computed_tokens + num_tokens
+        assert self.prompt_logprobs_worker is not None
+        if (
+            prefill_end > prefill_len
+            or self.prompt_logprobs_worker.uses_prompt_logprobs[req_idx]
+            or req_id in self.prompt_logprobs_worker.token_id_scores
+        ):
+            raise RuntimeError("Oversized scheduler step is not a splittable prefill.")
+
+        logger.debug(
+            "Executing %d scheduled prefill tokens with at most %d tokens per forward",
+            num_tokens,
+            max_num_forward_tokens,
+        )
+        checkpoint = None
+        mamba_state = (
+            self.model_state
+            if isinstance(self.model_state, MambaHybridModelState)
+            and self.model_state.prefix_caching
+            else None
+        )
+        if mamba_state is not None:
+            cache_prefill_end = max(
+                int(self.req_states.prompt_len.np[req_idx]), prefill_len - 1
+            )
+            checkpoint = mamba_state.get_split_prefill_checkpoint(
+                computed_tokens, prefill_end, cache_prefill_end
+            )
+        encoder_inputs = scheduler_output.scheduled_encoder_inputs
+        while computed_tokens < prefill_end:
+            chunk_end = min(computed_tokens + max_num_forward_tokens, prefill_end)
+            if mamba_state is not None and chunk_end < prefill_end:
+                chunk_end = mamba_state.align_split_prefill_chunk_end(
+                    computed_tokens, chunk_end
+                )
+            elif (
+                mamba_state is None
+                and chunk_end - computed_tokens > 2
+                and (prefill_end - chunk_end == 1)
+            ):
+                chunk_end -= 1
+
+            logical_prefill_end = prefill_end
+            checkpoint_col = None
+            if checkpoint is not None and chunk_end >= checkpoint[0]:
+                assert mamba_state is not None
+                if (
+                    chunk_end == prefill_end
+                    and mamba_state.get_split_prefill_checkpoint(
+                        computed_tokens, chunk_end, cache_prefill_end
+                    )
+                    == checkpoint
+                ):
+                    # The last chunk uses the logical live state column already
+                    # and can export the original checkpoint with its metadata.
+                    logical_prefill_end = None
+                else:
+                    chunk_end, checkpoint_col = checkpoint
+                    checkpoint = None
+            chunk_size = chunk_end - computed_tokens
+            chunk_output = replace(
+                scheduler_output,
+                num_scheduled_tokens={req_id: chunk_size},
+                total_num_scheduled_tokens=chunk_size,
+                scheduled_encoder_inputs=encoder_inputs,
+            )
+            self._execute_model_forward(
+                chunk_output, logical_prefill_end=logical_prefill_end
+            )
+            if chunk_end == prefill_end:
+                break
+            self._advance_split_prefill(checkpoint_col)
+            encoder_inputs = {}
+            computed_tokens = chunk_end
+            self.req_states.num_computed_tokens_np[req_idx] = computed_tokens
+            self.req_states.num_computed_prefill_tokens[req_idx] = computed_tokens
+
+        if self.observability_config.cudagraph_metrics:
+            assert self.execute_model_state is not None
+            self.execute_model_state = self.execute_model_state._replace(
+                cudagraph_stats=make_cudagraph_stats(
+                    BatchExecutionDescriptor(CUDAGraphMode.NONE, num_tokens, 1),
+                    num_tokens,
+                )
+            )
+
+    def _advance_split_prefill(self, checkpoint_col: int | None) -> None:
+        """Commit a forward with no sampling or scheduler-visible output."""
+        state = self.execute_model_state
+        assert state is not None
+        self.execute_model_state = None
+        input_batch = state.input_batch
+        self.step_timing.forward_end()
+        if checkpoint_col is not None:
+            assert isinstance(self.model_state, MambaHybridModelState)
+            self.model_state.save_split_prefill_checkpoint(input_batch, checkpoint_col)
+        if self.speculator is not None:
+            # The drafter needs a KV entry for every prompt position. For an
+            # intermediate chunk it reads the next prompt token at the boundary.
+            assert self.sampler is not None and state.hidden_states is not None
+            no_sampled_tokens = torch.zeros_like(input_batch.seq_lens)
+            mm_inputs = None
+            if self.speculator.supports_mm_inputs and self.supports_mm_inputs:
+                mm_inputs = self.model_state.gather_mm_embeddings(
+                    input_batch, draft_lookahead=1
+                )
+            self.step_timing.drafter_start()
+            with self.draft_context():
+                self.speculator.propose(
+                    input_batch,
+                    state.attn_metadata,
+                    state.slot_mappings_by_layer,
+                    get_drafter_hidden_states(self.model, state.hidden_states),
+                    state.aux_hidden_states,
+                    no_sampled_tokens,
+                    no_sampled_tokens,
+                    self.req_states.last_sampled_tokens,
+                    self.req_states.next_prefill_tokens,
+                    self.sampler.sampling_states.temperature.gpu,
+                    self.sampler.sampling_states.seeds.gpu,
+                    mm_inputs=mm_inputs,
+                    num_speculative_tokens=0,
+                )
+            self.step_timing.drafter_end()
+
+        self.postprocess_num_computed_tokens(input_batch)
+        # The state already lives in the scheduler's final slot. A normal
+        # postprocess would attempt to publish at an intermediate alignment.
+        self.model_state.postprocess_state(input_batch.idx_mapping, 0)
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -1903,6 +2072,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     scheduler_output, empty_output
                 )
 
+            max_num_forward_tokens = self.scheduler_config.max_num_forward_tokens
+            if (
+                max_num_forward_tokens is not None
+                and scheduler_output.total_num_scheduled_tokens > max_num_forward_tokens
+            ):
+                return self._execute_split_prefill(
+                    scheduler_output, max_num_forward_tokens
+                )
+
+        return self._execute_model_forward(
+            scheduler_output,
+            intermediate_tensors,
+            dummy_run=dummy_run,
+            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+            is_profile=is_profile,
+            context_len=context_len,
+            valid_dummy_state_slots=valid_dummy_state_slots,
+            randomize_inputs=randomize_inputs,
+        )
+
+    def _execute_model_forward(
+        self,
+        scheduler_output: SchedulerOutput,
+        intermediate_tensors: IntermediateTensors | None = None,
+        *,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        is_profile: bool = False,
+        context_len: int = 0,
+        valid_dummy_state_slots: bool = False,
+        randomize_inputs: bool = False,
+        logical_prefill_end: int | None = None,
+    ) -> ModelRunnerOutput | IntermediateTensors | None:
+        max_num_forward_tokens = self.scheduler_config.max_num_forward_tokens
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
         num_toks = scheduler_output.total_num_scheduled_tokens
@@ -1943,7 +2146,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or logical_prefill_end is not None,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -1951,6 +2154,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            max_num_tokens=max_num_forward_tokens,
         )
 
         if batch_desc.num_tokens == 0:
@@ -1968,6 +2172,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
+            input_batch.logical_prefill_end = logical_prefill_end
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and

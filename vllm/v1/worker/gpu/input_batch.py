@@ -131,6 +131,10 @@ class InputBatch:
     # adaptive verification with batch-sharded sampling, when the budget binds.
     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
 
+    # End position of the original schedule, for a single split prefill row.
+    # The scheduler allocated the recurrent live state only at that position.
+    logical_prefill_end: int | None = None
+
     @classmethod
     def make_dummy(
         cls,

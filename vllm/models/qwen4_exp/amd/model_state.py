@@ -17,6 +17,9 @@ from vllm.v1.worker.gpu.states import RequestState
 class Qwen4ExpModelState(MambaHybridModelState):
     """Add rollback-safe PLE n-gram context to the model inputs."""
 
+    def supports_prefill_forward_split(self) -> bool:
+        return self._supports_mamba_prefill_forward_split()
+
     def __init__(
         self,
         vllm_config: VllmConfig,

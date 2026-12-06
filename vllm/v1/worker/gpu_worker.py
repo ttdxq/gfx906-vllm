@@ -835,6 +835,9 @@ class Worker(WorkerBase):
         torch.accelerator.empty_cache()
         return current_platform.free_device_memory(self.device)
 
+    def supports_prefill_forward_split(self) -> bool:
+        return self.model_runner.supports_prefill_forward_split()
+
     def _reserve_dbo_workspaces(self) -> None:
         # DBO runs the target model on lane 0. The DSpark draft runs outside
         # the microbatch runner, so its lane only needs microbatch 0.
@@ -891,7 +894,9 @@ class Worker(WorkerBase):
         return available
 
     @torch.inference_mode()
-    def determine_available_memory(self, prefill_tokens: int | None = None) -> int:
+    def determine_available_memory(
+        self, prefill_tokens: int | None = None, split_forward: bool = False
+    ) -> int:
         """Profiles the peak memory usage of the model to determine how much
         memory can be used for KV cache without OOMs.
 
@@ -906,6 +911,8 @@ class Worker(WorkerBase):
         """
         if prefill_tokens is None:
             maybe_apply_startup_plan(self)
+        elif split_forward:
+            self.scheduler_config.max_num_forward_tokens = prefill_tokens
         else:
             self.scheduler_config.max_num_scheduled_tokens = prefill_tokens
 
@@ -1324,10 +1331,14 @@ class Worker(WorkerBase):
         if _min_across_ranks(int(can_defer)):
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
+            scheduler = self.scheduler_config
+            step_tokens = scheduler.max_num_scheduled_tokens
+            if step_tokens is None and scheduler.max_num_forward_tokens is not None:
+                step_tokens = scheduler.max_num_batched_tokens
             initial_blocks = get_kv_cache_block_requirement(
                 self.vllm_config,
                 self._kv_cache_config.kv_cache_groups,
-                max_model_len=self.scheduler_config.max_num_scheduled_tokens,
+                max_model_len=step_tokens,
             )
             initial_blocks = all_reduce_int(
                 get_world_group().cpu_group,
@@ -1362,7 +1373,10 @@ class Worker(WorkerBase):
         kv_cache = self.model_runner.extensible_kv_cache
         assert kv_cache is not None
         scheduler = self.scheduler_config
-        selected = scheduler.max_num_scheduled_tokens
+        split_forward = scheduler.max_num_forward_tokens is not None
+        selected = (
+            scheduler.max_num_forward_tokens or scheduler.max_num_scheduled_tokens
+        )
         use_profiled_headroom = (
             scheduler.auto_prefill_chunk_size
             and self.model_config.multimodal_config is None
@@ -1372,6 +1386,7 @@ class Worker(WorkerBase):
             prefill_probe_sizes(
                 selected,
                 scheduler.max_num_seqs * self.vllm_config.uniform_decode_query_len,
+                split_forward=split_forward,
             )
             if scheduler.auto_prefill_chunk_size and selected is not None
             else [selected]
@@ -1405,7 +1420,10 @@ class Worker(WorkerBase):
                 )
                 kv_cache.torch_reserve_growth_bytes = warmup_growth
                 torch.accelerator.reset_peak_memory_stats(self.device)
-                scheduler.max_num_scheduled_tokens = tokens
+                if split_forward:
+                    scheduler.max_num_forward_tokens = tokens
+                else:
+                    scheduler.max_num_scheduled_tokens = tokens
             if use_profiled_headroom and (
                 after_capture or tokens in self._prefill_probe_activation_peaks
             ):
@@ -1440,19 +1458,16 @@ class Worker(WorkerBase):
             logger.info(
                 "Auto prefill with %d tokens fits %d KV blocks after warmup "
                 "(%s GiB allocated transient, %s GiB allocator growth), "
-                "needs %d; trying %d scheduled tokens per step",
+                "needs %d; trying %d tokens per %s",
                 tokens,
                 blocks,
                 format_gib(kv_cache.reserved_headroom_bytes),
                 format_gib(kv_cache.torch_reserve_growth_bytes),
                 required,
                 candidates[index + 1],
+                "forward" if split_forward else "scheduler step",
             )
-        return (
-            scheduler.max_num_scheduled_tokens
-            if scheduler.auto_prefill_chunk_size
-            else None
-        )
+        return tokens if scheduler.auto_prefill_chunk_size else None
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         if self.cache_config.enable_extensible_kv_cache:
@@ -1485,9 +1500,18 @@ class Worker(WorkerBase):
             # add the end of the range to ensure compilation/warmup.
             all_sizes = set(cg_capture_sizes)
             all_sizes.update([x for x in warmup_sizes if isinstance(x, int)])
+            forward_limit = self.scheduler_config.max_num_forward_tokens
+            if forward_limit is not None:
+                all_sizes = {size for size in all_sizes if size <= forward_limit}
+                warmup_sizes = [size for size in warmup_sizes if size <= forward_limit]
             for compile_range in compile_ranges:
-                if not any(x in compile_range for x in all_sizes):
-                    warmup_sizes.append(compile_range.end)
+                end = compile_range.end
+                if forward_limit is not None:
+                    end = min(forward_limit, end)
+                if end in compile_range and not any(
+                    x in compile_range for x in all_sizes
+                ):
+                    warmup_sizes.append(end)
 
         # We skip EPLB here since we don't want to record dummy metrics
         for size in sorted(warmup_sizes, reverse=True):

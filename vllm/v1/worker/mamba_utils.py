@@ -17,6 +17,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import is_mamba_group, is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
@@ -206,6 +207,8 @@ def _copy_mamba_state_block(
     COPY_BLOCK_SIZE: tl.constexpr,
     CONV_STATE_DIM_FIRST: tl.constexpr,
     TEMPORAL_TILES: tl.constexpr,
+    SKIP_NULL_DESTINATION: tl.constexpr = False,
+    NULL_DESTINATION_ID: tl.constexpr = NULL_BLOCK_ID,
 ):
     """Copy one (layer, state-type) mamba state block between block columns.
 
@@ -245,6 +248,8 @@ def _copy_mamba_state_block(
     # below: state_block_stride can exceed 2**31 bytes for large mamba caches,
     # and Triton would otherwise do the multiply in int32 and wrap.
     dest_block_id = tl.load(block_table_base + dst_col).to(tl.int64)
+    if SKIP_NULL_DESTINATION and dest_block_id == NULL_DESTINATION_ID:
+        return
     dst_addr = state_base_addr + dest_block_id * state_block_stride
 
     is_conv_state = conv_width > 0
@@ -507,7 +512,7 @@ def postprocess_mamba_fused_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
+@triton.jit(do_not_specialize=["num_reqs", "logical_prefill_end"])
 def preprocess_mamba_align_fused_kernel(
     idx_mapping_ptr,
     state_idx_ptr,
@@ -520,6 +525,7 @@ def preprocess_mamba_align_fused_kernel(
     BLOCK_SIZE: tl.constexpr,
     MAMBA_BLOCK_SIZE: tl.constexpr,
     HAS_IDX_MAPPING: tl.constexpr = True,
+    logical_prefill_end=None,
 ):
     """Fused align preprocess: emit the pre-copy src column/offset AND advance
     state_idx in a single launch (V2 align).
@@ -554,13 +560,15 @@ def preprocess_mamba_align_fused_kernel(
     query_start = tl.load(query_start_loc_ptr + offsets, mask=mask, other=0)
     query_end = tl.load(query_start_loc_ptr + offsets + 1, mask=mask, other=0)
     computed_after = num_computed + query_end - query_start
+    if logical_prefill_end is not None:
+        computed_after = logical_prefill_end
     new_state_idx = (computed_after + MAMBA_BLOCK_SIZE - 1) // MAMBA_BLOCK_SIZE - 1
     tl.store(state_idx_ptr + req_indices, new_state_idx, mask=mask)
     should_reset = (state_idx >= 0) & (state_idx != new_state_idx)
     tl.store(num_accepted_tokens_ptr + req_indices, 1, mask=mask & should_reset)
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
+@triton.jit(do_not_specialize=["num_reqs", "checkpoint_col"])
 def precopy_mamba_align_fused_kernel(
     # Per-request-slot inputs (indexed by req_idx via idx_mapping), produced by
     # the V2 fused align preprocess kernel for the current step:
@@ -587,6 +595,7 @@ def precopy_mamba_align_fused_kernel(
     # TEMPORAL_TILES: see postprocess_mamba_fused_kernel. Default 1 preserves
     # the 2D-grid contract; > 1 requires a 3D grid.
     TEMPORAL_TILES: tl.constexpr = 1,
+    checkpoint_col=None,
 ):
     """Pre-copy mamba state across block boundaries.
 
@@ -615,6 +624,8 @@ def precopy_mamba_align_fused_kernel(
 
     src_col = tl.load(src_col_ptr + req_idx)
     dst_col = tl.load(mamba_state_idx_ptr + req_idx)
+    if checkpoint_col is not None:
+        dst_col = checkpoint_col
     # Fresh state, or still writing the same block: kernels locate the initial
     # state in-block via num_accepted (preserved when no boundary is crossed),
     # so there is nothing to copy.
@@ -622,6 +633,8 @@ def precopy_mamba_align_fused_kernel(
         return
 
     token_bias = tl.load(token_bias_ptr + req_idx)
+    if checkpoint_col is not None:
+        token_bias = 0
     if ZERO_TEMPORAL_TOKEN_BIAS:
         conv_width = tl.load(state_conv_widths_ptr + state_idx)
         token_bias = tl.where(conv_width > 0, token_bias, 0)
@@ -645,6 +658,7 @@ def precopy_mamba_align_fused_kernel(
         COPY_BLOCK_SIZE,
         CONV_STATE_DIM_FIRST,
         TEMPORAL_TILES,
+        SKIP_NULL_DESTINATION=checkpoint_col is not None,
     )
 
 
@@ -1136,6 +1150,8 @@ class MambaSpecDecodeGPUContext:
         src_col_gpu: torch.Tensor,
         token_bias_gpu: torch.Tensor,
         idx_mapping: torch.Tensor | None,
+        *,
+        checkpoint_col: int | None = None,
     ) -> None:
         """Pre-copy each request's previous running block into its new window
         block before the forward pass (align boundary migration).
@@ -1147,10 +1163,13 @@ class MambaSpecDecodeGPUContext:
             token_bias_gpu: [max_reqs] accepted-token bias (num_accepted - 1).
             idx_mapping: optional [num_reqs] batch_idx -> req_state_idx.
                 None means batch order already equals request state order.
+            checkpoint_col: Copy a single split prefill's live state to this
+                logical checkpoint column when the scheduler allocated it.
 
         """
         if num_reqs == 0 or not self.is_initialized:
             return
+        assert checkpoint_col is None or num_reqs == 1
         total_states = self.num_states
         grid = (num_reqs, total_states, _TEMPORAL_TILES)
         precopy_mamba_align_fused_kernel[grid](
@@ -1174,6 +1193,7 @@ class MambaSpecDecodeGPUContext:
             HAS_IDX_MAPPING=idx_mapping is not None,
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
+            checkpoint_col=checkpoint_col,
         )
 
     def run_fused_postprocess_align(

@@ -7,17 +7,28 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.mamba.abstract import (
+    MambaBase,
+    get_kv_cache_checkpoint_alignment,
+)
+from vllm.model_executor.layers.mamba.checkpoint import (
+    compute_mamba_prefill_checkpoints,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionBackend,
+    GDNAttentionMetadataBuilder,
+)
 from vllm.v1.attention.backends.mamba2_attn import (
     Mamba2AttentionMetadata,
     Mamba2AttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.short_conv_attn import (
+    PleShortConvAttentionBackend,
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
 )
@@ -45,11 +56,15 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     is_prefilling: torch.Tensor
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
+    state_seq_lens: torch.Tensor | None = None
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
     ) -> dict[str, Any]:
-        return {"is_prefilling": self.is_prefilling[:num_reqs]}
+        return {
+            "is_prefilling": self.is_prefilling[:num_reqs],
+            "mamba_state_seq_lens": self.state_seq_lens,
+        }
 
     def get_extra_attn_kwargs(
         self, attn_metadata_builder: Any, num_reqs: int
@@ -137,6 +152,71 @@ class MambaHybridModelState(DefaultModelState):
                 (new_req_data.num_computed_tokens - 1) // mamba_block_size
             )
 
+    def supports_prefill_forward_split(self) -> bool:
+        return (
+            type(self) is MambaHybridModelState
+            and self._supports_mamba_prefill_forward_split()
+        )
+
+    def _supports_mamba_prefill_forward_split(self) -> bool:
+        if self.mm_pruner is not None:
+            return False
+        mamba_layers = get_layers_from_vllm_config(self.vllm_config, MambaBase)
+        return bool(mamba_layers) and all(
+            layer.get_attn_backend()
+            in (GDNAttentionBackend, PleShortConvAttentionBackend)
+            for layer in mamba_layers.values()
+        )
+
+    def get_split_prefill_checkpoint(
+        self, start: int, end: int, cache_prefill_end: int
+    ) -> tuple[int, int] | None:
+        """Return the scheduler's logical checkpoint position and block column."""
+        if end < cache_prefill_end:
+            return None
+        checkpoint_alignment = get_kv_cache_checkpoint_alignment(self.vllm_config)
+        cache = self.cache_config
+        if (
+            checkpoint_alignment is None
+            or cache.hash_block_size is None
+            or cache.cache_hit_alignment_tokens is None
+        ):
+            return None
+        assert cache.mamba_block_size is not None
+        offsets, cols = compute_mamba_prefill_checkpoints(
+            [end],
+            [end - start],
+            cache.hash_block_size,
+            cache.mamba_block_size,
+            checkpoint_alignment,
+            cache.cache_hit_alignment_tokens,
+            self.vllm_config.num_hash_lookahead_tokens,
+        )
+        return (start + offsets[0], cols[0]) if offsets[0] else None
+
+    def align_split_prefill_chunk_end(self, start: int, end: int) -> int:
+        block_size = self.cache_config.block_size
+        assert block_size is not None
+        block_start = start // block_size * block_size
+        if start != block_start:
+            return min(end, block_start + block_size)
+        aligned_end = end // block_size * block_size
+        # A physical forward limit smaller than one block still has to advance.
+        return aligned_end if aligned_end > start else end
+
+    def save_split_prefill_checkpoint(
+        self, input_batch: InputBatch, checkpoint_col: int
+    ) -> None:
+        assert self._mamba_ctx is not None
+        self._mamba_ctx.run_fused_precopy(
+            input_batch.num_reqs,
+            self._mamba_state_idx_gpu,
+            self._mamba_state_idx_gpu,
+            self._mamba_src_off_gpu,
+            input_batch.idx_mapping,
+            checkpoint_col=checkpoint_col,
+        )
+
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
@@ -214,6 +294,7 @@ class MambaHybridModelState(DefaultModelState):
             num_reqs,
             BLOCK_SIZE=block,
             MAMBA_BLOCK_SIZE=ctx.block_size,
+            logical_prefill_end=input_batch.logical_prefill_end,
         )
 
         ctx.run_fused_precopy(
@@ -312,7 +393,12 @@ class MambaHybridModelState(DefaultModelState):
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
+        state_seq_lens = None
         if self.prefix_caching:
+            if input_batch.logical_prefill_end is not None:
+                state_seq_lens = torch.full_like(
+                    input_batch.seq_lens, input_batch.logical_prefill_end
+                )
             ctx = self._mamba_ctx
             assert ctx is not None
             aligned_index_builders = []
@@ -323,7 +409,8 @@ class MambaHybridModelState(DefaultModelState):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
                 all_group_indices = ctx.compute_aligned_state_indices(
-                    input_batch.seq_lens, num_reqs
+                    input_batch.seq_lens if state_seq_lens is None else state_seq_lens,
+                    num_reqs,
                 )
                 assert ctx.aligned_state_indices is not None
                 for group_idx, builder in aligned_index_builders:
@@ -341,6 +428,7 @@ class MambaHybridModelState(DefaultModelState):
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            state_seq_lens=state_seq_lens,
         )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,

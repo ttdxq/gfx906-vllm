@@ -113,6 +113,9 @@ class MambaPrefillCheckpointBuilder:
         m: CommonAttentionMetadata,
         request_rows: list[int],
     ) -> MambaPrefillCheckpointMetadata | None:
+        if m.mamba_state_seq_lens is not None:
+            # The runner snapshots the logical checkpoint between chunks.
+            return None
         if not self.vllm_config.cache_config.enable_prefix_caching:
             return None
         if self.checkpoint_alignment is None:

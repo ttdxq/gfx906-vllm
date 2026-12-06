@@ -466,16 +466,16 @@ class EngineCore:
                 compilation_times[0].prefill_tokens if compilation_times else None
             )
             scheduler = vllm_config.scheduler_config
-            if (
-                live_prefill_tokens is not None
-                and live_prefill_tokens != scheduler.max_num_scheduled_tokens
-            ):
-                scheduler.max_num_scheduled_tokens = live_prefill_tokens
-                logger.info(
-                    "Auto prefill selected %d scheduled tokens per step "
-                    "after live KV sizing",
-                    live_prefill_tokens,
-                )
+            if live_prefill_tokens is not None:
+                if scheduler.max_num_forward_tokens is not None:
+                    scheduler.max_num_forward_tokens = live_prefill_tokens
+                elif live_prefill_tokens != scheduler.max_num_scheduled_tokens:
+                    scheduler.max_num_scheduled_tokens = live_prefill_tokens
+                    logger.info(
+                        "Auto prefill selected %d scheduled tokens per step "
+                        "after live KV sizing",
+                        live_prefill_tokens,
+                    )
             num_blocks = finalize_extensible_kv_cache(
                 vllm_config,
                 kv_cache_configs,
@@ -530,6 +530,10 @@ class EngineCore:
     ) -> list[int]:
         config = self.vllm_config
         scheduler = config.scheduler_config
+        split_forward = all(self.collective_rpc("supports_prefill_forward_split"))
+        probe_limit = (
+            scheduler.max_num_scheduled_tokens or scheduler.max_num_batched_tokens
+        )
         decode_batch_tokens = scheduler.max_num_seqs * config.uniform_decode_query_len
         fixed_kv_bytes = config.cache_config.kv_cache_memory_bytes or None
         fixed_kv_after_mm = (
@@ -548,21 +552,34 @@ class EngineCore:
                 config, layer_configs, kv_cache_groups
             )
         )
+        auto_context = (
+            fixed_kv_bytes is None and config.model_config.original_max_model_len == -1
+        )
+        full_context_bytes = (
+            required
+            if split_forward
+            and auto_context
+            and config.cache_config.num_gpu_blocks_override is None
+            else None
+        )
         free_memory = self.collective_rpc("get_prefill_profile_free_memory")
         workspace_memory = min(
             free - need for free, need in zip(free_memory, required, strict=True)
         )
         if fixed_kv_bytes is not None:
             workspace_memory = min(free_memory) - fixed_kv_bytes
-        candidates = prefill_probe_sizes(
-            scheduler.max_num_batched_tokens,
-            decode_batch_tokens,
-            workspace_memory,
-            reserved_memory=PREFILL_RUNTIME_HEADROOM,
-        )
-        if not candidates and (
-            fixed_kv_bytes is None and config.model_config.original_max_model_len == -1
-        ):
+
+        def probe_sizes(limit: int, free: int | None = None) -> list[int]:
+            return prefill_probe_sizes(
+                limit,
+                decode_batch_tokens,
+                free,
+                reserved_memory=PREFILL_RUNTIME_HEADROOM,
+                split_forward=split_forward,
+            )
+
+        candidates = probe_sizes(probe_limit, workspace_memory)
+        if not candidates and auto_context:
             # The model limit can be much larger than the device can serve.
             # Protect a context that can take a full prefill step during
             # profiling. Fit the live context to the remaining memory later.
@@ -570,22 +587,15 @@ class EngineCore:
                 config,
                 layer_configs,
                 kv_cache_groups,
-                max_model_len=scheduler.max_num_batched_tokens,
+                max_model_len=probe_limit,
             )
             workspace_memory = min(
                 free - need for free, need in zip(free_memory, required, strict=True)
             )
-            candidates = prefill_probe_sizes(
-                scheduler.max_num_batched_tokens,
-                decode_batch_tokens,
-                workspace_memory,
-                reserved_memory=PREFILL_RUNTIME_HEADROOM,
-            )
+            candidates = probe_sizes(probe_limit, workspace_memory)
             if not candidates:
                 # A smaller device may serve a short context only.
-                minimum = prefill_probe_sizes(
-                    scheduler.max_num_batched_tokens, decode_batch_tokens
-                )[-1]
+                minimum = probe_sizes(probe_limit)[-1]
                 required = get_kv_cache_memory_requirements(
                     config, layer_configs, kv_cache_groups, max_model_len=minimum
                 )
@@ -593,12 +603,7 @@ class EngineCore:
                     free - need
                     for free, need in zip(free_memory, required, strict=True)
                 )
-                candidates = prefill_probe_sizes(
-                    minimum,
-                    decode_batch_tokens,
-                    workspace_memory,
-                    reserved_memory=PREFILL_RUNTIME_HEADROOM,
-                )
+                candidates = probe_sizes(minimum, workspace_memory)
         if not candidates:
             raise ValueError(
                 "Auto prefill has only "
@@ -610,8 +615,9 @@ class EngineCore:
 
         # Use one size for every rank before any forward using collectives.
         def profile(tokens: int) -> tuple[list[int], list[int]]:
+            args = (tokens, True) if split_forward else (tokens,)
             memory: list[int] = self.collective_rpc(
-                "determine_available_memory", args=(tokens,)
+                "determine_available_memory", args=args
             )
             margins = [free - need for free, need in zip(memory, required, strict=True)]
             logger.info(
@@ -621,17 +627,19 @@ class EngineCore:
             )
             return memory, margins
 
+        if split_forward:
+            # A large trial can retain workspace even after returning to a
+            # smaller forward. Start small and grow only as needed.
+            candidates.reverse()
         for tokens in candidates:
             available, margins = profile(tokens)
-            if min(margins) >= 0:
+            if split_forward or min(margins) >= 0:
                 break
 
         # Use the admission estimate to find a safe starting point. Compare
         # warmed rates and climb using the observed workspace of each rank.
         if min(margins) >= 0:
-            sizes = prefill_probe_sizes(
-                scheduler.max_num_batched_tokens, decode_batch_tokens
-            )
+            sizes = probe_sizes(probe_limit)
             score_expert_cache = (
                 config.model_config.quantization == "gguf"
                 and config.offload_config.uva.cpu_offload_gb > 0
@@ -667,6 +675,8 @@ class EngineCore:
                 profile,
                 sample,
                 score_expert_cache=score_expert_cache,
+                stop_when_saturated=split_forward,
+                full_context_bytes=full_context_bytes,
             )
 
         if fixed_kv_after_mm is not None:
@@ -680,8 +690,16 @@ class EngineCore:
             available = required
         # When using --max-model-len auto, the normal KV planner can shorten
         # the context if even the smallest profiled batch needs more headroom.
-        scheduler.max_num_scheduled_tokens = tokens
-        logger.info("Auto prefill selected %d scheduled tokens per step", tokens)
+        if split_forward:
+            scheduler.max_num_forward_tokens = tokens
+            logger.info(
+                "Auto prefill selected %d tokens per forward (scheduler budget %d)",
+                tokens,
+                scheduler.max_num_scheduled_tokens or scheduler.max_num_batched_tokens,
+            )
+        else:
+            scheduler.max_num_scheduled_tokens = tokens
+            logger.info("Auto prefill selected %d scheduled tokens per step", tokens)
         return available
 
     def _initialize_effective_attention_block_size(self) -> None:
