@@ -230,6 +230,37 @@ def test_release_physical_keeps_addresses() -> None:
         et.free()
 
 
+@create_new_process_for_each_test("spawn")
+def test_trim_preserves_shared_granules_and_releases_unused_chunks() -> None:
+    _skip_unless_vmm()
+    probe = ExtensibleTensor(max_num_bytes=1, device="cuda")
+    granule = probe.granularity
+    probe.free()
+    capacity = 3 * granule // 2
+    tensor = ExtensibleTensor(2 * capacity, device="cuda", num_segments=2)
+    try:
+        keep = granule // 4
+        tensor.resize_segments_([granule, keep], zero_new=True)
+        prefixes = [tensor.segment_view(i)[:keep] for i in range(2)]
+        for i, prefix in enumerate(prefixes, 17):
+            prefix.fill_(i)
+        tensor.resize_per_segment_(capacity, zero_new=True)
+        assert tensor.physical_bytes == 3 * granule
+
+        tensor.trim_segments_([keep, keep])
+        assert tensor.physical_bytes == 2 * granule
+        assert tensor.num_bytes == 2 * keep
+        tensor.resize_per_segment_(capacity, zero_new=True)
+        assert tensor.physical_bytes == 3 * granule
+        for segment, prefix in enumerate(prefixes):
+            view = tensor.segment_view(segment)
+            assert view.data_ptr() == prefix.data_ptr()
+            assert prefix.eq(17 + segment).all()
+            assert view[keep:].eq(0).all()
+    finally:
+        tensor.free()
+
+
 @pytest.mark.skipif(torch.version.hip is not None, reason="CUDA driver export")
 @pytest.mark.parametrize("posix_fd_importer", [False, True])
 @create_new_process_for_each_test("spawn")

@@ -204,16 +204,24 @@ class ExtensibleKVCache:
     ) -> None:
         """Back the first num_blocks blocks; new blocks are zeroed.
 
-        Grow-only unless shrink is set, which remaps a smaller prefix and
-        discards contents. defragment remaps each segment as one driver
+        Grow-only unless shrink is set, which resets a smaller prefix.
+        defragment remaps each segment as one driver
         allocation (discarding contents): UCX cannot RDMA a range spanning
         several allocations.
         """
         num_blocks = min(num_blocks, self.capacity_blocks)
         sizes = [num_blocks * stride for stride in self.segment_strides]
-        remap = (
-            defragment and not all(self.buffer.segments_backed_by_one_chunk(sizes))
-        ) or (shrink and num_blocks < self.num_committed_blocks)
+        remap = defragment and not all(self.buffer.segments_backed_by_one_chunk(sizes))
+        if shrink and num_blocks < self.num_committed_blocks and not remap:
+            self.num_committed_blocks = num_blocks
+            self.buffer.trim_segments_(sizes)
+            # A driver allocation can straddle the new end. Startup sizing
+            # promises the rounded footprint, so remap if trimming fell short.
+            if self.physical_bytes <= self.physical_bytes_for(num_blocks):
+                for segment in range(self.buffer.num_segments):
+                    self.buffer.segment_view(segment).zero_()
+                return
+            remap = True
         if remap:
             self.buffer.release_physical()
             self.num_committed_blocks = 0
@@ -233,17 +241,20 @@ class ExtensibleKVCache:
         kv_cache_config: KVCacheConfig,
         layout: KVCacheLayout,
         kernel_block_sizes: list[int] | None = None,
+        *,
+        defer_mapping: bool = False,
     ) -> dict[str, torch.Tensor] | None:
-        """Per-layer views whose storage spans exactly the committed blocks.
+        """Per-layer views whose storage spans exactly the configured blocks.
 
-        `kv_cache_config.num_blocks` must equal the committed count. Connectors
-        derive extents from `untyped_storage().nbytes()`, so they must not see the
-        reservation. Host-resident layers are omitted. None for layouts whose
-        layers span several segments.
+        Deferred mapping requires callers to commit pages before using them.
+        Host-resident layers are omitted. None for layouts whose layers span
+        several segments.
         """
         if not layout.is_block_compact:
             return None
-        assert kv_cache_config.num_blocks == self.num_committed_blocks
+        if not defer_mapping:
+            assert kv_cache_config.num_blocks == self.num_committed_blocks
+        sizes = [kv_cache_config.num_blocks * stride for stride in self.segment_strides]
         kv_caches: dict[str, torch.Tensor] = {}
         for tensor in kv_cache_config.kv_cache_tensors:
             if tensor.host_resident:
@@ -253,7 +264,7 @@ class ExtensibleKVCache:
                 # Laid out by the layer itself over the raw buffer, as at
                 # allocation, now over just the committed blocks.
                 assert layout.is_block_outermost
-                raw_view = self.buffer.segment_view(0)
+                raw_view = self.buffer.segment_view(0, num_bytes=sizes[0])
                 kv_caches.update((name, raw_view) for name in tensor.layers)
                 continue
             kernel_block_size = layer_kernel_block_size(group_id, kernel_block_sizes)
@@ -262,7 +273,7 @@ class ExtensibleKVCache:
                     tensor.offset + layer_idx * tensor.layer_stride
                 )
                 (view,) = create_kv_cache_views(
-                    self.buffer.segment_view(segment),
+                    self.buffer.segment_view(segment, num_bytes=sizes[segment]),
                     spec,
                     kv_cache_config.num_blocks,
                     layout,

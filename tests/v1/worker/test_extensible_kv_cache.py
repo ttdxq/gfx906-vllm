@@ -12,8 +12,10 @@ from tests.v1.core.utils import full_layer, new_kv_cache_group
 from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.platforms.interface import Platform
+from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheGroup,
@@ -27,7 +29,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     measure_kv_cache_bytes,
     pad_kv_cache_segments,
 )
-from vllm.v1.worker.utils import allocate_kv_cache
+from vllm.v1.worker.utils import allocate_kv_cache, copy_kv_cache_blocks_inplace
 
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"
@@ -114,6 +116,62 @@ def test_views_stay_valid_across_commits(vmm, layout):
         # Grow-only and clamped to capacity.
         kv_cache.commit(NUM_BLOCKS + 5)
         assert kv_cache.num_committed_blocks == NUM_BLOCKS
+    finally:
+        kv_cache.free()
+
+
+@requires_cuda
+def test_warmup_shrink_reuses_mappings_and_resets_retained_blocks(vmm):
+    layout = KVCacheLayout.BLNHC
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    granule = granule_size(device.index)
+    _, spec = _make_config(layout)
+    blocks_per_granule = granule // (NUM_LAYERS * spec.page_size_bytes)
+    config, _ = _make_config(layout, num_blocks=3 * blocks_per_granule)
+    kv_cache = ExtensibleKVCache(config, device, layout)
+    try:
+        view = kv_cache.allocate(kv_cache.size)
+        kv_cache.commit(blocks_per_granule)
+        kv_cache.commit(2 * blocks_per_granule)
+        keep_bytes = kv_cache.buffer.num_bytes
+        assert kv_cache.buffer.num_physical_chunks == 2
+        view[:keep_bytes].fill_(17)
+        kv_cache.commit(3 * blocks_per_granule)
+
+        kv_cache.commit(2 * blocks_per_granule, shrink=True)
+
+        assert kv_cache.buffer.num_physical_chunks == 2
+        assert kv_cache.physical_bytes == 2 * granule
+        assert torch.count_nonzero(view[:keep_bytes]) == 0
+    finally:
+        kv_cache.free()
+
+
+@requires_cuda
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
+def test_deferred_mapping_keeps_final_block_geometry(vmm, layout):
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    config, _ = _make_config(layout, num_blocks=1500)
+    config = pad_kv_cache_segments(config, layout, granule_size(device.index))
+    kv_cache = ExtensibleKVCache(config, device, layout)
+    try:
+        kv_cache.commit(2)
+        backing = kv_cache.physical_bytes
+        final = copy.copy(config)
+        final.num_blocks = 721
+        views = kv_cache.committed_views(final, layout, defer_mapping=True)
+        assert views is not None
+        assert kv_cache.physical_bytes == backing
+        assert all(view.shape[0] == final.num_blocks for view in views.values())
+
+        kv_cache.commit(513)
+        for index, cache in enumerate(views.values(), 1):
+            cache[1].fill_(index)
+        copy_kv_cache_blocks_inplace(
+            views.values(), final.num_blocks, [KVCacheBlockCopy(1, 512)]
+        )
+        for index, cache in enumerate(views.values(), 1):
+            assert cache[512].eq(index).all()
     finally:
         kv_cache.free()
 
