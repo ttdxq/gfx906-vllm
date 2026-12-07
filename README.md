@@ -1,12 +1,12 @@
-[English](./README_EN.md)
-
 # vLLM for AMD gfx906
 
+[English](./README_EN.md)
+
 [![vLLM](https://img.shields.io/badge/vLLM-gfx906-red)](https://github.com/vllm-project/vllm)
-[![ROCm](https://img.shields.io/badge/ROCm-6.3+-purple)](https://rocm.docs.amd.com/)
+[![ROCm](https://img.shields.io/badge/ROCm-10.2-purple)](https://rocm.docs.amd.com/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue)](https://github.com/vllm-project/vllm/blob/main/LICENSE)
 
-**专为 AMD gfx906 GPU（Radeon VII、Radeon Pro VII、Instinct MI50/MI60）优化的 LLM 推理引擎**
+专为 **AMD gfx906 GPU（Radeon VII、Radeon Pro VII、Instinct MI50/MI60）** 优化的 LLM 推理引擎
 
 ## 版权声明
 
@@ -27,7 +27,10 @@
 
 ### ✅ 2026年12月更新
 
-- **Qwen4-35B-A3B GGUF 支持**已通过文本推理和图片输入验证。
+- **ROCm 10.2 与一键安装**：迁移 PyTorch、Triton 和 RCCL 运行栈，提供交互式安装脚本。[PR #34](https://github.com/ttdxq/gfx906-vllm/pull/34)
+- **Qwen4-35B-A3B GGUF**：支持文本、图片、内嵌及独立 MTP。[PR #35](https://github.com/ttdxq/gfx906-vllm/pull/35)
+- **自适应显存规划与专家驻留**：联合安排 prefill 工作区、KV 与专家缓存，改进 MTP 验证批次的专家访问。[PR #36](https://github.com/ttdxq/gfx906-vllm/pull/36)
+- **启动与上下文优化**：双卡清空编译缓存的启动对照从 454.3 秒缩短到 294.0 秒（35.3%）；Qwen4 单卡 32 GiB、单请求、允许一张图、MTP=2、HIP Graph 下，自动上下文从 131,904 提升至 228,672 tokens（约 223K）。[PR #38](https://github.com/ttdxq/gfx906-vllm/pull/38)
 
 ### ✅ 2026年11月更新
 
@@ -49,7 +52,7 @@
 
 ### 支持的模型
 
-**⚠️ 重要提示：模型支持状态**
+⚠️ **重要提示：模型支持状态**
 
 本项目已从上游 vLLM 同步了大量新模型文件（49+ 个模型），但这些模型**未经 ROCm/gfx906 架构的适配和测试**。虽然文件已包含在代码库中，但不保证在 AMD gfx906 GPU 上能正常运行。
 
@@ -68,10 +71,12 @@
 - ✅ unsloth/Qwen4-35B-A3B-GGUF
 
 **已知无法运行：**
+
 - ❌ **Qwen/Qwen3.5-35B-A3B-GPTQ-Int4** - MoE + GPTQ Int4 量化组合存在兼容性问题，导致服务无法正常启动或推理失败
 - ❌ **cyankiwi/Qwen3.5-35B-A3B-AWQ-4bit** - 在 ROCm 6.4 + gfx906 上实测仍无法正常运行，现象包括返回整串 `!` 或在引擎初始化/推理阶段崩溃
 
 **未经测试的模型（同步自上游，可能不工作）：**
+
 - 🔄 其他 MoE 模型（exaone_moe, glm4_moe_lite 等）
 - 🔄 视觉模型（colqwen3, molmo2 等）
 - 🔄 音频模型（whisper, funasr 等）
@@ -176,56 +181,84 @@ cmake --install rccl-build
 
 ## 使用方法
 
-### 启动服务
+### 启动 Qwen4-35B-A3B
+
+Qwen4-35B-A3B UD-Q4_K_XL 已在单张 32 GiB MI50 上运行。将路径替换为模型目录；分片文件放在一起，启动时指定第一片。
 
 使用高级安装的用户，在已配置的终端中将示例里的 `./.venv/bin/vllm-gfx906` 换成 `vllm`。
 
 ```bash
-# 文本模型或仅使用文本功能时，可以显式禁用多模态输入
-./.venv/bin/vllm-gfx906 serve Qwen/Qwen3.5-0.8B \
-  --port 8000 \
-  --tensor-parallel-size 1 \
-  --max-model-len 8192 \
-  --reasoning-parser qwen3_5 \
-  --limit-mm-per-prompt '{"image": 0, "video": 0}'
+QWEN4_MODEL_DIR=/path/to/Qwen4-35B-A3B-GGUF
 
-# 指定 GPU 内存使用率
-./.venv/bin/vllm-gfx906 serve Qwen/Qwen3.5-0.8B \
+./.venv/bin/vllm-gfx906 serve \
+  "$QWEN4_MODEL_DIR/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" \
+  --served-model-name qwen4-35b \
   --port 8000 \
-  --max-model-len 8192 \
-  --gpu-memory-utilization 0.85 \
+  --max-model-len auto \
   --reasoning-parser qwen3_5
 ```
 
+默认单卡、MTP 关闭。`auto` 按启动时可用显存适配上下文，最终长度见日志。复现上述约 223K 容量时，另加 `--max-num-seqs 1`、下文的 MTP=2 和单图配置。
+
+Qwen4-35B-A3B GGUF 通常应保留 CUDA/HIP Graph，不主动添加 `--enforce-eager`。
+
 ### 双卡张量并行（TP=2）
 
-双卡复用安装时配置的 RCCL。在服务命令前加 `HIP_VISIBLE_DEVICES=0,1`，并将 `--tensor-parallel-size` 设为 ````。使用其他两张卡时修改设备编号。
+双卡复用安装时配置的 RCCL。选择两张 GPU，并将张量并行大小设为 `2`：
 
-### Qwen3.5系列 多模态 GGUF支持
+```bash
+HIP_VISIBLE_DEVICES=0,1 ./.venv/bin/vllm-gfx906 serve \
+  "$QWEN4_MODEL_DIR/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" \
+  --served-model-name qwen4-35b \
+  --port 8000 \
+  --tensor-parallel-size 2 \
+  --max-model-len auto \
+  --reasoning-parser qwen3_5
+```
 
-主模型和对应 `mmproj` 应放在同一目录，并保持可识别的配对命名。
+使用其他两张卡时修改设备编号。双张 16 GiB gfx906 也有 Qwen4 Q4_K_M、图片与 MTP=2 的社区实测，见性能报告。
 
-为约束启动 profiling 使用的 dummy 图片尺寸，建议设置与业务图片上限相符的 `width` 和 `height`：
+### MTP 投机解码
+
+MTP 默认关闭。Qwen4 可先使用深度 2：主 GGUF 含 MTP 权重时，在启动命令中追加：
+
+```bash
+--speculative-config '{"method":"mtp","num_speculative_tokens":2}'
+```
+
+使用独立 MTP GGUF 时，指定匹配的草稿文件，并显式填写 `"quantization":"gguf"`：
+
+```bash
+--speculative-config '{"method":"mtp","model":"/path/to/MTP-Qwen4-35B-A3B-Q8_0.gguf","quantization":"gguf","num_speculative_tokens":2}'
+```
+
+`num_speculative_tokens` 是每轮提出的草稿 token 数。Qwen4 的 4K/512 单请求实测中，MTP=2 将 decode 从 69.72 提升到 93.78 tok/s。
+
+### GGUF 多模态输入
+
+把匹配的视觉投影文件放在主 GGUF 同一目录，文件名包含 `mmproj`：
+
+- 目录只有一组主模型和一个投影文件时，`mmproj-F16.gguf` 或 `mmproj-BF16.gguf` 即可自动识别。
+- 混放不同模型时，投影文件需带相同模型名称，例如 `mmproj-Qwen4-35B-A3B-F16.gguf`。
+
+需要图片输入时，按实际需求设置图片数量与 profiling 尺寸，例如：
 
 ```bash
 --limit-mm-per-prompt '{"image":{"count":1,"width":512,"height":512},"video":0}'
 ```
 
-`width` 和 `height` 用于约束启动 profiling 的 dummy 图片尺寸，并不是运行时图片的硬限制。部署时应使用与实际最大图片尺寸匹配的 profiling 配置。
+`width`、`height` 是启动 profiling 尺寸，运行时仍需为实际图片预留显存。同目录有 `mmproj`、本次只跑文本时，可追加 `--language-model-only`。`--limit-mm-per-prompt '{"image":0,"video":0}'` 也能禁止图片、视频输入；要让自动专家卸载生效，应使用前者。
 
 ### 测试 API
 
 ```bash
-# 检查模型可用性
 curl http://localhost:8000/v1/models
 
-# 发送对话请求
 curl http://localhost:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{
-    "model": "Qwen/Qwen3.5-0.8B",
-    "messages": [{"role": "user", "content": "你好！请介绍一下你自己"}],
-    "max_tokens": 100
+    "model": "qwen4-35b",
+    "messages": [{"role": "user", "content": "你好！请介绍一下你自己"}]
   }'
 ```
 
@@ -234,84 +267,116 @@ curl http://localhost:8000/v1/chat/completions \
 ```python
 from openai import OpenAI
 
-# 初始化客户端
 client = OpenAI(
     base_url="http://localhost:8000/v1",
-    api_key="token-not-required"
+    api_key="token-not-required",
 )
 
-# 发送对话请求
 response = client.chat.completions.create(
-    model="Qwen/Qwen3.5-0.8B",
-    messages=[
-        {"role": "user", "content": "写一首关于编程的俳句"}
-    ],
-    max_tokens=100
+    model="qwen4-35b",
+    messages=[{"role": "user", "content": "写一首关于编程的俳句"}],
 )
 
-print(response.choices[0].message.content)
+message = response.choices[0].message
+reasoning = getattr(message, "reasoning", None) or getattr(message, "reasoning_content", None)
+if reasoning:
+    print(reasoning)
+print(message.content or "")
 ```
 
-## 核心修改
-
-### 1. ROCm GEMM 优化
-- **问题**: gfx906 上不同 batch、矩阵形状和 dtype 对 ROCm GEMM 路径的兼容性与性能差异较大
-- **解决方案**: 按输入形状选择实现；符合条件的单 token FP16 路径使用 `LLMM1`，部分非 gfx9 小 batch 使用 Triton，其余 gfx906 路径使用 PyTorch/ROCm GEMM fallback
-- **修改文件**: `vllm/model_executor/layers/utils.py`
-
-### 2. CacheConfig 兼容性
-- 修复混合模型的 `mamba_cache_mode` 属性问题
-- 更新 Qwen3.5 模型加载逻辑
-
-### 3. 平台检测
-- 改进 gfx906 的 ROCm 平台检测
-- 优化注意力后端选择机制
+启用推理解析后，思考内容与最终回答分开返回：当前字段是 `reasoning`，旧版为 `reasoning_content`。只读 `content` 时，可能在思考期间看不到文本；流式客户端也应处理对应的 delta 字段。复杂推理应留足上下文与输出预算。
 
 ## 量化支持
 
-基于原项目测试结果：
-- ⚠️ **GPTQ** - 部分模型可用，但 kernel、张量形状和 MoE 组合仍可能存在兼容性或性能问题
-- ⚠️ **AWQ** - 部分 dense 模型可用；gfx906 稠密线性层通过混合精度内核选择使用 W4A16 HIP 内核，部分模型仍可能输出异常或启动失败
-- ⚠️ **W4A16 INT** - 部分模型不可用（通过 llm-compressor）
-- ⚠️ **MoE 量化模型** - 速度显著较慢，不推荐
-- ⚠️ **非量化模型** - 略慢，但可用
+| 格式 | 支持情况 |
+| --- | --- |
+| GGUF | ✅ 推荐；已验证 Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.8-Flash-Next |
+| FP16 | ✅ 支持；需要足够显存 |
+| GPTQ / AWQ | ⚠️ 部分模型支持；AWQ 稠密层使用 gfx906 W4A16 HIP 内核 |
 
-gfx906 上的 AWQ 稠密线性层先转换为共享的打包权重格式，再由混合精度内核选择使用 gfx906 W4A16 HIP 内核；该路径不要求 Marlin 硬件支持。
+**已知无法运行：**
 
-详细信息请参阅 [Issue #29](https://github.com/nlzy/vllm-gfx906/issues/29)。
+- ❌ **Qwen/Qwen3.5-35B-A3B-GPTQ-Int4** - MoE + GPTQ Int4 量化组合存在兼容性问题，导致服务无法正常启动或推理失败
+- ❌ **cyankiwi/Qwen3.5-35B-A3B-AWQ-4bit** - 在 ROCm 6.4 + gfx906 上实测仍无法正常运行，现象包括返回整串 `!` 或在引擎初始化/推理阶段崩溃
 
 ## 已知限制
 
-1. **首次推理较慢** - Triton 内核首次运行时需要编译
-2. **内存占用较大** - KV cache 预分配会占用大量 GPU 内存
-3. **实验性质** - 使用风险自负
-4. **MoE + GPTQ 量化兼容性** - Qwen/Qwen3.5-35B-A3B-GPTQ-Int4 等大型 MoE + GPTQ Int4 量化模型存在已知问题：
-   - Triton kernel 在处理特定分块大小时会出现内存访问错误
-   - aiter 后端在复杂 MoE 路由场景下不稳定
-   - 建议使用非量化 MoE 模型或较小的 MoE + GPTQ 模型
+1. **上下文与并发共用显存。** 图像、文本和输出共同占用上下文；增加并发、视觉或 MTP 后，自动容量会变化。
+2. **专家卸载需要足够主存。** Flash-Next 的 PLE 和部分专家可能位于主存，PCIe 带宽、主存与 swap 压力会影响速度。
+3. **自动专家卸载有配置边界。** 本地 MoE GGUF、gfx906、FP16、单机 TP 等受支持配置才会估算；显式指定编译/Graph 模式、捕获尺寸或开启多模态会跳过该路径，详见下节。
+4. **量化与视觉支持按模型区分。** GPTQ/AWQ 的已知失败模型见上表；图片功能需要匹配的 `mmproj`。
 
 ## 性能优化建议
 
-1. **减小 `max-model-len`** - 对于小模型可以节省内存
-2. **使用 `--gpu-memory-utilization`** - 显式管理内存使用
-3. **保持默认 eager decode** - Qwen3.5/Qwen3.8 GGUF 的 CUDA/HIP Graph 路径仅用于排障和实验验证
-4. **限制多模态 profiling 尺寸** - 通过 `--limit-mm-per-prompt` 设置与业务相符的图片数量和最大测试尺寸
-5. **重启前确认进程归属** - 使用 `rocm-smi` 和 `ps` 检查占用，避免终止其他 GPU 工作线的进程
+### 通用建议
+
+- 先用默认配置与 `--max-model-len auto`，查看日志中的上下文、prefill 分块、Graph 和卸载结果。
+- **专家能留在显存时保留默认 Graph；需要专家卸载时保留自动卸载路径。** 后者不要显式指定 `--cpu-offload-gb`、`--cpu-offload-params`、编译模式或 Graph 参数；纯文本且自动估算发现装不下时，程序会卸载 `experts` 并切到 eager。开启视觉时，改为手动设置卸载量，例如已测 Flash TP2 的 `--cpu-offload-gb 9 --cpu-offload-params experts --enforce-eager`，容量须按显卡调整。只跑文本则可加 `--language-model-only` 恢复自动估算。
+
+### Qwen4-35B-A3B
+
+- 保留默认 HIP Graph，不加 `--enforce-eager`；MTP 可使用深度 2。
+- 单请求优先 `--max-num-seqs 1`。需要多并发时增大该值，并保留自动 Graph 捕获尺寸。
+
+### Qwen3.8-27B
+
+- 保留默认解码 Graph，prefill 分块用自动选择。
+
+### Qwen3.8-Flash-Next
+
+- UD-IQ4_XS 在双张 32 GiB 卡上通常需要专家卸载；纯文本使用默认自动预算，保留 eager，不套用 Graph 调参。
+- Swift IQ2_XS 已有专家全显存驻留的记录，可在权重量化质量、主存占用与速度之间选择。
+- prefill 分块保留自动探测，避免大工作区挤压专家缓存；使用包含专家驻留与 MTP 验证修复的新版代码。
+
+### 双卡 16 GiB 的可选省显存设置
+
+[Issue #37 社区实测](https://github.com/ttdxq/gfx906-vllm/issues/37#issuecomment-7476317978)使用 Qwen4 Q4_K_M、TP2、单请求、MTP=2。可以在相同用途下追加：
+
+```bash
+--max-num-seqs 1 --compilation-config '{"cudagraph_capture_sizes":[1,3]}'
+```
+
+该配置每卡节省约 0.2 GiB；更换并发或 MTP 深度时恢复自动尺寸。独立 MTP 中与主模型完全相同的 `output.weight`、`token_embd.weight` 可由支持共享的加载器复用，社区使用去重文件每卡又节省约 0.33 GiB。不要删除不同的张量，保留原始文件。此 Graph 设置用于专家无需卸载的配置。
+
+## 性能报告
+
+以下为 ROCm 10.2 的近期记录，单位 tok/s，1K=1,024 tokens。主表均为单请求、FP16 计算、实际输出至少 512 tokens；各行列明配置与日期。
+
+Qwen4 prefill 使用服务端新计算 token 数／prefill 时间，其余使用输入长度／客户端 TTFT；decode 使用首 token 之后的输出数／decode 时间。不同版本与驻留配置分别列出。
+
+| 模型 | GPU | 输入／实际输出 | 执行配置 | Prefill | Decode | 来源／日期 |
+| --- | --- | ---: | --- | ---: | ---: | --- |
+| Qwen4-35B-A3B UD-Q4_K_XL | MI50 32 GiB ×1 | 4,096／512 | Graph，MTP 关闭 | 967.09 | 69.72 | [PR #36](https://github.com/ttdxq/gfx906-vllm/pull/36)，两轮合并 |
+| Qwen4-35B-A3B UD-Q4_K_XL | MI50 32 GiB ×1 | 4,096／512 | Graph，MTP=2 | 952.45 | 93.78 | PR #36，两轮合并 |
+| Qwen3.8-27B UD-Q6_K_XL | MI50 32 GiB ×1 | 16,384／1,024 | 解码 Graph，无 MTP，3 GiB KV，4,096 分块 | 238.57 | 18.88 | 2026-12-03，两轮均值 |
+| Qwen3.8-Flash-Next UD-IQ4_XS | MI50 32 GiB ×2 | 16,384／1,024 | TP2，eager，无 MTP，9 GiB/卡专家卸载，8,192 分块 | 833.82 | 33.27 | [PR #35](https://github.com/ttdxq/gfx906-vllm/pull/35)，单次暖态 |
+| Swift-1.5-Qwen3.8-Flash-Next IQ2_XS | MI50 32 GiB ×2 | 16,384／1,024 | TP2，eager，无 MTP，专家全驻留，1 GiB/卡 KV，8,192 分块 | 889.83 | 40.67 | 2026-12-02，两轮均值 |
+
+### 长上下文与启动
+
+- **Qwen4，PR #38**：单卡 32 GiB、单请求、允许一张图、MTP=2、HIP Graph，自动上下文 **228,672 tokens（约 223K）**。两次 131,072 输入／128 输出的文本请求，prefill 为 **949.7～949.9**、decode 为 **85.8～85.9 tok/s**。双卡 TP2、纯文本、无 MTP、263,168 上下文的启动对照中，清空编译缓存后的启动耗时 **454.3 → 294.0 秒（减少 35.3%）**，有缓存重启 **119.7 秒**，各一次。[PR #38](https://github.com/ttdxq/gfx906-vllm/pull/38)
+- **Flash，256K 容量**：ROCm 10.2、TP2、eager、无 MTP、9 GiB/卡专家卸载下，262,105 输入／9 输出的检索请求正确返回编号，prefill **796.19 tok/s**。[PR #34](https://github.com/ttdxq/gfx906-vllm/pull/34)
+
+### 双卡 16 GiB 社区参考
+
+Qwen4-35B-A3B Q4_K_M，双张 16 GiB Radeon Pro VII / MI50、PCIe 3.0 ×8/×8、TP2、单请求。启用 Graph、MTP=2 和图片输入、上下文设为 64K 时，报告 prefill 约 **1,290 tok/s**，1.5K／22K 上下文的 decode 为 **97／96 tok/s**，64K 输入时约 **93 tok/s**。评论未提供输出长度，作为社区参考单列。[Issue #37](https://github.com/ttdxq/gfx906-vllm/issues/37#issuecomment-7476317978)
 
 ## 故障排除
 
-### 服务在首次请求时挂起
-这是正常现象 - Triton 正在编译内核。请等待 1-2 分钟。
+先用 `rocm-smi` 查看显存、功耗和进程，用 `free -h` 查看主存与 swap，再结合服务日志定位：
 
-### GPU 内存错误
-- 使用 `rocm-smi` 检查目标 GPU 的显存占用和进程归属
-- 降低 `--max-model-len`、`--max-num-batched-tokens` 或 KV cache 大小
-- 多模态模型应通过 `--limit-mm-per-prompt` 降低 profiling 图片尺寸
-- 如果 OOM 发生在启动阶段的视觉 profiling，可临时使用 `--skip-mm-profiling` 判断是否为 profiling 峰值导致
+| 症状 | 日志／检查重点 | 处理 |
+| --- | --- | --- |
+| 首次启动慢 | 权重加载、编译、autotune、Graph 捕获进度 | 保留编译缓存；若已初始化完成仍停顿，检查主存、swap 和 worker 错误 |
+| Qwen4 decode 慢、功耗低 | 是否传了 `--enforce-eager` | 专家可驻留时移除该参数，保留默认 Graph |
+| Flash 加载 OOM | 显式 Graph 参数、自动卸载日志、是否加载 `mmproj` | 去掉编译/Graph 覆盖；纯文本加 `--language-model-only`，需要视觉则手动设置专家卸载 |
+| KV 或运行中 OOM | 实际上下文、并发、图片尺寸 | 用 `--max-model-len auto` 或较小固定长度，按需求降低 `--max-num-seqs`、图片 profiling 尺寸 |
+| 旧版 GGUF 视觉 processor 路径报错 | 对照 processor 解析错误栈 | 可加 `--no-mm-device-do-normalize`，将归一化放在 CPU；该参数不是关闭归一化 |
 
 ## 贡献
 
 欢迎贡献！你可以：
+
 - 报告 bug
 - 提出新功能建议
 - 提交 pull request
