@@ -24,6 +24,7 @@ from vllm.models.qwen4_exp.amd.qsa_indexer import (
     apply_qsa_rope,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx906
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_random_seed
 
@@ -1308,6 +1309,39 @@ def test_qsa_sparse_paged_int8_attention_matches_reference(
     )
     tolerance = 2e-3 if dtype == torch.float16 else 2e-2
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance * 1e-4)
+    if (
+        on_gfx906()
+        and dtype == torch.float16
+        and num_rows == 257
+        and selection_width == 2051
+        and cache_layout == "packed"
+    ):
+        # Use normal FP16 outputs to expose rounding differences in the sum.
+        v_scale_cache.mul_(4096)
+        actual = qsa_ops.qsa_sparse_paged_attention(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            query_positions=query_positions,
+            k_scale_cache=k_scale_cache,
+            v_scale_cache=v_scale_cache,
+        )
+        # Separate scale storage retains the values and forces the original QK path.
+        original = qsa_ops.qsa_sparse_paged_attention(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            query_positions=query_positions,
+            k_scale_cache=k_scale_cache.contiguous(),
+            v_scale_cache=v_scale_cache.contiguous(),
+        )
+        torch.testing.assert_close(actual, original, rtol=0, atol=0)
 
 
 @requires_qsa_kernels

@@ -740,7 +740,20 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             values,
             acc=accumulator * alpha[:, None],
         )
-        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+        if CACHE_WORD_OFFSETS:
+            # Preserve the untransposed tile's FP32 sum, which combines columns
+            # at distances 8, 4, 2, and 1. The transposed layout changes tl.sum.
+            tl.static_assert(BLOCK_N == 16)
+            sums = probabilities
+            for bit in tl.static_range(3, -1, -1):
+                partners = tl.broadcast_to(
+                    (column_offsets ^ (1 << bit))[None, :], (BLOCK_M, BLOCK_N)
+                )
+                sums += tl.gather(sums, partners, axis=1)
+            tile_sum = tl.sum(tl.where(column_offsets[None, :] == 0, sums, 0.0), 1)
+        else:
+            tile_sum = tl.sum(probabilities, axis=1)
+        normalizer = normalizer * alpha + tile_sum
         max_value = next_max
 
     has_values = normalizer > 0
