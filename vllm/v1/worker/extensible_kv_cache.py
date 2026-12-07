@@ -318,8 +318,8 @@ class ExtensibleKVCache:
         """Blocks that can be committed now without eating into the headroom.
 
         Bounds what warmup may commit: free memory plus the committed prefix,
-        less the sizing margin and the larger of reserved_headroom_bytes and
-        a share of the headroom, never below what is already committed nor
+        less the sizing margin and room for the allocator's measured peak
+        and reservation growth, never below what is already committed nor
         above the capacity.
         """
         free_memory = current_platform.free_device_memory(self.buffer.device)
@@ -328,6 +328,7 @@ class ExtensibleKVCache:
             margin_floor_bytes = _kv_cache_margin_floor(headroom)
         reserve = max(
             self.reserved_headroom_bytes,
+            self.torch_reserve_growth_bytes,
             int(headroom * KV_CACHE_WARMUP_RESERVE_FRACTION),
         )
         margin = max(margin_floor_bytes, int(reserve * KV_CACHE_MARGIN_FRACTION))
@@ -792,9 +793,18 @@ def measure_kv_cache_blocks(
                 free_memory = current_platform.free_device_memory(device)
     if agree_kv_blocks is not None:
         num_blocks = agree_kv_blocks(num_blocks)
+    non_torch_reserve = min(device_margin, KV_CACHE_NON_TORCH_RESERVE_BYTES)
+    if measured_prefill and current_platform.is_rocm():
+        # Leave part of the margin accessible to torch. Native HIP allocation
+        # rounding and prefix-dependent workspaces may exceed the profiled
+        # peak even when the device can satisfy the allocation.
+        non_torch_reserve = min(
+            non_torch_reserve,
+            device_margin - min(device_margin // 2, transient_peak),
+        )
     # Honor both the configured budget and the physical space left after KV.
     allocator_budget = min(
-        free_memory - min(device_margin, KV_CACHE_NON_TORCH_RESERVE_BYTES),
+        free_memory - non_torch_reserve,
         requested_memory - (init_free_memory - free_memory),
     )
     kv_growth = kv_cache.physical_bytes_for(num_blocks) - kv_cache.physical_bytes
@@ -807,7 +817,8 @@ def measure_kv_cache_blocks(
         "%s GiB kept for transient activations (%s GiB allocated at peak, "
         "%s GiB of torch reservation growth), %s GiB device headroom; "
         "%d KV cache blocks (%s GiB) "
-        "fit within the requested %s GiB. Torch may reserve up to %s GiB.",
+        "fit within the requested %s GiB. Torch may reserve up to %s GiB "
+        "(%s GiB of device headroom reserved outside torch).",
         format_gib(free_memory),
         format_gib(kv_cache.physical_bytes),
         format_gib(max(transient_peak, kv_cache.torch_reserve_growth_bytes)),
@@ -818,6 +829,7 @@ def measure_kv_cache_blocks(
         format_gib(num_blocks * kv_cache.bytes_per_block),
         format_gib(requested_memory),
         format_gib(torch_memory_limit),
+        format_gib(non_torch_reserve),
     )
     return num_blocks
 
