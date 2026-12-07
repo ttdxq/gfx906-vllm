@@ -1006,7 +1006,7 @@ def test_qsa_prefill_peak_fits_one_score_slice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     set_random_seed(0)
-    rows, page_size, pages, ratio = 1024, 400, 6, 4
+    rows, page_size, pages, ratio = 1025, 400, 6, 4
     columns = page_size * pages
     workspace_bytes = rows * (columns + 16) * torch.float32.itemsize // 2
     q = _indexer_tensor((rows, 4, 128), "fp16")

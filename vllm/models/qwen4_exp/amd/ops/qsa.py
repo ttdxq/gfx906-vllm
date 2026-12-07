@@ -893,6 +893,8 @@ def qsa_mqa_paged(
     num_columns: int | None = None,
     score_scale: float | None = None,
     single_row_decode: bool = False,
+    *,
+    workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute QSA scores directly from a paged compressed-key cache.
 
@@ -938,12 +940,16 @@ def qsa_mqa_paged(
     tiled_shape, logit_stride = _gfx906_prefill_score_layout(
         q, k_cache, columns, single_row_decode
     )
-    logits = torch.empty(
-        (q.shape[0], logit_stride), dtype=torch.float32, device=q.device
-    )
+    if workspace is None:
+        logits = torch.empty(
+            (q.shape[0], logit_stride), dtype=torch.float32, device=q.device
+        )
+        visible_blocks = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
+    else:
+        logits = workspace[0][: q.shape[0]]
+        visible_blocks = workspace[1][: q.shape[0]]
     if logit_stride != columns:
         logits = logits[:, :columns]
-    visible_blocks = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
     if not q.shape[0] or not columns:
         return logits, visible_blocks
     rows_profile = (
@@ -1160,6 +1166,15 @@ def qsa_select_paged_tokens(
         if current_platform.is_cuda()
         else None
     )
+    # Scoring, selection, and expansion are ordered on the current stream.
+    score_workspace = None
+    if rows > chunk_rows:
+        score_workspace = (
+            torch.empty(
+                (chunk_rows, logit_stride), dtype=torch.float32, device=q.device
+            ),
+            torch.empty(chunk_rows, dtype=torch.int32, device=q.device),
+        )
     for row_start in range(0, rows, rows_per_chunk):
         row_end = min(row_start + rows_per_chunk, rows)
         row_slice = slice(row_start, row_end)
@@ -1173,6 +1188,7 @@ def qsa_select_paged_tokens(
             compress_ratio,
             num_columns=columns,
             single_row_decode=single_row_decode,
+            workspace=score_workspace,
         )
         blocks = blocks_buffer[: row_end - row_start]
         use_cooperative_topk = (
@@ -1244,8 +1260,7 @@ def qsa_select_paged_tokens(
                 logits.stride(1),
                 block_topk,
             )
-        # Top-k has consumed this slice on the current stream. Return its
-        # storage before allocating the next score slice.
+        # Only the selected blocks are needed for expansion.
         del logits, visible_blocks
         expand_qsa_block_indices_cuda(
             blocks,
