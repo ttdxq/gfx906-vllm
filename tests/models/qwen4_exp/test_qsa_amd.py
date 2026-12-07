@@ -205,7 +205,9 @@ def test_qwen4_mtp_hidden_output_copies_into_resized_buffer(monkeypatch) -> None
     monkeypatch.setattr(qwen4_exp_model, "get_pp_group", lambda: pp_group)
 
     class Backbone(torch.nn.Module):
-        forward = Qwen4ExpModel.forward
+        forward = torch.compile(
+            Qwen4ExpModel.forward, backend="aot_eager", fullgraph=True
+        )
         resize_forward_buffers = Qwen4ExpModel.resize_forward_buffers
 
     def combine_and_mix(hidden_states, _block_output, _injection):
@@ -220,10 +222,6 @@ def test_qwen4_mtp_hidden_output_copies_into_resized_buffer(monkeypatch) -> None
     backbone.hyper_connection_mixer = SimpleNamespace(combine_and_mix=combine_and_mix)
     backbone.topk_indices_buffer = None
     backbone._mtp_hidden_buffer = torch.zeros(8, 4)
-    backbone.forward = torch.compile(
-        backbone.forward, backend="aot_eager", fullgraph=True
-    )
-
     model = SimpleNamespace(model=backbone)
     inputs_embeds = torch.arange(6, dtype=torch.float32).reshape(3, 2)
     positions = torch.arange(3)
@@ -250,6 +248,7 @@ def test_qsa_rope_cache_trims_shared_default_angles_before_capture(
     from transformers import Qwen4ExpTextConfig
 
     from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
 
     config = Qwen4ExpTextConfig(
@@ -293,7 +292,7 @@ def test_qsa_rope_cache_trims_shared_default_angles_before_capture(
         ]
         original = other.rotary_emb.cos_sin_cache
         assert target.rotary_emb is draft.rotary_emb is other.rotary_emb
-        trimmed = {}
+        trimmed: dict[RotaryEmbedding, RotaryEmbedding] = {}
         target.trim_rope_cache(130, trimmed)
         draft.trim_rope_cache(130, trimmed)
 
@@ -615,7 +614,8 @@ def test_ordered_qsa_groups(k: int, have_topk: bool):
             device_lengths,
             result,
             len(lengths),
-            *device_scores.stride(),
+            device_scores.stride(0),
+            device_scores.stride(1),
             k,
         )
     qsa_ops._qsa_select_ordered_groups[(len(lengths),)](
