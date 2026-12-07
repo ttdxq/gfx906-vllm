@@ -64,10 +64,18 @@ def test_native_qsa_replay_revalidates_aliases_offsets_strides_and_dtype():
     stream.synchronize()
 
 
-def _attention(tmp_path, mrope, token_topk, context_length, compilation_config=None):
+def _attention(
+    tmp_path,
+    mrope,
+    token_topk,
+    context_length,
+    compilation_config=None,
+    kv_cache_dtype="auto",
+):
     from transformers import Qwen4ExpTextConfig
 
     from vllm.config import (
+        CacheConfig,
         CompilationConfig,
         ModelConfig,
         SchedulerConfig,
@@ -104,6 +112,7 @@ def _attention(tmp_path, mrope, token_topk, context_length, compilation_config=N
     config.save_pretrained(tmp_path)
     vllm_config = VllmConfig(
         model_config=ModelConfig(model=str(tmp_path), dtype="half", max_model_len=8192),
+        cache_config=CacheConfig(cache_dtype=kv_cache_dtype),
         compilation_config=compilation_config or CompilationConfig(),
         scheduler_config=SchedulerConfig(
             max_model_len=8192,
@@ -123,7 +132,25 @@ def _attention(tmp_path, mrope, token_topk, context_length, compilation_config=N
         parameter.normal_(std=0.01)
     # Bind cache storage just as the model runner does, using real owners.
     pages = (context_length + 7) // 16 + 1
-    attn.kv_cache = torch.randn(pages, 1, 16, 512, device="cuda", dtype=torch.float16)
+    kv = torch.randn(pages, 1, 16, 512, device="cuda", dtype=torch.float16)
+    if kv_cache_dtype == "int8_per_token_head":
+        spec = attn.get_attn_backend().customize_spec(
+            attn.get_kv_cache_config(vllm_config).spec
+        )
+        cache = torch.empty(
+            pages,
+            1,
+            16,
+            spec.state_content_size_bytes,
+            dtype=torch.int8,
+            device="cuda",
+        )
+        attn.bind_kv_cache(cache)
+        k, v = kv.reshape(-1, 1, 512).split(256, dim=-1)
+        slots = torch.arange(pages * 16, device="cuda")
+        attn.impl.do_kv_cache_update(attn, k.contiguous(), v.contiguous(), cache, slots)
+    else:
+        attn.bind_kv_cache(kv)
     raw_cache = attn.indexer.raw_key_cache
     raw_cache.kv_cache = torch.randn(
         2, 4, 1, 140 if mrope else 128, device="cuda", dtype=torch.float16
@@ -279,17 +306,22 @@ def test_native_qsa_rebinds_inputs_metadata_and_preserves_cache_updates(
 
 
 @pytest.mark.parametrize("token_topk", [32, 2048])
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "int8_per_token_head"])
 @torch.inference_mode()
 def test_native_qsa_two_token_decode_matches_generic_path(
-    tmp_path, dist_init, monkeypatch, token_topk
+    tmp_path, dist_init, monkeypatch, token_topk, kv_cache_dtype
 ):
     """Speculative verification replays a recorded two-row chain over fresh
     inputs and keeps the generic path's outputs and cache updates."""
     from vllm.forward_context import set_forward_context
 
     torch.manual_seed(4047)
-    attn, vllm_config = _attention(tmp_path, False, token_topk, 32)
-    generic, _ = _attention(tmp_path, False, token_topk, 32)
+    attn, vllm_config = _attention(
+        tmp_path, False, token_topk, 32, kv_cache_dtype=kv_cache_dtype
+    )
+    generic, _ = _attention(
+        tmp_path, False, token_topk, 32, kv_cache_dtype=kv_cache_dtype
+    )
     generic.load_state_dict(attn.state_dict())
     generic.kv_cache.copy_(attn.kv_cache)
     generic.indexer.raw_key_cache.kv_cache.copy_(attn.indexer.raw_key_cache.kv_cache)
@@ -318,7 +350,9 @@ def test_native_qsa_two_token_decode_matches_generic_path(
             compress_ratio=4,
         )
         raw = QSAIndexerMetadata(
-            slot_mapping=torch.tensor([4 + first % 4, 4 + (first + 1) % 4], device="cuda"),
+            slot_mapping=torch.tensor(
+                [4 + first % 4, 4 + (first + 1) % 4], device="cuda"
+            ),
             common_slot_mapping=pos.clone(),
             block_table=torch.tensor([[1]], device="cuda", dtype=torch.int32),
             query_start_loc=torch.tensor([0, 2], device="cuda", dtype=torch.int32),
@@ -331,7 +365,8 @@ def test_native_qsa_two_token_decode_matches_generic_path(
         )
         compressed = QSAIndexerMetadata(
             slot_mapping=torch.tensor(
-                [p // 4 if p % 4 == 3 else -1 for p in (first, first + 1)], device="cuda"
+                [p // 4 if p % 4 == 3 else -1 for p in (first, first + 1)],
+                device="cuda",
             ),
             k_work_metadata=torch.tensor([[0, 0]], device="cuda", dtype=torch.int32),
             common_slot_mapping=pos.clone(),

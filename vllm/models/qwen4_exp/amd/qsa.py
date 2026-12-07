@@ -52,11 +52,16 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.rocm_octave_attn import _on_rdna4
+from vllm.v1.attention.backends.utils import (
+    get_per_token_head_scale_views,
+    set_triton_ptr_range,
+)
 from vllm.v1.attention.ops import rocm_octave
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
+    KVQuantMode,
     get_kv_quant_mode,
 )
 from vllm.v1.worker.workspace import (
@@ -181,6 +186,7 @@ _QSA_CACHE_DTYPES: tuple[CacheDType, ...] = (
     "bfloat16",
     "fp8",
     "fp8_e4m3",
+    "int8_per_token_head",
     *_OCTAVE_CACHE_DTYPES,
 )
 
@@ -202,6 +208,10 @@ class Qwen4ExpQSABackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if spec.kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD:
+            from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+
+            return TritonAttentionBackend.customize_spec(spec)
         from vllm.v1.attention.backends.rocm_octave_attn import (
             RocmOctaveAttentionBackend,
         )
@@ -254,13 +264,15 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             )
         if kv_cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
-                "Qwen4Exp QSA requires an FP16, BF16, FP8-e4m3, or Octave KV cache"
+                "Qwen4Exp QSA requires an FP16, BF16, FP8-e4m3, INT8 per-token-head, "
+                "or Octave KV cache"
             )
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
+        self._kv_view_cache: tuple[torch.Tensor, ...] | None = None
         self.octave_fmt: rocm_octave.OctaveFormat | None = None
         self._octave_rdna4: HipOctave | None = None
         self._octave_wmma = False
@@ -366,6 +378,27 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         )
         return mid_o, splits, output
 
+    def _int8_cache_views(
+        self, kv_cache: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return unpadded data and inline scales for the currently bound cache."""
+        cached = self._kv_view_cache
+        if cached is None or cached[0] is not kv_cache:
+            padded_head_size = self.head_size + 4
+            assert kv_cache.dtype == torch.int8
+            assert kv_cache.shape[-1] == 2 * padded_head_size
+            data = kv_cache.transpose(1, 2)
+            key_cache = data[..., : self.head_size]
+            value_cache = data[
+                ..., padded_head_size : padded_head_size + self.head_size
+            ]
+            k_scale, v_scale = get_per_token_head_scale_views(kv_cache)
+            views = (key_cache, value_cache, k_scale, v_scale)
+            set_triton_ptr_range(kv_cache, *views)
+            cached = (kv_cache, *views)
+            self._kv_view_cache = cached
+        return cached[1], cached[2], cached[3], cached[4]
+
     def do_kv_cache_update(
         self,
         layer: torch.nn.Module,
@@ -376,7 +409,27 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         *,
         positions: torch.Tensor | None = None,
     ) -> None:
-        """Store BF16 K/V directly or use the existing Octave cache writer."""
+        """Store K/V in the configured paged cache format."""
+        if self.kv_cache_dtype == "int8_per_token_head":
+            from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+                triton_reshape_and_cache_flash_per_token_head_quant,
+            )
+
+            key_cache, value_cache, k_scale, v_scale = self._int8_cache_views(kv_cache)
+            n = slot_mapping.shape[0]
+            if n == 0:
+                return
+            triton_reshape_and_cache_flash_per_token_head_quant(
+                key[:n],
+                value[:n],
+                key_cache,
+                value_cache,
+                k_scale,
+                v_scale,
+                slot_mapping,
+                kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
+            )
+            return
         if self.octave_fmt is None:
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.head_size, dim=-1
@@ -497,9 +550,17 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 self._stags,
             )
             return output
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
-        key_cache = canonicalize_singleton_dim_strides(key_cache)
-        value_cache = canonicalize_singleton_dim_strides(value_cache)
+        k_scale_cache = v_scale_cache = None
+        if self.kv_cache_dtype == "int8_per_token_head":
+            key_cache, value_cache, k_scale_cache, v_scale_cache = (
+                self._int8_cache_views(kv_cache)
+            )
+        else:
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                self.head_size, dim=-1
+            )
+            key_cache = canonicalize_singleton_dim_strides(key_cache)
+            value_cache = canonicalize_singleton_dim_strides(value_cache)
         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
             assert key_cache.dtype == torch.uint8, (
                 "fp8 KV cache must be uint8 storage; a config mismatch would "
@@ -532,6 +593,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             token_to_req,
             output[:num_tokens],
             query_positions=query_positions,
+            k_scale_cache=k_scale_cache,
+            v_scale_cache=v_scale_cache,
         )
         return output
 
@@ -573,7 +636,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         cache_dtype = qsa_kv_cache_dtype(cache_config, prefix)
         if cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
-                "Qwen4Exp QSA requires an FP16, BF16, FP8-e4m3, or Octave KV cache"
+                "Qwen4Exp QSA requires an FP16, BF16, FP8-e4m3, INT8 per-token-head, "
+                "or Octave KV cache"
             )
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
@@ -696,7 +760,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
         )
-        # The fused prepare writes 16-bit or platform-fp8 K/V; an Octave cache
+        # The fused prepare writes 16-bit, platform-fp8 or INT8 K/V; an Octave cache
         # is packed by do_kv_cache_update instead.
         self.use_fused_qsa_prepare = (
             self.attn_output_gate
@@ -764,6 +828,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self._k_scale_float = self._k_scale.item()
         self._v_scale_float = self._v_scale.item()
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        super().bind_kv_cache(kv_cache)
+        self.impl._kv_view_cache = None
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
 
@@ -819,7 +887,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and qkv is not None
             and gate is not None
             and qkv.dtype == hidden_states.dtype == torch.float16
-            and self.kv_cache.dtype == self.indexer.indexer_dtype == torch.float16
+            and self.kv_cache.dtype in (torch.float16, torch.int8)
+            and self.indexer.indexer_dtype == torch.float16
             and self.impl.octave_fmt is None
             and not self.indexer.skip_topk
             and not torch.cuda.is_current_stream_capturing()

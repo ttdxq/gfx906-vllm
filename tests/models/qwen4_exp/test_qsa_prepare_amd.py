@@ -78,33 +78,58 @@ def assert_fp8_within_one_ulp(actual: torch.Tensor, expected: torch.Tensor) -> N
 
 
 def _make_main_inputs(
-    num_tokens: int, dtype: torch.dtype, main_fp8: bool = False
+    num_tokens: int, dtype: torch.dtype, cache_dtype: str = "auto"
 ) -> dict:
     """Random main-attention arguments with a paged cache in vLLM's layout."""
     num_blocks = num_tokens // MAIN_PAGE + 2
+    main_fp8 = cache_dtype == "fp8"
+    main_int8 = cache_dtype == "int8_per_token_head"
     # FP8 configs store e4m3 codes in the platform's native flavor
     # (FNUZ on MI300/MI325, OCP elsewhere), matching the production views.
-    cache = torch.zeros(
-        num_blocks,
-        MAIN_HK,
-        MAIN_PAGE,
-        2 * MAIN_D,
-        dtype=current_platform.fp8_dtype() if main_fp8 else dtype,
-        device="cuda",
-    ).transpose(1, 2)
+    if main_int8:
+        width = 2 * (MAIN_D + 4)
+        page_elements = MAIN_HK * MAIN_PAGE * width
+        storage = torch.full(
+            (num_blocks, page_elements + 16), -42, dtype=torch.int8, device="cuda"
+        )
+        cache = storage.as_strided(
+            (num_blocks, MAIN_PAGE, MAIN_HK, width),
+            (page_elements + 16, width, MAIN_PAGE * width, 1),
+        )
+    else:
+        cache = torch.zeros(
+            num_blocks,
+            MAIN_HK,
+            MAIN_PAGE,
+            2 * MAIN_D,
+            dtype=current_platform.fp8_dtype() if main_fp8 else dtype,
+            device="cuda",
+        ).transpose(1, 2)
     slots = torch.randperm(num_blocks * MAIN_PAGE, device="cuda")[:num_tokens]
     slots[-1] = -1
     norm_weights = torch.randn(2, MAIN_D, dtype=dtype, device="cuda") * 0.2
+    qkv = torch.randn(
+        num_tokens,
+        2 * (MAIN_HQ + MAIN_HK) * MAIN_D,
+        dtype=dtype,
+        device="cuda",
+    )
+    if main_int8:
+        heads = qkv.view(num_tokens, 2 * (MAIN_HQ + MAIN_HK), MAIN_D)
+        heads[0, 2 * MAIN_HQ].zero_()
+        values = heads[:, 2 * MAIN_HQ + MAIN_HK :]
+        values[0].zero_()
+        # With absmax=127 the scale is exactly one. Exercise ties with
+        # both signs as well as a separate zero head (scale floor).
+        values[0, 1, :6] = torch.tensor(
+            [-127, 127, -0.5, 0.5, -1.5, 1.5], dtype=dtype, device="cuda"
+        )
     return dict(
-        main_qkv=torch.randn(
-            num_tokens,
-            2 * (MAIN_HQ + MAIN_HK) * MAIN_D,
-            dtype=dtype,
-            device="cuda",
-        ),
+        main_qkv=qkv,
         main_q_norm_weight=norm_weights[0],
         main_k_norm_weight=norm_weights[1],
         main_eps=EPS,
+        main_head_dim=MAIN_D,
         main_kv_cache=cache,
         main_slot_mapping=slots,
         main_k_scale=0.5 if main_fp8 else 1.0,
@@ -114,6 +139,41 @@ def _make_main_inputs(
             num_tokens, MAIN_HQ, MAIN_D, dtype=dtype, device="cuda"
         ),
     )
+
+
+def _check_int8_main_outputs(main, q_out, gate_out, ref_main, ref_q, ref_gate):
+    """Compare with the same fused activation path and standard cache writer."""
+    from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+        triton_reshape_and_cache_flash_per_token_head_quant,
+    )
+    from vllm.v1.kv_cache_interface import KVQuantMode
+
+    assert torch.equal(q_out, ref_q)
+    assert torch.equal(gate_out, ref_gate)
+    slots = main["main_slot_mapping"].clamp_min(0)
+    k, v = ref_main["main_kv_cache"][slots // MAIN_PAGE, slots % MAIN_PAGE].split(
+        MAIN_D, dim=-1
+    )
+    kv_cache = main["main_kv_cache"]
+    ref = torch.full_like(kv_cache, -42)
+    k_cache, v_cache = ref.split(MAIN_D + 4, dim=-1)
+    triton_reshape_and_cache_flash_per_token_head_quant(
+        k,
+        v,
+        k_cache[..., :MAIN_D],
+        v_cache[..., :MAIN_D],
+        k_cache[..., MAIN_D:].view(torch.float32).squeeze(-1),
+        v_cache[..., MAIN_D:].view(torch.float32).squeeze(-1),
+        main["main_slot_mapping"],
+        KVQuantMode.INT8_PER_TOKEN_HEAD,
+    )
+    # Match every byte, including scale bytes and untouched slots.
+    assert torch.equal(kv_cache, ref)
+    page_elements = MAIN_HK * MAIN_PAGE * kv_cache.shape[-1]
+    padding = kv_cache.as_strided(
+        (kv_cache.shape[0], 16), (kv_cache.stride(0), 1), page_elements
+    )
+    assert (padding == -42).all()
 
 
 def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
@@ -229,7 +289,7 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
 
 @requires_qsa_kernels
 @pytest.mark.usefixtures("default_vllm_config")
-@pytest.mark.parametrize("main_fp8", [False, True])
+@pytest.mark.parametrize("main_cache_dtype", ["auto", "fp8", "int8_per_token_head"])
 @pytest.mark.parametrize("indexer_fp8", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
@@ -255,7 +315,7 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
     ],
 )
 def test_qsa_fused_prepare_matches_unfused(
-    main_fp8,
+    main_cache_dtype,
     indexer_fp8,
     dtype,
     mrope,
@@ -265,6 +325,52 @@ def test_qsa_fused_prepare_matches_unfused(
     seq_lens,
     query_lens,
     history_lens,
+) -> None:
+    _check_qsa_fused_prepare(
+        main_cache_dtype,
+        indexer_fp8,
+        dtype,
+        mrope,
+        is_2d_positions,
+        cache_rope_positions,
+        state_size,
+        seq_lens,
+        query_lens,
+        history_lens,
+    )
+
+
+@requires_qsa_kernels
+@pytest.mark.usefixtures("default_vllm_config")
+def test_qsa_int8_prepare_graph_replay() -> None:
+    _check_qsa_fused_prepare(
+        "int8_per_token_head",
+        False,
+        torch.float16,
+        True,
+        True,
+        True,
+        4,
+        [37],
+        [37],
+        [0],
+        capture=True,
+    )
+
+
+def _check_qsa_fused_prepare(
+    main_cache_dtype,
+    indexer_fp8,
+    dtype,
+    mrope,
+    is_2d_positions,
+    cache_rope_positions,
+    state_size,
+    seq_lens,
+    query_lens,
+    history_lens,
+    *,
+    capture=False,
 ) -> None:
     from vllm.model_executor.layers.rotary_embedding import get_rope
 
@@ -418,31 +524,71 @@ def test_qsa_fused_prepare_matches_unfused(
     k_weight = torch.randn(D, dtype=dtype, device=device) * 0.2
 
     fused_query = torch.empty(num_tokens, HQ, D, dtype=indexer_dtype, device=device)
-    main = _make_main_inputs(num_tokens, dtype, main_fp8)
-    main_q_out, main_gate_out = qsa_prepare(
-        projected_qk[:, : HQ * D],
-        projected_qk[:, HQ * D :],
-        positions,
-        rope.cos_sin_cache,
-        q_weight,
-        k_weight,
-        EPS,
-        fused_query,
-        fused_raw,
-        raw_slots,
-        raw_block_table,
-        query_start_loc,
-        logical_positions,
-        fused_compressed,
-        compressed_slots,
-        k_work_metadata,
-        compress_ratio=CR,
-        mrope_section=MROPE_SECTION if mrope else None,
-        rope_pos_offset=ROPE_POS_OFFSET if cache_rope_positions else None,
-        **main,
-    )
+    main = _make_main_inputs(num_tokens, dtype, main_cache_dtype)
+
+    def run_prepare(main_args, query_out, raw_out, compressed_out):
+        return qsa_prepare(
+            projected_qk[:, : HQ * D],
+            projected_qk[:, HQ * D :],
+            positions,
+            rope.cos_sin_cache,
+            q_weight,
+            k_weight,
+            EPS,
+            query_out,
+            raw_out,
+            raw_slots,
+            raw_block_table,
+            query_start_loc,
+            logical_positions,
+            compressed_out,
+            compressed_slots,
+            k_work_metadata,
+            compress_ratio=CR,
+            mrope_section=MROPE_SECTION if mrope else None,
+            rope_pos_offset=ROPE_POS_OFFSET if cache_rope_positions else None,
+            **main_args,
+        )
+
+    prepare_args = (main, fused_query, fused_raw, fused_compressed)
+    if capture:
+        run_prepare(*prepare_args)  # Warm up the Triton kernel before capture.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            main_q_out, main_gate_out = run_prepare(*prepare_args)
+        fused_raw.copy_(unfused_raw)
+        fused_compressed.copy_(unfused_compressed)
+        fused_query.zero_()
+        main["main_kv_cache"].fill_(-42)
+        main_q_out.zero_()
+        main_gate_out.zero_()
+        graph.replay()
+    else:
+        main_q_out, main_gate_out = run_prepare(*prepare_args)
     assert main_gate_out is main["main_gate_out"]
-    _check_main_outputs(main, main_q_out, main_gate_out, rope, positions)
+    if main_cache_dtype == "int8_per_token_head":
+        ref_main = dict(main)
+        ref_main["main_kv_cache"] = torch.zeros(
+            main["main_kv_cache"].shape[0],
+            MAIN_HK,
+            MAIN_PAGE,
+            2 * MAIN_D,
+            dtype=dtype,
+            device=device,
+        ).transpose(1, 2)
+        ref_main["main_gate_out"] = torch.empty_like(main_gate_out)
+        ref_q, ref_gate = run_prepare(
+            ref_main,
+            torch.empty_like(fused_query),
+            unfused_raw.clone(),
+            unfused_compressed.clone(),
+        )
+        _check_main_outputs(ref_main, ref_q, ref_gate, rope, positions)
+        _check_int8_main_outputs(
+            main, main_q_out, main_gate_out, ref_main, ref_q, ref_gate
+        )
+    else:
+        _check_main_outputs(main, main_q_out, main_gate_out, rope, positions)
 
     unfused_query = projected_qk[:, : HQ * D].reshape(num_tokens, HQ, D)
     unfused_query = _reference_gemma_rmsnorm(

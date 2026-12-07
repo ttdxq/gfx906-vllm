@@ -448,6 +448,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     q_ptr,
     k_cache_ptr,
     v_cache_ptr,
+    k_scale_cache_ptr,
+    v_scale_cache_ptr,
     indices_ptr,
     block_table_ptr,
     token_to_req_ptr,
@@ -462,6 +464,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     stride_v_block,
     stride_v_token,
     stride_v_head,
+    stride_ks_block,
+    stride_ks_token,
+    stride_ks_head,
+    stride_vs_block,
+    stride_vs_token,
+    stride_vs_head,
     stride_indices_row,
     stride_table_req,
     stride_output_row,
@@ -480,6 +488,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
+    IS_INT8: tl.constexpr,
     query_positions_ptr=None,
 ) -> None:
     row = tl.program_id(0)
@@ -531,6 +540,10 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             & (logical_token >= 0)
             & (logical_page < PAGE_TABLE_WIDTH)
         )
+        if IS_INT8:
+            page_offset = page_offset.to(tl.int64)
+            if query_positions_ptr is not None:
+                valid &= logical_token < visible
         physical_page = tl.load(
             block_table_ptr
             + safe_request * stride_table_req
@@ -539,13 +552,14 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             other=-1,
         )
         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
-        # physical_page * block stride can overflow int32 for large caches.
+        # Cache offsets can exceed int32 for large caches or padded pages.
         safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        cache_head = kv_head.to(tl.int64) if IS_INT8 else kv_head
         keys = tl.load(
             k_cache_ptr
             + safe_page[None, :] * stride_k_block
             + page_offset[None, :] * stride_k_token
-            + kv_head * stride_k_head
+            + cache_head * stride_k_head
             + dim_offsets[:, None],
             mask=valid[None, :],
             other=0.0,
@@ -554,7 +568,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             v_cache_ptr
             + safe_page[:, None] * stride_v_block
             + page_offset[:, None] * stride_v_token
-            + kv_head * stride_v_head
+            + cache_head * stride_v_head
             + dim_offsets[None, :],
             mask=valid[:, None],
             other=0.0,
@@ -567,7 +581,29 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             # fp16 has the range, its wider mantissa is more accurate, and
             # the fp8->fp16 upcast with an fp16 PV dot is faster.
             values = values.to(tl.float16)
+        elif IS_INT8:
+            k_scales = tl.load(
+                k_scale_cache_ptr
+                + safe_page * stride_ks_block
+                + page_offset * stride_ks_token
+                + cache_head * stride_ks_head,
+                mask=valid,
+                other=0.0,
+            )
+            v_scales = tl.load(
+                v_scale_cache_ptr
+                + safe_page * stride_vs_block
+                + page_offset * stride_vs_token
+                + cache_head * stride_vs_head,
+                mask=valid,
+                other=0.0,
+            )
+            keys = keys.to(query.dtype)
+            # Dequantize V before the PV dot to preserve small probabilities.
+            values = (values.to(tl.float32) * v_scales[:, None]).to(query.dtype)
         scores = tl.dot(query, keys)
+        if IS_INT8:
+            scores *= k_scales[None, :]
         # Scaling scores avoids re-quantizing a scaled query to BF16.
         scores *= softmax_scale_log2
         scores = tl.where(valid[None, :], scores, -1.0e20)
@@ -626,6 +662,22 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             partial_lse,
             mask=head_offsets < GROUP_SIZE,
         )
+
+
+# On gfx906, Triton's 32-bit buffer loads can miscompile the combination of
+# packed INT8 data, inline FP32 scales, and the sparse MFMA tile layouts.
+# Keep the FP16/FP8 specialization and other architectures on their usual
+# path. Compile the same attention body with global cache addressing on gfx906.
+if HAS_TRITON:
+    _qsa_sparse_paged_gqa_int8_gfx906_kernel = triton.jit(
+        _qsa_sparse_paged_gqa_splitk_kernel.fn,
+        do_not_specialize=[
+            "k_cache_ptr",
+            "v_cache_ptr",
+            "k_scale_cache_ptr",
+            "v_scale_cache_ptr",
+        ],
+    )
 
 
 @triton.jit
@@ -1284,8 +1336,13 @@ def qsa_sparse_paged_attention(
     out: torch.Tensor | None = None,
     *,
     query_positions: torch.Tensor | None = None,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA over paged K/V caches.
+
+    INT8 caches require FP32 per-token, per-KV-head scale caches with shape
+    [num_blocks, page_size, num_kv_heads].
 
     With query positions, columns beyond each row's causal prefix must be
     padding, as produced by the QSA indexer.
@@ -1307,11 +1364,28 @@ def qsa_sparse_paged_attention(
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
     is_fp8 = k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    is_int8 = k_cache.dtype == torch.int8
     assert q.dtype in (torch.float16, torch.bfloat16)
     assert k_cache.dtype == v_cache.dtype
-    assert is_fp8 or k_cache.dtype == q.dtype, (
-        "QSA sparse attention requires matching 16-bit or FP8-e4m3 K/V"
+    assert is_fp8 or is_int8 or k_cache.dtype == q.dtype, (
+        "QSA sparse attention requires matching 16-bit, FP8-e4m3, or INT8 K/V"
     )
+    if is_int8:
+        if k_scale_cache is None or v_scale_cache is None:
+            raise ValueError("QSA INT8 attention requires K/V scale caches")
+        for scale_cache in (k_scale_cache, v_scale_cache):
+            if (
+                scale_cache.shape != k_cache.shape[:3]
+                or scale_cache.dtype != torch.float32
+                or scale_cache.device != q.device
+            ):
+                raise ValueError("QSA INT8 scale caches must match K/V token heads")
+        k_scale_strides = k_scale_cache.stride()
+        v_scale_strides = v_scale_cache.stride()
+    else:
+        if k_scale_cache is not None or v_scale_cache is not None:
+            raise ValueError("QSA scale caches require INT8 K/V caches")
+        k_scale_strides = v_scale_strides = (0, 0, 0)
     assert logical_indices.dtype == block_table.dtype == torch.int32
     assert token_to_req.dtype == torch.int32
     assert q.device == k_cache.device == v_cache.device
@@ -1337,7 +1411,7 @@ def qsa_sparse_paged_attention(
     block_m = triton.next_power_of_2(group_size)
     base_programs = q.shape[0] * k_cache.shape[2]
     cdna_version = get_cdna_version()
-    cdna_bf16 = cdna_version in (3, 4) and k_cache.dtype == torch.bfloat16
+    cdna_bf16 = cdna_version in (3, 4) and q.dtype == torch.bfloat16 and not is_fp8
     if cdna_bf16:
         block_m = max(block_m, 16)
     small_profile_limit = 8 if block_m <= 8 else 4
@@ -1366,7 +1440,8 @@ def qsa_sparse_paged_attention(
             partial_warps = 1
     if (
         on_gfx906()
-        and q.dtype == k_cache.dtype == torch.float16
+        and q.dtype == torch.float16
+        and not is_fp8
         and head_dim == 256
         and group_size == 8
         and base_programs > 512
@@ -1417,12 +1492,19 @@ def qsa_sparse_paged_attention(
         )
 
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
+    partial_kernel = (
+        _qsa_sparse_paged_gqa_int8_gfx906_kernel
+        if is_int8 and on_gfx906()
+        else _qsa_sparse_paged_gqa_splitk_kernel
+    )
     launch_qsa(
-        _qsa_sparse_paged_gqa_splitk_kernel,
+        partial_kernel,
         partial_grid,
         q,
         k_cache,
         v_cache,
+        k_scale_cache,
+        v_scale_cache,
         logical_indices,
         block_table,
         token_to_req,
@@ -1437,6 +1519,8 @@ def qsa_sparse_paged_attention(
         v_cache.stride(0),
         v_cache.stride(1),
         v_cache.stride(2),
+        *k_scale_strides,
+        *v_scale_strides,
         logical_indices.stride(0),
         block_table.stride(0),
         out.stride(0),
@@ -1455,6 +1539,7 @@ def qsa_sparse_paged_attention(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
+        IS_INT8=is_int8,
         query_positions_ptr=query_positions,
         num_warps=partial_warps,
         num_stages=partial_stages,

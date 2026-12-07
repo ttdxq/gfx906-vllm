@@ -345,6 +345,7 @@ class QSAIndexer(nn.Module):
             main_q_norm_weight=attn.q_norm.weight,
             main_k_norm_weight=attn.k_norm.weight,
             main_eps=attn.q_norm.variance_epsilon,
+            main_head_dim=attn.head_dim,
             main_kv_cache=main_kv_cache,
             main_slot_mapping=slot_mapping[:num_tokens],
             main_k_scale=attn._k_scale_float,

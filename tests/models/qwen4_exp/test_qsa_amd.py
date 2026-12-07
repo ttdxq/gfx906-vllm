@@ -401,6 +401,7 @@ def _make_attn(*, use_fused: bool) -> SimpleNamespace:
         use_fused_qsa_prepare=use_fused,
         kv_cache=torch.zeros(1, 2, 16, 8),
         kv_cache_dtype="auto",
+        head_dim=4,
         q_norm=GemmaRMSNorm(4, eps=1e-6),
         k_norm=GemmaRMSNorm(4, eps=1e-6),
         _k_scale_float=1.0,
@@ -523,6 +524,7 @@ def test_qsa_fused_prepare_replaces_the_unfused_chain(
     assert passed["main_qkv"].data_ptr() == qkv.data_ptr()
     assert passed["main_slot_mapping"].shape == (2,)
     assert passed["main_kv_cache"].shape == (1, 16, 2, 8)
+    assert passed["main_head_dim"] == attn.head_dim
     assert passed["main_kv_cache"].data_ptr() == attn.kv_cache.data_ptr()
     assert passed["main_gate_out"].shape[0] == 2
     assert passed["main_gate_out"].data_ptr() == gate_out.data_ptr()
@@ -1187,6 +1189,170 @@ def test_qsa_sparse_paged_attention_matches_reference(
 
     tolerance = 2e-3 if dtype == torch.float16 else 2e-2
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "num_rows,group_size,selection_width",
+    [
+        (1, 8, 95),
+        (3, 8, 95),
+        (4, 3, 15),
+        (18, 12, 95),
+        (257, 8, 33),
+        (1, 8, 2051),
+        (3, 8, 2051),
+        (257, 8, 2051),
+    ],
+)
+def test_qsa_sparse_paged_int8_attention_matches_reference(
+    dtype: torch.dtype,
+    num_rows: int,
+    group_size: int,
+    selection_width: int,
+) -> None:
+    torch.manual_seed(2)
+    page_size, num_kv_heads, head_dim = 16, 2, 256
+    num_pages = max(6, (selection_width + page_size - 1) // page_size)
+    num_blocks = 2 * num_pages
+    q = torch.randn(
+        num_rows, group_size * num_kv_heads, head_dim, device="cuda", dtype=dtype
+    )
+    # Embed FP32 scales in packed rows, with padding between physical pages.
+    packed = torch.empty(
+        (num_blocks * 2, page_size, 2, num_kv_heads, head_dim + 4),
+        device=q.device,
+        dtype=torch.int8,
+    )[::2]
+    k_cache, v_cache = packed[..., :head_dim].unbind(dim=2)
+    k_scale_cache, v_scale_cache = (
+        packed[..., head_dim:].view(torch.float32).squeeze(-1).unbind(dim=2)
+    )
+    k_cache.random_(-127, 128)
+    v_cache.random_(-127, 128)
+    k_scale_cache.uniform_(0.002, 0.02)
+    # Small V scales catch loss of precision from scaling FP16 probabilities.
+    v_scale_cache.uniform_(1e-6, 5e-6)
+
+    block_table = torch.randperm(num_blocks, device=q.device).view(2, num_pages)
+    block_table = block_table.to(torch.int32)
+    block_table[0, -1] = -1
+    block_table[1, -1] = num_blocks
+    token_to_req = torch.arange(num_rows, device=q.device, dtype=torch.int32) % 2
+    logical_indices = (
+        torch.rand(num_rows, num_pages * page_size, device=q.device)
+        .argsort(dim=1)[:, :selection_width]
+        .to(torch.int32)
+    )
+    query_positions = torch.full(
+        (num_rows,), num_pages * page_size - 1, device=q.device, dtype=torch.int64
+    )
+    if num_rows >= 4:
+        # Short rows, invalid requests, future tokens, and a wholly masked row.
+        token_to_req[-1] = -1
+        query_positions[:2] = torch.tensor([-1, 2], device=q.device)
+        logical_indices[0] = -1
+        logical_indices[1, 3:] = -1
+        logical_indices[1, :3] = torch.tensor([0, 2, 8], device=q.device)
+        logical_indices[2, :3] = torch.tensor(
+            [-1, (num_pages - 1) * page_size, num_pages * page_size], device=q.device
+        )
+
+    actual = qsa_ops.qsa_sparse_paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        query_positions=query_positions,
+        k_scale_cache=k_scale_cache,
+        v_scale_cache=v_scale_cache,
+    )
+    safe_tokens = logical_indices.clamp(0, num_pages * page_size - 1)
+    pages = block_table[token_to_req.clamp_min(0)[:, None], safe_tokens // page_size]
+    valid = (
+        (logical_indices >= 0)
+        & (logical_indices <= query_positions[:, None])
+        & (pages >= 0)
+        & (pages < num_blocks)
+        & (token_to_req[:, None] >= 0)
+    )
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        k_cache.float() * k_scale_cache.unsqueeze(-1),
+        v_cache.float() * v_scale_cache.unsqueeze(-1),
+        logical_indices.masked_fill(~valid, -1),
+        block_table,
+        token_to_req,
+        head_dim**-0.5,
+    )
+    tolerance = 2e-3 if dtype == torch.float16 else 2e-2
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance * 1e-4)
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("head_major", [False, True])
+def test_qsa_int8_packed_cache_update_and_rebind(head_major: bool) -> None:
+    from vllm.models.qwen4_exp.amd.qsa import (
+        Qwen4ExpQSABackend,
+        Qwen4ExpQSAImpl,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+
+    blocks, heads, tokens, dim = 3, 2, 16, 64
+    impl = Qwen4ExpQSAImpl(8, dim, dim**-0.5, heads, "int8_per_token_head")
+    spec = Qwen4ExpQSABackend.customize_spec(
+        AttentionSpec(
+            block_size=tokens,
+            num_kv_heads=heads,
+            head_size=dim,
+            dtype=torch.int8,
+            kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
+        )
+    )
+    assert spec.page_size_bytes == tokens * heads * (2 * dim + 8)
+    content = spec.state_content_size_bytes
+
+    def allocate():
+        shape = (2 * blocks + 1, tokens, heads, content)
+        if head_major:
+            shape = (2 * blocks + 1, heads, tokens, content)
+        packed = torch.full(shape, 23, dtype=torch.int8, device="cuda")[1::2]
+        return packed if head_major else packed.transpose(1, 2)
+
+    key = torch.linspace(-1, 1, 3 * heads * dim, device="cuda").reshape(3, heads, dim)
+    value = key.flip(-1) * 0.002
+    key, value = key.half(), value.half()
+    slots = torch.tensor([1, -1, 2 * tokens + 4], device="cuda", dtype=torch.int64)
+
+    def reference(x):
+        x = x.float()
+        scale = (x.abs().amax(-1) / 127).clamp_min(1e-6)
+        scaled = x / scale.unsqueeze(-1)
+        codes = (scaled.sign() * (scaled.abs() + 0.5).floor()).clamp(-128, 127)
+        return codes.to(torch.int8), scale
+
+    first = allocate()
+    impl.do_kv_cache_update(torch.nn.Module(), key, value, first, slots)
+    views = impl._int8_cache_views(first)
+    for data, scales, source in [
+        (views[0], views[2], key),
+        (views[1], views[3], value),
+    ]:
+        expected, expected_scale = reference(source)
+        torch.testing.assert_close(data[0, 1], expected[0], rtol=0, atol=0)
+        torch.testing.assert_close(data[2, 4], expected[2], rtol=0, atol=0)
+        torch.testing.assert_close(scales[0, 1], expected_scale[0])
+        torch.testing.assert_close(scales[2, 4], expected_scale[2])
+        assert bool((data[1] == 23).all())
+
+    snapshot = first.clone()
+    second = allocate()
+    impl.do_kv_cache_update(torch.nn.Module(), key, value, second, slots)
+    torch.testing.assert_close(first, snapshot, rtol=0, atol=0)
+    torch.testing.assert_close(second, first, rtol=0, atol=0)
 
 
 @requires_qsa_kernels
