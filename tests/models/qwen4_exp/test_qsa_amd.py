@@ -1194,16 +1194,17 @@ def test_qsa_sparse_paged_attention_matches_reference(
 @requires_qsa_kernels
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "num_rows,group_size,selection_width",
+    "num_rows,group_size,selection_width,unaligned_kv",
     [
-        (1, 8, 95),
-        (3, 8, 95),
-        (4, 3, 15),
-        (18, 12, 95),
-        (257, 8, 33),
-        (1, 8, 2051),
-        (3, 8, 2051),
-        (257, 8, 2051),
+        (1, 8, 95, False),
+        (3, 8, 95, False),
+        (4, 3, 15, False),
+        (18, 12, 95, False),
+        (257, 8, 33, False),
+        (1, 8, 2051, False),
+        (3, 8, 2051, False),
+        (257, 8, 2051, False),
+        pytest.param(3, 8, 95, True, id="unaligned-kv"),
     ],
 )
 def test_qsa_sparse_paged_int8_attention_matches_reference(
@@ -1211,6 +1212,7 @@ def test_qsa_sparse_paged_int8_attention_matches_reference(
     num_rows: int,
     group_size: int,
     selection_width: int,
+    unaligned_kv: bool,
 ) -> None:
     torch.manual_seed(2)
     page_size, num_kv_heads, head_dim = 16, 2, 256
@@ -1229,8 +1231,17 @@ def test_qsa_sparse_paged_int8_attention_matches_reference(
     k_scale_cache, v_scale_cache = (
         packed[..., head_dim:].view(torch.float32).squeeze(-1).unbind(dim=2)
     )
-    k_cache.random_(-127, 128)
-    v_cache.random_(-127, 128)
+    if unaligned_kv:
+        # INT8 input views may start on a byte boundary that packed loads
+        # cannot use, even when their row and head strides are aligned.
+        data = torch.empty(
+            (num_blocks, page_size, 2, num_kv_heads, head_dim + 4),
+            device=q.device,
+            dtype=torch.int8,
+        )
+        k_cache, v_cache = data[..., 1 : head_dim + 1].unbind(dim=2)
+    k_cache.random_(-128, 128)
+    v_cache.random_(-128, 128)
     k_scale_cache.uniform_(0.002, 0.02)
     # Small V scales catch loss of precision from scaling FP16 probabilities.
     v_scale_cache.uniform_(1e-6, 5e-6)
