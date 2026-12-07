@@ -223,6 +223,8 @@ def chunk_gated_delta_rule_fwd(
         g_cumsum=g,
         cu_seqlens=cu_seqlens,
     )
+    # The inference caller only consumes the output and recurrent state.
+    del A
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,
@@ -232,6 +234,9 @@ def chunk_gated_delta_rule_fwd(
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
     )
+    del u
+    if SUPPRESS_LEVEL < 3:
+        del w
     o = chunk_fwd_o(
         q=q,
         k=k,
@@ -242,9 +247,9 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
     )
     if SUPPRESS_LEVEL < 3:
-        return g, o, A, final_state, None, None, None
+        return o, final_state, None, None, None
     elif SUPPRESS_LEVEL >= 3:
-        return g, o, A, final_state, w, h, v_new
+        return o, final_state, w, h, v_new
 
 
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
@@ -268,7 +273,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             q = l2norm_fwd(q)
             k = l2norm_fwd(k)
 
-        g, o, A, final_state, w, h, v_new = chunk_gated_delta_rule_fwd(
+        o, final_state, _, _, _ = chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
             v=v,
@@ -298,12 +303,13 @@ def chunk_gated_delta_rule(
     head_first: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
 ):
-    r"""
+    r"""Compute chunked gated delta attention.
+
     Args:
         q (torch.Tensor):
-            queries of shape `[B, T, H, K]` if `head_first=False` else `[B, H, T, K]`.
+            Queries of shape `[B, T, Hg, K]` or `[B, Hg, T, K]` with `head_first`.
         k (torch.Tensor):
-            keys of shape `[B, T, H, K]` if `head_first=False` else `[B, H, T, K]`.
+            Keys of the same shape as queries. Each Q/K head covers H / Hg value heads.
         v (torch.Tensor):
             values of shape `[B, T, H, V]` if `head_first=False` else `[B, H, T, V]`.
         g (torch.Tensor):
@@ -325,12 +331,15 @@ def chunk_gated_delta_rule(
         head_first (Optional[bool]):
             Whether the inputs are in the head-first format, which is not supported for variable-length inputs.
             Default: `False`.
+        use_qk_l2norm_in_kernel (bool):
+            Normalize Q and K before computing the recurrence.
 
     Returns:
         o (torch.Tensor):
             Outputs of shape `[B, T, H, V]` if `head_first=False` else `[B, H, T, V]`.
         final_state (torch.Tensor):
             Final state of shape `[N, H, K, V]` if `output_final_state=True` else `None`.
+
 
     Examples::
         >>> import torch
@@ -360,6 +369,7 @@ def chunk_gated_delta_rule(
             output_final_state=True,
             cu_seqlens=cu_seqlens
         )
+
     """
     assert q.dtype == k.dtype == v.dtype
     assert q.dtype != torch.float32, (
