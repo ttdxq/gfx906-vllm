@@ -1194,17 +1194,19 @@ def test_qsa_sparse_paged_attention_matches_reference(
 @requires_qsa_kernels
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "num_rows,group_size,selection_width,unaligned_kv",
+    "num_rows,group_size,selection_width,cache_layout",
     [
-        (1, 8, 95, False),
-        (3, 8, 95, False),
-        (4, 3, 15, False),
-        (18, 12, 95, False),
-        (257, 8, 33, False),
-        (1, 8, 2051, False),
-        (3, 8, 2051, False),
-        (257, 8, 2051, False),
-        pytest.param(3, 8, 95, True, id="unaligned-kv"),
+        (1, 8, 95, "packed"),
+        (3, 8, 95, "packed"),
+        (4, 3, 15, "packed"),
+        (18, 12, 95, "packed"),
+        (257, 8, 33, "packed"),
+        (1, 8, 2051, "packed"),
+        (3, 8, 2051, "packed"),
+        (257, 8, 2051, "packed"),
+        (257, 12, 2051, "packed"),
+        (257, 8, 2051, "separate-scales"),
+        (3, 8, 95, "unaligned-kv"),
     ],
 )
 def test_qsa_sparse_paged_int8_attention_matches_reference(
@@ -1212,10 +1214,12 @@ def test_qsa_sparse_paged_int8_attention_matches_reference(
     num_rows: int,
     group_size: int,
     selection_width: int,
-    unaligned_kv: bool,
+    cache_layout: str,
 ) -> None:
     torch.manual_seed(2)
-    page_size, num_kv_heads, head_dim = 16, 2, 256
+    # The large prefill cases exercise physical offsets with a non-power-of-two page.
+    page_size = 24 if num_rows == 257 and selection_width == 2051 else 16
+    num_kv_heads, head_dim = 2, 256
     num_pages = max(6, (selection_width + page_size - 1) // page_size)
     num_blocks = 2 * num_pages
     q = torch.randn(
@@ -1231,7 +1235,7 @@ def test_qsa_sparse_paged_int8_attention_matches_reference(
     k_scale_cache, v_scale_cache = (
         packed[..., head_dim:].view(torch.float32).squeeze(-1).unbind(dim=2)
     )
-    if unaligned_kv:
+    if cache_layout == "unaligned-kv":
         # INT8 input views may start on a byte boundary that packed loads
         # cannot use, even when their row and head strides are aligned.
         data = torch.empty(
@@ -1240,6 +1244,9 @@ def test_qsa_sparse_paged_int8_attention_matches_reference(
             dtype=torch.int8,
         )
         k_cache, v_cache = data[..., 1 : head_dim + 1].unbind(dim=2)
+    elif cache_layout == "separate-scales":
+        k_scale_cache = torch.empty_like(k_scale_cache)
+        v_scale_cache = torch.empty_like(v_scale_cache)
     k_cache.random_(-128, 128)
     v_cache.random_(-128, 128)
     k_scale_cache.uniform_(0.002, 0.02)

@@ -17,6 +17,7 @@ from .qsa_decode import launch_qsa, qsa_topk
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
+_CACHE_WORD_OFFSETS_MAX_BYTES = 80 * 1024 * 1024
 # CDNA version -> (maximum rows, column tile, warps) for row scoring.
 _ROWS_KERNEL_PROFILES = {3: (32, 32, 4), 4: (128, 128, 2)}
 
@@ -444,6 +445,48 @@ def _expand_qsa_indices_kernel(
 
 
 @triton.jit
+def _qsa_cache_word_offsets_kernel(
+    indices,
+    block_table,
+    token_to_req,
+    query_positions,
+    offsets,
+    stride_indices_row,
+    stride_table_req,
+    num_cache_blocks,
+    num_requests,
+    TOPK: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    WORDS_PER_PAGE: tl.constexpr,
+    WORDS_PER_TOKEN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    column = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    token = tl.load(
+        indices + row.to(tl.int64) * stride_indices_row + column, column < TOPK, -1
+    )
+    request = tl.load(token_to_req + row)
+    safe_token = tl.maximum(token, 0)
+    page = safe_token // PAGE_SIZE
+    valid = (request >= 0) & (request < num_requests) & (token >= 0)
+    valid &= page < PAGE_TABLE_WIDTH
+    if query_positions is not None:
+        valid &= token <= tl.load(query_positions + row)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    physical_page = tl.load(
+        block_table + safe_request.to(tl.int64) * stride_table_req + page, valid, -1
+    )
+    valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+    word = (
+        tl.where(valid, physical_page, 0) * WORDS_PER_PAGE
+        + (safe_token % PAGE_SIZE) * WORDS_PER_TOKEN
+    )
+    tl.store(offsets + row * TOPK + column, tl.where(valid, word, -1), column < TOPK)
+
+
+@triton.jit
 def _load_qsa_int8_as_fp16(cache, offsets, valid, HEAD_DIM: tl.constexpr, scales=None):
     words = tl.arange(0, HEAD_DIM // 4)
     addresses = (cache + offsets).to(tl.pointer_type(tl.uint32))
@@ -530,12 +573,14 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     IS_INT8: tl.constexpr,
     query_positions_ptr=None,
     PACKED_INT8: tl.constexpr = False,
+    CACHE_WORD_OFFSETS: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
-    request = tl.load(token_to_req_ptr + row)
-    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    if not CACHE_WORD_OFFSETS:
+        request = tl.load(token_to_req_ptr + row)
+        safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
 
     head_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
@@ -571,41 +616,48 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             mask=columns < TOPK,
             other=-1,
         )
-        safe_token = tl.maximum(logical_token, 0)
-        logical_page = safe_token // PAGE_SIZE
-        page_offset = safe_token % PAGE_SIZE
-        valid = (
-            (request >= 0)
-            & (request < num_requests)
-            & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
-        )
-        if IS_INT8:
-            page_offset = page_offset.to(tl.int64)
-            if query_positions_ptr is not None:
-                valid &= logical_token < visible
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request * stride_table_req
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
-            mask=valid,
-            other=-1,
-        )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
-        # Cache offsets can exceed int32 for large caches or padded pages.
-        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        cache_head = kv_head.to(tl.int64) if IS_INT8 else kv_head
+        if CACHE_WORD_OFFSETS:
+            word_offset = tl.maximum(logical_token, 0).to(tl.int64)
+            valid = logical_token >= 0
+            k_offsets = word_offset * 4 + kv_head.to(tl.int64) * stride_k_head
+            v_offsets = word_offset * 4 + kv_head.to(tl.int64) * stride_v_head
+        else:
+            safe_token = tl.maximum(logical_token, 0)
+            logical_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid = (
+                (request >= 0)
+                & (request < num_requests)
+                & (logical_token >= 0)
+                & (logical_page < PAGE_TABLE_WIDTH)
+            )
+            if IS_INT8:
+                page_offset = page_offset.to(tl.int64)
+                if query_positions_ptr is not None:
+                    valid &= logical_token < visible
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
+            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            # Cache offsets can exceed int32 for large caches or padded pages.
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+            cache_head = kv_head.to(tl.int64) if IS_INT8 else kv_head
+            if PACKED_INT8:
+                k_offsets = (
+                    safe_page * stride_k_block
+                    + page_offset * stride_k_token
+                    + cache_head * stride_k_head
+                )
+                v_offsets = (
+                    safe_page * stride_v_block
+                    + page_offset * stride_v_token
+                    + cache_head * stride_v_head
+                )
         if PACKED_INT8:
-            k_offsets = (
-                safe_page * stride_k_block
-                + page_offset * stride_k_token
-                + cache_head * stride_k_head
-            )
-            v_offsets = (
-                safe_page * stride_v_block
-                + page_offset * stride_v_token
-                + cache_head * stride_v_head
-            )
             keys = tl.trans(
                 _load_qsa_int8_as_fp16(k_cache_ptr, k_offsets, valid, HEAD_DIM)
             )
@@ -637,19 +689,27 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             # the fp8->fp16 upcast with an fp16 PV dot is faster.
             values = values.to(tl.float16)
         elif IS_INT8:
+            if CACHE_WORD_OFFSETS:
+                ks_offsets = word_offset + kv_head.to(tl.int64) * stride_ks_head
+                vs_offsets = word_offset + kv_head.to(tl.int64) * stride_vs_head
+            else:
+                ks_offsets = (
+                    safe_page * stride_ks_block
+                    + page_offset * stride_ks_token
+                    + cache_head * stride_ks_head
+                )
+                vs_offsets = (
+                    safe_page * stride_vs_block
+                    + page_offset * stride_vs_token
+                    + cache_head * stride_vs_head
+                )
             k_scales = tl.load(
-                k_scale_cache_ptr
-                + safe_page * stride_ks_block
-                + page_offset * stride_ks_token
-                + cache_head * stride_ks_head,
+                k_scale_cache_ptr + ks_offsets,
                 mask=valid,
                 other=0.0,
             )
             v_scales = tl.load(
-                v_scale_cache_ptr
-                + safe_page * stride_vs_block
-                + page_offset * stride_vs_token
-                + cache_head * stride_vs_head,
+                v_scale_cache_ptr + vs_offsets,
                 mask=valid,
                 other=0.0,
             )
@@ -660,7 +720,11 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 )
             else:
                 values = (values.to(tl.float32) * v_scales[:, None]).to(query.dtype)
-        scores = tl.dot(query, keys)
+        if CACHE_WORD_OFFSETS:
+            # Keep the packed K tile on the left of the dot on gfx906.
+            scores = tl.trans(tl.dot(tl.trans(keys), tl.trans(query)))
+        else:
+            scores = tl.dot(query, keys)
         if IS_INT8:
             scores *= k_scales[None, :]
         # Scaling scores avoids re-quantizing a scaled query to BF16.
@@ -1545,6 +1609,51 @@ def qsa_sparse_paged_attention(
     if packed_int8 and group_size == 8 and base_programs < 32:
         partial_warps = 2
 
+    # One offset can address K, V and both scale views when their block and
+    # token strides match in 32-bit words. Handle each head's stride separately.
+    words_per_page = k_cache.stride(0) // 4
+    words_per_token = k_cache.stride(1) // 4
+    use_word_offsets = (
+        packed_int8
+        and base_programs > 512
+        and logical_indices.shape[1] > 512
+        and logical_indices.numel()
+        <= _CACHE_WORD_OFFSETS_MAX_BYTES // torch.int32.itemsize
+        and k_cache.stride()[:2] == v_cache.stride()[:2]
+        and (words_per_page, words_per_token)
+        == k_scale_strides[:2]
+        == v_scale_strides[:2]
+        and (k_cache.shape[0] - 1) * words_per_page
+        + (k_cache.shape[1] - 1) * words_per_token
+        < 2**31
+    )
+    indices = logical_indices
+    launch_options = {}
+    if use_word_offsets:
+        rows, width = logical_indices.shape
+        indices = torch.empty((rows, width), dtype=torch.int32, device=q.device)
+        launch_qsa(
+            _qsa_cache_word_offsets_kernel,
+            (rows, triton.cdiv(width, 256)),
+            logical_indices,
+            block_table,
+            token_to_req,
+            query_positions,
+            indices,
+            logical_indices.stride(0),
+            block_table.stride(0),
+            k_cache.shape[0],
+            block_table.shape[0],
+            TOPK=width,
+            PAGE_SIZE=k_cache.shape[1],
+            PAGE_TABLE_WIDTH=block_table.shape[1],
+            WORDS_PER_PAGE=words_per_page,
+            WORDS_PER_TOKEN=words_per_token,
+            BLOCK=256,
+            num_warps=4,
+        )
+        launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
+
     num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
     # Avoid empty splits when the selection width is smaller than the profile.
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
@@ -1580,7 +1689,7 @@ def qsa_sparse_paged_attention(
         v_cache,
         k_scale_cache,
         v_scale_cache,
-        logical_indices,
+        indices,
         block_table,
         token_to_req,
         partial_output,
@@ -1596,7 +1705,7 @@ def qsa_sparse_paged_attention(
         v_cache.stride(2),
         *k_scale_strides,
         *v_scale_strides,
-        logical_indices.stride(0),
+        indices.stride(0),
         block_table.stride(0),
         out.stride(0),
         out.stride(1),
@@ -1617,8 +1726,10 @@ def qsa_sparse_paged_attention(
         IS_INT8=is_int8,
         query_positions_ptr=query_positions,
         PACKED_INT8=packed_int8,
+        CACHE_WORD_OFFSETS=use_word_offsets,
         num_warps=partial_warps,
         num_stages=partial_stages,
+        **launch_options,
     )
     if num_splits == 1:
         return out
