@@ -444,7 +444,7 @@ def _expand_qsa_indices_kernel(
 
 
 @triton.jit
-def _load_qsa_int8_as_fp16(cache, offsets, valid, HEAD_DIM: tl.constexpr):
+def _load_qsa_int8_as_fp16(cache, offsets, valid, HEAD_DIM: tl.constexpr, scales=None):
     words = tl.arange(0, HEAD_DIM // 4)
     addresses = (cache + offsets).to(tl.pointer_type(tl.uint32))
     packed = tl.load(addresses[:, None] + words[None, :], valid[:, None], 0)
@@ -468,10 +468,18 @@ def _load_qsa_int8_as_fp16(cache, offsets, valid, HEAD_DIM: tl.constexpr):
         is_pure=True,
         pack=1,
     )
-    return tl.interleave(
-        tl.interleave(lo.to(tl.uint16), hi.to(tl.uint16)),
-        tl.interleave((lo >> 16).to(tl.uint16), (hi >> 16).to(tl.uint16)),
-    ).to(tl.float16, bitcast=True)
+    a = lo.to(tl.uint16).to(tl.float16, bitcast=True)
+    b = (lo >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+    c = hi.to(tl.uint16).to(tl.float16, bitcast=True)
+    d = (hi >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+    if scales is not None:
+        # Apply each FP32 value scale in the packed layout before redistributing
+        # elements for the PV dot. Each product still rounds to FP16 once.
+        a = (a.to(tl.float32) * scales[:, None]).to(tl.float16)
+        b = (b.to(tl.float32) * scales[:, None]).to(tl.float16)
+        c = (c.to(tl.float32) * scales[:, None]).to(tl.float16)
+        d = (d.to(tl.float32) * scales[:, None]).to(tl.float16)
+    return tl.interleave(tl.interleave(a, c), tl.interleave(b, d))
 
 
 @triton.jit
@@ -601,7 +609,6 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             keys = tl.trans(
                 _load_qsa_int8_as_fp16(k_cache_ptr, k_offsets, valid, HEAD_DIM)
             )
-            values = _load_qsa_int8_as_fp16(v_cache_ptr, v_offsets, valid, HEAD_DIM)
         else:
             keys = tl.load(
                 k_cache_ptr
@@ -647,8 +654,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 other=0.0,
             )
             keys = keys.to(query.dtype)
-            # Dequantize V before the PV dot to preserve small probabilities.
-            values = (values.to(tl.float32) * v_scales[:, None]).to(query.dtype)
+            if PACKED_INT8:
+                values = _load_qsa_int8_as_fp16(
+                    v_cache_ptr, v_offsets, valid, HEAD_DIM, v_scales
+                )
+            else:
+                values = (values.to(tl.float32) * v_scales[:, None]).to(query.dtype)
         scores = tl.dot(query, keys)
         if IS_INT8:
             scores *= k_scales[None, :]
