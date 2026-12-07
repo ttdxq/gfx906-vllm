@@ -455,6 +455,12 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def resize_forward_buffers(self, num_rows: int) -> None:
+        for attention in self.model._iter_qsa_attentions():
+            buffer = attention.topk_indices_buffer
+            if buffer.size(0) != num_rows:
+                buffer.set_(buffer.new_empty((num_rows, buffer.size(1))))
+
     def forward(
         self,
         input_ids: torch.Tensor | None,

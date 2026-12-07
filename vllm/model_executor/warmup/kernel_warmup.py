@@ -266,7 +266,8 @@ def _aiter_gemm_m_buckets(max_m: int) -> list[int]:
 def _rocm_aiter_gemm_warmup(worker: "Worker") -> None:
     if not worker.vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup:
         return
-    max_m = worker.scheduler_config.max_num_batched_tokens
+    scheduler = worker.scheduler_config
+    max_m = scheduler.max_num_forward_tokens or scheduler.max_num_batched_tokens
     # Other AITER tables key exact M at multiples of 8 up to 512; max_m - 1
     # covers Triton's divisibility specialization.
     sizes = sorted(

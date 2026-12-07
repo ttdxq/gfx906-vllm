@@ -4,6 +4,9 @@
 
 import hashlib
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -40,9 +43,32 @@ class GGUFQ2_0UnsupportedError(ValueError):
     """The installed gguf package cannot read Q2_0 tensor metadata."""
 
 
-def read_gguf(path: str | Path, mode: Literal["r", "r+", "c"] = "r") -> gguf.GGUFReader:
+_metadata_readers: ContextVar[dict[Path, gguf.GGUFReader] | None] = ContextVar(
+    "gguf_metadata_readers", default=None
+)
+
+
+@contextmanager
+def reuse_gguf_metadata() -> Iterator[None]:
+    """Reuse read-only shard mappings for one config or weight load."""
+    if _metadata_readers.get() is not None:
+        yield
+        return
+    token = _metadata_readers.set({})
     try:
-        return gguf.GGUFReader(path, mode=mode)
+        yield
+    finally:
+        _metadata_readers.reset(token)
+
+
+def read_gguf(path: str | Path, mode: Literal["r", "r+", "c"] = "r") -> gguf.GGUFReader:
+    readers = _metadata_readers.get() if mode == "r" else None
+    if readers is not None:
+        key = Path(path).resolve()
+        if key in readers:
+            return readers[key]
+    try:
+        reader = gguf.GGUFReader(path, mode=mode)
     except ValueError as exc:
         if not hasattr(gguf.GGMLQuantizationType, "Q2_0") and str(exc) in (
             "42 is not a valid GGMLQuantizationType",
@@ -53,6 +79,9 @@ def read_gguf(path: str | Path, mode: Literal["r", "r+", "c"] = "r") -> gguf.GGU
                 "that supports Q2_0. See the GGUF installation guide."
             ) from exc
         raise
+    if readers is not None:
+        readers[key] = reader
+    return reader
 
 
 def _gguf_special_token_kwargs(
@@ -319,6 +348,11 @@ def _read_gguf_scalar(
     return value
 
 
+def _gguf_vocab_size(reader: gguf.GGUFReader) -> int:
+    field = reader.get_field("tokenizer.ggml.tokens")
+    return len(field.data) if field is not None else 0
+
+
 def qwen35_gguf_config_dict(model: str) -> dict | None:
     """Build a Qwen3.5 config dict from qwen35/qwen35moe GGUF metadata."""
     try:
@@ -334,7 +368,7 @@ def qwen35_gguf_config_dict(model: str) -> dict | None:
     prefix = str(arch)
     is_moe = arch == "qwen35moe"
 
-    tokens = _read_gguf_scalar(reader, "tokenizer.ggml.tokens", [])
+    vocab_size = _gguf_vocab_size(reader)
     linear_key_head_dim = int(
         _read_gguf_scalar(reader, f"{prefix}.ssm.state_size", 128)
     )
@@ -372,7 +406,7 @@ def qwen35_gguf_config_dict(model: str) -> dict | None:
 
     text_config = {
         "model_type": "qwen3_5_moe_text" if is_moe else "qwen3_5_text",
-        "vocab_size": len(tokens),
+        "vocab_size": vocab_size,
         "hidden_size": int(_read_gguf_scalar(reader, f"{prefix}.embedding_length")),
         "hidden_act": "silu",
         "intermediate_size": int(
@@ -504,7 +538,7 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
                 )
             tensors[tensor.name] = tensor
 
-    tokens = _read_gguf_scalar(reader, "tokenizer.ggml.tokens", [])
+    vocab_size = _gguf_vocab_size(reader)
     block_count = int(_read_gguf_scalar(reader, f"{prefix}.block_count"))
     mtp_blocks = sorted(
         {
@@ -668,7 +702,7 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
 
     text_config: dict[str, Any] = {
         "model_type": "qwen4_exp_text",
-        "vocab_size": len(tokens),
+        "vocab_size": vocab_size,
         "hidden_size": int(_read_gguf_scalar(reader, f"{prefix}.embedding_length")),
         "hidden_act": "silu",
         "num_hidden_layers": num_hidden_layers,
@@ -873,11 +907,11 @@ def gemma4_gguf_config_dict(model: str) -> dict | None:
                 kv_heads_swa = k_shape[1] // head_dim_swa
     if kv_heads_swa is None or kv_heads_full is None:
         return None
-    tokens = _read_gguf_scalar(reader, "tokenizer.ggml.tokens", [])
+    vocab_size = _gguf_vocab_size(reader)
     text_config = {
         "model_type": "gemma4_text",
         "architectures": ["Gemma4ForCausalLM"],
-        "vocab_size": len(tokens),
+        "vocab_size": vocab_size,
         "hidden_size": int(scalar("embedding_length")),
         "intermediate_size": int(scalar("feed_forward_length")),
         "num_hidden_layers": block_count,
@@ -962,11 +996,11 @@ def gemma4_mtp_gguf_config_dict(model: str) -> dict | None:
         ),
         kv_heads[0],
     )
-    tokens = _read_gguf_scalar(reader, "tokenizer.ggml.tokens", [])
+    vocab_size = _gguf_vocab_size(reader)
     text_config = {
         "model_type": "gemma4_text",
         "architectures": ["Gemma4MTPModel"],
-        "vocab_size": len(tokens),
+        "vocab_size": vocab_size,
         "hidden_size": int(scalar("embedding_length")),
         "intermediate_size": int(scalar("feed_forward_length")),
         "num_hidden_layers": block_count,
@@ -1177,8 +1211,10 @@ def _materialize_gguf_tokenizer(
     except Exception:
         return None
 
-    tokenizer_parts = _gguf_tokenizer_config(reader, archs)
-    if tokenizer_parts is None:
+    if (
+        _read_gguf_scalar(reader, "general.architecture") not in archs
+        or not _gguf_vocab_size(reader)
+    ):
         return None
 
     stat = model_path.stat()
@@ -1208,6 +1244,9 @@ def _materialize_gguf_tokenizer(
     if (tokenizer_dir / "tokenizer.json").is_file():
         return str(tokenizer_dir)
 
+    tokenizer_parts = _gguf_tokenizer_config(reader, archs)
+    if tokenizer_parts is None:
+        return None
     tokenizer_dict, tokenizer_config = tokenizer_parts
     tokenizer_object, additional_kwargs = convert_gguf_tokenizer(
         "qwen3",

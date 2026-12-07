@@ -335,7 +335,7 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
         query_lens_cpu = torch.diff(query_start_loc_cpu)
         block_table_tensor = mamba_get_block_table_tensor(
             m.block_table_tensor,
-            m.seq_lens,
+            m.seq_lens if m.mamba_state_seq_lens is None else m.mamba_state_seq_lens,
             self.kv_cache_spec,
             self.vllm_config.cache_config.enable_prefix_caching,
             self.num_speculative_blocks,

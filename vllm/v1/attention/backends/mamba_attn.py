@@ -514,9 +514,12 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
 
         state_indices_tensor = getattr(self, "mamba_aligned_state_indices", None)
         if state_indices_tensor is None:
+            state_seq_lens = common_attn_metadata.mamba_state_seq_lens
+            if state_seq_lens is None:
+                state_seq_lens = common_attn_metadata.seq_lens
             state_indices_tensor = mamba_get_block_table_tensor(
                 common_attn_metadata.block_table_tensor,
-                common_attn_metadata.seq_lens,
+                state_seq_lens,
                 self.kv_cache_spec,
                 self.vllm_config.cache_config.enable_prefix_caching,
                 self.num_speculative_blocks,

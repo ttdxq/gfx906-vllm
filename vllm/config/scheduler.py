@@ -60,6 +60,10 @@ class SchedulerConfig:
     when the model might append tokens into the batch (such as speculative decoding).
     Defaults to max_num_batched_tokens."""
 
+    max_num_forward_tokens: int | None = Field(default=None, init=False)
+    """Physical prefill token budget selected by the worker during warmup.
+    A supported scheduled prefill may span several consecutive forwards."""
+
     auto_prefill_chunk_size: bool = False
     """Choose the scheduling budget after GPU weights have been loaded."""
 
@@ -351,6 +355,7 @@ class SchedulerConfig:
         ignored_factors = {
             "runner_type",
             "max_num_scheduled_tokens",
+            "max_num_forward_tokens",
             "max_num_active_seqs",
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",

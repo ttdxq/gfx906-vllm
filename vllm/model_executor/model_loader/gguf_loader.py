@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
 from collections.abc import Generator
+from contextlib import nullcontext
 from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,6 +13,7 @@ from huggingface_hub import hf_hub_download
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
+from vllm.device_allocator.alloc_conf import non_expandable_allocations
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.gguf_adapters import (
@@ -28,6 +30,8 @@ from vllm.model_executor.model_loader.weight_utils import (
     get_gguf_weight_type_map,
     gguf_quant_weights_iterator,
 )
+from vllm.platforms import current_platform
+from vllm.transformers_utils.gguf_utils import reuse_gguf_metadata
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 if TYPE_CHECKING:
@@ -66,7 +70,6 @@ def estimate_gguf_expert_offload_gib(
 ) -> float:
     """Estimate the initial expert offload before workers can profile live memory."""
     from vllm import envs
-    from vllm.platforms import current_platform
     from vllm.utils.platform_utils import is_uva_available
     from vllm.v1.core.sched.prefill_budget import (
         PREFILL_RUNTIME_HEADROOM,
@@ -248,6 +251,7 @@ class GGUFModelLoader(BaseModelLoader):
             self._get_weights_iterator(model_config, local_model_path, gguf_weights_map)
         )
 
+    @reuse_gguf_metadata()
     def load_model(
         self,
         vllm_config: VllmConfig,
@@ -296,14 +300,20 @@ class GGUFModelLoader(BaseModelLoader):
 
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                # `prefix` is part of the loader protocol (see BaseModelLoader);
-                # forward it so draft models loaded via spec-decode keep their
-                # compile tag, matching the other loaders.
-                model = initialize_model(
-                    vllm_config=vllm_config, model_config=model_config, prefix=prefix
-                )
-            self.load_weights(model, model_config)
+            # ROCm host transfers can lose checkpoint bytes in freshly mapped
+            # expandable segments. Device-local repacking can use them safely.
+            with (
+                non_expandable_allocations()
+                if current_platform.is_rocm() and target_device.type == "cuda"
+                else nullcontext()
+            ):
+                with target_device:
+                    model = initialize_model(
+                        vllm_config=vllm_config,
+                        model_config=model_config,
+                        prefix=prefix,
+                    )
+                self.load_weights(model, model_config)
 
             process_weights_after_loading(model, model_config, target_device)
         return model

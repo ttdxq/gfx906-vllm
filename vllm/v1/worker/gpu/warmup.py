@@ -550,15 +550,17 @@ def run_kv_cache_sizing_warmup(
     """
     if model_runner.is_encoder_decoder:
         return
-    # Profiling skipped attention; measure it on the largest possible step,
-    # split across requests when max_model_len < max_num_batched_tokens.
+    # Profiling skipped attention; measure it on the largest possible step.
     max_logprobs = model_runner.model_config.max_logprobs
     prompt_logprobs = max_logprobs if max_logprobs != 0 else None
     scheduler = model_runner.scheduler_config
+    forward_limit = scheduler.max_num_forward_tokens
     max_num_tokens = scheduler.max_num_batched_tokens
     if scheduler.auto_prefill_chunk_size:
         max_num_tokens = scheduler.max_num_scheduled_tokens or max_num_tokens
     max_prompt_len = min(max_num_tokens, model_runner.max_model_len)
+    if forward_limit is not None:
+        max_prompt_len = min(max_prompt_len, forward_limit)
     # Prompt logprobs are computed for every token of a step that requests
     # them, so request them on a single-prompt step: on the full budget,
     # max_logprobs=-1 would reserve full-vocab logprobs for every token.
@@ -566,7 +568,7 @@ def run_kv_cache_sizing_warmup(
     if (
         prompt_logprobs is not None
         and max_prompt_len < max_num_tokens
-        and model_runner.max_num_reqs > 1
+        and (model_runner.max_num_reqs > 1 or forward_limit is not None)
     ):
         run_mixed_prefill_decode_warmup(
             model_runner,

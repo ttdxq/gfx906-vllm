@@ -119,6 +119,30 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.parametrize(
+    ("params", "expected_tokens"),
+    [
+        (SamplingParams(), 64),
+        (SamplingParams(prompt_logprobs=0), 16),
+        (SamplingParams(prompt_logprob_token_ids=[[1, 2]]), 16),
+    ],
+)
+def test_physical_prefill_budget_for_prompt_scoring(params, expected_tokens):
+    scheduler = create_scheduler(max_num_seqs=1, max_num_batched_tokens=64)
+    scheduler.scheduler_config.max_num_forward_tokens = 16
+    (request,) = create_requests(num_requests=1, num_tokens=200, sampling_params=params)
+    scheduler.add_request(request)
+
+    # Cover admission and a subsequent chunk of the running request.
+    for _ in range(2):
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens[request.request_id] == expected_tokens
+        scheduler.update_from_output(
+            step,
+            ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+        )
+
+
+@pytest.mark.parametrize(
     ("async_scheduling", "outcome", "num_speculative_tokens"),
     [
         (False, outcome, 3)

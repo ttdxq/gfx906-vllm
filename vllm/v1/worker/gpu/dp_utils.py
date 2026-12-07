@@ -244,6 +244,7 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    max_num_tokens: int | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -284,6 +285,8 @@ def dispatch_cg_and_sync_dp(
             same `uniform_token_count`; `num_reqs` may differ, as neither
             depends on it. Passing a sync from a different batch is a caller
             error and trips an assert.
+        max_num_tokens: For a single DP rank, discard graph shapes padded above
+            this forward's token limit.
 
     Returns:
         (batch_desc, sync), where `sync` is this batch's agreement for a later
@@ -315,6 +318,13 @@ def dispatch_cg_and_sync_dp(
         )
 
     if dp_size == 1:
+        if max_num_tokens is not None and batch_desc.num_tokens > max_num_tokens:
+            batch_desc = BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=num_active_loras,
+            )
         # all-reduce-overlap: the split is a local decision; a split step runs eager.
         if (
             allow_ubatching

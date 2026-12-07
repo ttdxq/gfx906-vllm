@@ -25,9 +25,8 @@ def get_drafter_hidden_states(
     """Hidden states fed to the drafter.
 
     Targets such as DeepSeek V4 expose the pre-hc_head residual through
-    get_mtp_target_hidden_states(). The buffer is sized at
-    max_num_batched_tokens and only allocated for drafters that consume
-    target hidden states, so None means "use the regular hidden states".
+    get_mtp_target_hidden_states(). The target allocates the buffer for drafters
+    that consume these states. None means "use the regular hidden states".
     """
     get_target_hidden_states = getattr(model, "get_mtp_target_hidden_states", None)
     if get_target_hidden_states is None:

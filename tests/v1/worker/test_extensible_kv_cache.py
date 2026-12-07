@@ -44,6 +44,48 @@ def vmm():
 
 
 NUM_BLOCKS = 8
+
+
+@requires_cuda
+def test_auto_context_worker_restores_hip_expandable_segments(monkeypatch):
+    from vllm.device_allocator.alloc_conf import (
+        current_alloc_conf,
+        expandable_segments_enabled,
+        set_alloc_conf,
+        with_conf_flag,
+    )
+    from vllm.v1.worker import gpu_worker
+
+    if (
+        not gpu_worker.current_platform.is_rocm()
+        or torch.cuda.memory.get_allocator_backend() != "native"
+    ):
+        pytest.skip("requires the native HIP allocator")
+    original = current_alloc_conf()
+    previous = expandable_segments_enabled()
+    if previous is None:
+        pytest.skip("allocator does not expose expandable segments")
+    worker = SimpleNamespace(_can_pack_auto_context_weights=lambda: True)
+    monkeypatch.setattr(gpu_worker, "vmm_unavailable_reason", lambda: None)
+    try:
+        set_alloc_conf("expandable_segments:False")
+        set_alloc_conf("max_split_size_mb:128")
+        with (
+            pytest.raises(ValueError, match="load error"),
+            gpu_worker.Worker._auto_context_allocator(worker),
+        ):
+            assert expandable_segments_enabled() is True
+            raise ValueError("load error")
+        assert expandable_segments_enabled() is False
+        assert current_alloc_conf() == "max_split_size_mb:128"
+        set_alloc_conf("expandable_segments:False")
+        with gpu_worker.Worker._auto_context_allocator(worker):
+            assert expandable_segments_enabled() is False
+    finally:
+        set_alloc_conf(with_conf_flag(original, "expandable_segments", previous))
+        set_alloc_conf(original)
+
+
 NUM_LAYERS = 3
 
 
@@ -341,6 +383,8 @@ def test_committable_blocks_uses_profiled_warmup_margin(monkeypatch):
         ExtensibleKVCache.committable_blocks(cache, margin_floor_bytes=1536 * mib)
         == 112
     )
+    monkeypatch.setattr(extensible_kv_cache.current_platform, "is_rocm", lambda: True)
+    assert ExtensibleKVCache.committable_blocks(cache) == 122
 
 
 @requires_cuda
@@ -393,23 +437,25 @@ def test_measured_kv_capacity_probe_keeps_allocator_uncapped(vmm):
 
 
 @pytest.mark.parametrize(
-    ("auto_prefill", "growth_mib", "expert_cache", "multimodal", "blocks"),
+    ("rocm", "auto_prefill", "growth_mib", "expert_cache", "multimodal", "blocks"),
     [
-        (True, 2048, True, False, 32),
-        (False, 2048, True, False, 20),
-        (True, 2048, False, False, 32),
-        (True, 2048, False, True, 20),
-        (True, 0, True, False, 24),
+        (True, True, 2048, True, False, 38),
+        (True, False, 2048, True, False, 35),
+        (True, True, 2048, False, False, 38),
+        (True, True, 2048, False, True, 38),
+        (True, True, 0, True, False, 39),
+        (False, True, 2048, True, False, 32),
+        (False, True, 2048, False, True, 20),
     ],
 )
 def test_sizing_probe_reuses_measured_prefill_workspace(
-    monkeypatch, auto_prefill, growth_mib, expert_cache, multimodal, blocks
+    monkeypatch, rocm, auto_prefill, growth_mib, expert_cache, multimodal, blocks
 ):
     module = extensible_kv_cache
     mib = 1 << 20
     monkeypatch.setattr(module, "KV_CACHE_MARGIN_FLOOR_BYTES", 3072 * mib)
     monkeypatch.setattr(module, "KV_CACHE_NON_TORCH_RESERVE_BYTES", 1024 * mib)
-    monkeypatch.setattr(module.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(module.current_platform, "is_rocm", lambda: rocm)
     monkeypatch.setattr(module.torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(module.torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(
@@ -542,7 +588,11 @@ def test_measured_sizing_caps_torch_memory(
     assert num_blocks == committed
     # The cap accounts for the common KV size, local expert growth and 1 GiB IPC.
     physical_limit = (8 - committed) * gib
-    physical_limit -= extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    physical_limit -= (
+        3 * gib // 4
+        if extensible_kv_cache.current_platform.is_rocm()
+        else extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    )
     configured_limit = (requested_gib - 2 - committed) * gib
     assert limits == [min(physical_limit, configured_limit)]
 

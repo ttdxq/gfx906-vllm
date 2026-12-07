@@ -61,6 +61,12 @@ class EncoderRunner:
             max_num_tokens, hidden_size, dtype=dtype, device=device
         )
 
+    def resize_forward_buffers(self, num_rows: int) -> None:
+        if self.inputs_embeds.size(0) != num_rows:
+            self.inputs_embeds = self.inputs_embeds.new_zeros(
+                (num_rows, self.hidden_size)
+            )
+
     def has_cudagraph(self) -> bool:
         return self.cudagraph_manager is not None
 

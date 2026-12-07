@@ -105,6 +105,9 @@ class ModelState(ABC):
         # Auto-fit can reduce the limit after model state initialization.
         return self.model_config.max_model_len
 
+    def supports_prefill_forward_split(self) -> bool:
+        return False
+
     def get_supported_generation_tasks(self) -> tuple[GenerationTask, ...]:
         from vllm.model_executor.models.interfaces import (
             supports_realtime,

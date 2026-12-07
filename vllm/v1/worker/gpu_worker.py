@@ -281,6 +281,7 @@ class Worker(WorkerBase):
             is_driver_worker=is_driver_worker,
         )
         self._external_weight_charges = ExternalWeightCharges()
+        self._allocator_lifetime = ExitStack()
         self._mm_ipc_reserved_bytes = 0
         self._prefill_probe_activation_peaks: dict[int, int] = {}
         self._prefill_probe_fragmentation = 0
@@ -504,6 +505,59 @@ class Worker(WorkerBase):
 
         return get_mem_allocator_instance().use_memory_pool(tag=tag)
 
+    def _can_pack_auto_context_weights(self) -> bool:
+        config = self.vllm_config
+        offload = config.offload_config
+        return (
+            current_platform.is_rocm()
+            and self.model_config.quantization == "gguf"
+            and self.model_config.original_max_model_len == -1
+            and self.parallel_config.world_size
+            == self.parallel_config.data_parallel_size
+            == 1
+            and self.scheduler_config.max_num_seqs == 1
+            and self.scheduler_config.auto_prefill_chunk_size
+            and self.cache_config.enable_extensible_kv_cache
+            and self.cache_config.kv_cache_memory_bytes is None
+            and self.cache_config.num_gpu_blocks_override is None
+            and not self.model_config.enable_sleep_mode
+            and config.weight_transfer_config is None
+            and config.kv_transfer_config is None
+            and config.ec_transfer_config is None
+            and offload.offload_backend == "auto"
+            and not offload.prefetch.offload_group_size
+            and not offload.uva.cpu_offload_gb
+        )
+
+    @contextmanager
+    def _auto_context_allocator(self):
+        from vllm.device_allocator.alloc_conf import (
+            current_alloc_conf,
+            expandable_segments_enabled,
+            set_alloc_conf,
+            with_conf_flag,
+        )
+
+        if (
+            not self._can_pack_auto_context_weights()
+            or torch.cuda.memory.get_allocator_backend() != "native"
+            or vmm_unavailable_reason() is not None
+        ):
+            yield
+            return
+        conf = current_alloc_conf()
+        if "expandable_segments" in conf or expandable_segments_enabled() is not False:
+            yield
+            return
+        try:
+            # Keep graph pools and replay on the same allocator mode.
+            set_alloc_conf(with_conf_flag(conf, "expandable_segments", True))
+            yield
+        finally:
+            # HIP retains the boolean when a new config omits the field.
+            set_alloc_conf(with_conf_flag(conf, "expandable_segments", False))
+            set_alloc_conf(conf)
+
     @contextmanager
     def _scoped_allocator_max_split(
         self, max_split_size_mb: int, *, loading_weights: bool = False
@@ -594,6 +648,7 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
+            self._allocator_lifetime.enter_context(self._auto_context_allocator())
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -835,6 +890,36 @@ class Worker(WorkerBase):
         torch.accelerator.empty_cache()
         return current_platform.free_device_memory(self.device)
 
+    def supports_prefill_forward_split(self) -> bool:
+        return self.model_runner.supports_prefill_forward_split()
+
+    @torch.inference_mode()
+    def prepare_cold_weight_storage(self) -> int:
+        from vllm.model_executor.offloader.embedding import offload_lookup_embeddings
+        from vllm.model_executor.offloader.encoder import stage_encoder_linear_weights
+
+        config = self.vllm_config
+        if not self._can_pack_auto_context_weights():
+            return self.get_prefill_profile_free_memory()
+        runner = self.model_runner
+        drafter = runner.speculator
+        draft_model = drafter.model if drafter is not None else None
+        embedding = offload_lookup_embeddings(runner.model, draft_model)
+        encoder = 0
+        if (
+            not config.compilation_config.compile_mm_encoder
+            and not config.compilation_config.cudagraph_mm_encoder
+        ):
+            encoder = stage_encoder_linear_weights(runner.model, draft_model)
+        if embedding or encoder:
+            logger.info(
+                "Auto context placed %s GiB of lookup weights and %s GiB of "
+                "encoder matrices in host memory",
+                format_gib(embedding),
+                format_gib(encoder),
+            )
+        return self.get_prefill_profile_free_memory()
+
     def _reserve_dbo_workspaces(self) -> None:
         # DBO runs the target model on lane 0. The DSpark draft runs outside
         # the microbatch runner, so its lane only needs microbatch 0.
@@ -891,7 +976,9 @@ class Worker(WorkerBase):
         return available
 
     @torch.inference_mode()
-    def determine_available_memory(self, prefill_tokens: int | None = None) -> int:
+    def determine_available_memory(
+        self, prefill_tokens: int | None = None, split_forward: bool = False
+    ) -> int:
         """Profiles the peak memory usage of the model to determine how much
         memory can be used for KV cache without OOMs.
 
@@ -906,6 +993,9 @@ class Worker(WorkerBase):
         """
         if prefill_tokens is None:
             maybe_apply_startup_plan(self)
+        elif split_forward:
+            self.scheduler_config.max_num_forward_tokens = prefill_tokens
+            self.model_runner.resize_prefill_forward_buffers(prefill_tokens)
         else:
             self.scheduler_config.max_num_scheduled_tokens = prefill_tokens
 
@@ -1324,10 +1414,14 @@ class Worker(WorkerBase):
         if _min_across_ranks(int(can_defer)):
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
+            scheduler = self.scheduler_config
+            step_tokens = scheduler.max_num_scheduled_tokens
+            if step_tokens is None and scheduler.max_num_forward_tokens is not None:
+                step_tokens = scheduler.max_num_batched_tokens
             initial_blocks = get_kv_cache_block_requirement(
                 self.vllm_config,
                 self._kv_cache_config.kv_cache_groups,
-                max_model_len=self.scheduler_config.max_num_scheduled_tokens,
+                max_model_len=step_tokens,
             )
             initial_blocks = all_reduce_int(
                 get_world_group().cpu_group,
@@ -1362,7 +1456,10 @@ class Worker(WorkerBase):
         kv_cache = self.model_runner.extensible_kv_cache
         assert kv_cache is not None
         scheduler = self.scheduler_config
-        selected = scheduler.max_num_scheduled_tokens
+        split_forward = scheduler.max_num_forward_tokens is not None
+        selected = (
+            scheduler.max_num_forward_tokens or scheduler.max_num_scheduled_tokens
+        )
         use_profiled_headroom = (
             scheduler.auto_prefill_chunk_size
             and self.model_config.multimodal_config is None
@@ -1372,6 +1469,7 @@ class Worker(WorkerBase):
             prefill_probe_sizes(
                 selected,
                 scheduler.max_num_seqs * self.vllm_config.uniform_decode_query_len,
+                split_forward=split_forward,
             )
             if scheduler.auto_prefill_chunk_size and selected is not None
             else [selected]
@@ -1405,7 +1503,10 @@ class Worker(WorkerBase):
                 )
                 kv_cache.torch_reserve_growth_bytes = warmup_growth
                 torch.accelerator.reset_peak_memory_stats(self.device)
-                scheduler.max_num_scheduled_tokens = tokens
+                if split_forward:
+                    scheduler.max_num_forward_tokens = tokens
+                else:
+                    scheduler.max_num_scheduled_tokens = tokens
             if use_profiled_headroom and (
                 after_capture or tokens in self._prefill_probe_activation_peaks
             ):
@@ -1413,10 +1514,7 @@ class Worker(WorkerBase):
                 # enough live KV to measure the additional paged workspaces.
                 torch.accelerator.empty_cache()
                 kv_cache.warmup_committable_blocks = _min_across_ranks(
-                    kv_cache.committable_blocks(
-                        margin_floor_bytes=KV_CACHE_NON_TORCH_RESERVE_BYTES
-                        + PREFILL_RUNTIME_HEADROOM
-                    )
+                    kv_cache.committable_blocks()
                 )
             if index or not after_capture:
                 run_kv_cache_sizing_warmup(
@@ -1443,19 +1541,16 @@ class Worker(WorkerBase):
             logger.info(
                 "Auto prefill with %d tokens fits %d KV blocks after warmup "
                 "(%s GiB allocated transient, %s GiB allocator growth), "
-                "needs %d; trying %d scheduled tokens per step",
+                "needs %d; trying %d tokens per %s",
                 tokens,
                 blocks,
                 format_gib(kv_cache.reserved_headroom_bytes),
                 format_gib(kv_cache.torch_reserve_growth_bytes),
                 required,
                 candidates[index + 1],
+                "forward" if split_forward else "scheduler step",
             )
-        return (
-            scheduler.max_num_scheduled_tokens
-            if scheduler.auto_prefill_chunk_size
-            else None
-        )
+        return tokens if scheduler.auto_prefill_chunk_size else None
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         if self.cache_config.enable_extensible_kv_cache:
@@ -1488,9 +1583,18 @@ class Worker(WorkerBase):
             # add the end of the range to ensure compilation/warmup.
             all_sizes = set(cg_capture_sizes)
             all_sizes.update([x for x in warmup_sizes if isinstance(x, int)])
+            forward_limit = self.scheduler_config.max_num_forward_tokens
+            if forward_limit is not None:
+                all_sizes = {size for size in all_sizes if size <= forward_limit}
+                warmup_sizes = [size for size in warmup_sizes if size <= forward_limit]
             for compile_range in compile_ranges:
-                if not any(x in compile_range for x in all_sizes):
-                    warmup_sizes.append(compile_range.end)
+                end = compile_range.end
+                if forward_limit is not None:
+                    end = min(forward_limit, end)
+                if end in compile_range and not any(
+                    x in compile_range for x in all_sizes
+                ):
+                    warmup_sizes.append(end)
 
         # We skip EPLB here since we don't want to record dummy metrics
         for size in sorted(warmup_sizes, reverse=True):
@@ -2650,6 +2754,7 @@ class Worker(WorkerBase):
             self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:
+        self._allocator_lifetime.close()
         if (model_runner := getattr(self, "model_runner", None)) is not None and (
             eplb_state := getattr(model_runner, "eplb_state", None)
         ) is not None:

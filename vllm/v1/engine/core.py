@@ -15,7 +15,6 @@ from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
 from multiprocessing.queues import Queue
-from statistics import median
 from typing import Any, TypeVar, cast, get_args
 
 import msgspec
@@ -84,10 +83,9 @@ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.prefill_budget import (
     PREFILL_RUNTIME_HEADROOM,
-    next_prefill_probe,
+    PrefillSample,
     prefill_probe_sizes,
-    prefill_trials_disagree,
-    select_prefill_probe,
+    tune_prefill_probe,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -468,16 +466,16 @@ class EngineCore:
                 compilation_times[0].prefill_tokens if compilation_times else None
             )
             scheduler = vllm_config.scheduler_config
-            if (
-                live_prefill_tokens is not None
-                and live_prefill_tokens != scheduler.max_num_scheduled_tokens
-            ):
-                scheduler.max_num_scheduled_tokens = live_prefill_tokens
-                logger.info(
-                    "Auto prefill selected %d scheduled tokens per step "
-                    "after live KV sizing",
-                    live_prefill_tokens,
-                )
+            if live_prefill_tokens is not None:
+                if scheduler.max_num_forward_tokens is not None:
+                    scheduler.max_num_forward_tokens = live_prefill_tokens
+                elif live_prefill_tokens != scheduler.max_num_scheduled_tokens:
+                    scheduler.max_num_scheduled_tokens = live_prefill_tokens
+                    logger.info(
+                        "Auto prefill selected %d scheduled tokens per step "
+                        "after live KV sizing",
+                        live_prefill_tokens,
+                    )
             num_blocks = finalize_extensible_kv_cache(
                 vllm_config,
                 kv_cache_configs,
@@ -532,6 +530,10 @@ class EngineCore:
     ) -> list[int]:
         config = self.vllm_config
         scheduler = config.scheduler_config
+        split_forward = all(self.collective_rpc("supports_prefill_forward_split"))
+        probe_limit = (
+            scheduler.max_num_scheduled_tokens or scheduler.max_num_batched_tokens
+        )
         decode_batch_tokens = scheduler.max_num_seqs * config.uniform_decode_query_len
         fixed_kv_bytes = config.cache_config.kv_cache_memory_bytes or None
         fixed_kv_after_mm = (
@@ -550,21 +552,38 @@ class EngineCore:
                 config, layer_configs, kv_cache_groups
             )
         )
+        auto_context = (
+            fixed_kv_bytes is None and config.model_config.original_max_model_len == -1
+        )
+        full_context_bytes = (
+            required
+            if split_forward
+            and auto_context
+            and config.cache_config.num_gpu_blocks_override is None
+            else None
+        )
         free_memory = self.collective_rpc("get_prefill_profile_free_memory")
+        if full_context_bytes is not None and any(
+            free < need for free, need in zip(free_memory, required, strict=True)
+        ):
+            free_memory = self.collective_rpc("prepare_cold_weight_storage")
         workspace_memory = min(
             free - need for free, need in zip(free_memory, required, strict=True)
         )
         if fixed_kv_bytes is not None:
             workspace_memory = min(free_memory) - fixed_kv_bytes
-        candidates = prefill_probe_sizes(
-            scheduler.max_num_batched_tokens,
-            decode_batch_tokens,
-            workspace_memory,
-            reserved_memory=PREFILL_RUNTIME_HEADROOM,
-        )
-        if not candidates and (
-            fixed_kv_bytes is None and config.model_config.original_max_model_len == -1
-        ):
+
+        def probe_sizes(limit: int, free: int | None = None) -> list[int]:
+            return prefill_probe_sizes(
+                limit,
+                decode_batch_tokens,
+                free,
+                reserved_memory=PREFILL_RUNTIME_HEADROOM,
+                split_forward=split_forward,
+            )
+
+        candidates = probe_sizes(probe_limit, workspace_memory)
+        if not candidates and auto_context:
             # The model limit can be much larger than the device can serve.
             # Protect a context that can take a full prefill step during
             # profiling. Fit the live context to the remaining memory later.
@@ -572,22 +591,15 @@ class EngineCore:
                 config,
                 layer_configs,
                 kv_cache_groups,
-                max_model_len=scheduler.max_num_batched_tokens,
+                max_model_len=probe_limit,
             )
             workspace_memory = min(
                 free - need for free, need in zip(free_memory, required, strict=True)
             )
-            candidates = prefill_probe_sizes(
-                scheduler.max_num_batched_tokens,
-                decode_batch_tokens,
-                workspace_memory,
-                reserved_memory=PREFILL_RUNTIME_HEADROOM,
-            )
+            candidates = probe_sizes(probe_limit, workspace_memory)
             if not candidates:
                 # A smaller device may serve a short context only.
-                minimum = prefill_probe_sizes(
-                    scheduler.max_num_batched_tokens, decode_batch_tokens
-                )[-1]
+                minimum = probe_sizes(probe_limit)[-1]
                 required = get_kv_cache_memory_requirements(
                     config, layer_configs, kv_cache_groups, max_model_len=minimum
                 )
@@ -595,12 +607,7 @@ class EngineCore:
                     free - need
                     for free, need in zip(free_memory, required, strict=True)
                 )
-                candidates = prefill_probe_sizes(
-                    minimum,
-                    decode_batch_tokens,
-                    workspace_memory,
-                    reserved_memory=PREFILL_RUNTIME_HEADROOM,
-                )
+                candidates = probe_sizes(minimum, workspace_memory)
         if not candidates:
             raise ValueError(
                 "Auto prefill has only "
@@ -612,8 +619,9 @@ class EngineCore:
 
         # Use one size for every rank before any forward using collectives.
         def profile(tokens: int) -> tuple[list[int], list[int]]:
+            args = (tokens, True) if split_forward else (tokens,)
             memory: list[int] = self.collective_rpc(
-                "determine_available_memory", args=(tokens,)
+                "determine_available_memory", args=args
             )
             margins = [free - need for free, need in zip(memory, required, strict=True)]
             logger.info(
@@ -623,27 +631,28 @@ class EngineCore:
             )
             return memory, margins
 
+        if split_forward:
+            # A large trial can retain workspace even after returning to a
+            # smaller forward. Start small and grow only as needed.
+            candidates.reverse()
         for tokens in candidates:
             available, margins = profile(tokens)
-            if min(margins) >= 0:
+            if split_forward or min(margins) >= 0:
                 break
 
         # Use the admission estimate to find a safe starting point. Compare
         # warmed rates and climb using the observed workspace of each rank.
         if min(margins) >= 0:
-            sizes = prefill_probe_sizes(
-                scheduler.max_num_batched_tokens, decode_batch_tokens
-            )
-            first_tokens = tokens
+            sizes = probe_sizes(probe_limit)
             score_expert_cache = (
                 config.model_config.quantization == "gguf"
                 and config.offload_config.uva.cpu_offload_gb > 0
                 and any(self.collective_rpc("get_gguf_expert_cache_demand"))
             )
 
-            def sample(tokens: int, memory: list[int]) -> tuple[list[int], float]:
+            def sample(tokens: int, memory: list[int] | None) -> list[PrefillSample]:
                 expert_margins = None
-                if score_expert_cache:
+                if score_expert_cache and memory is not None:
                     expert_kv = (
                         required
                         if fixed_kv_after_mm is not None
@@ -658,68 +667,21 @@ class EngineCore:
                         free - need
                         for free, need in zip(memory, expert_kv, strict=True)
                     ]
-                samples: list[tuple[int, float, float | None]] = self.collective_rpc(
+                return self.collective_rpc(
                     "sample_prefill_profile", args=(tokens, expert_margins)
                 )
-                peaks, seconds, coverages = zip(*samples, strict=True)
 
-                def time_trial() -> float:
-                    trial: list[tuple[int, float, float | None]] = self.collective_rpc(
-                        "sample_prefill_profile", args=(tokens, None)
-                    )
-                    return max(seconds for _, seconds, _ in trial)
-
-                trials = [max(seconds), time_trial()]
-                if prefill_trials_disagree(trials):
-                    trials.append(time_trial())
-                rate = tokens / median(trials)
-                logger.info(
-                    "Auto prefill warmed %d tokens at %.1f tokens/s (%d trials)",
-                    tokens,
-                    rate,
-                    len(trials),
-                )
-                coverage = min((c for c in coverages if c is not None), default=0.0)
-                # Favor covering host reads when prefill throughput is close.
-                # Use the most constrained rank that actually offloads experts.
-                score = rate * (1 + coverage)
-                if expert_margins is not None:
-                    logger.info(
-                        "Auto prefill with %d tokens can cover %.1f%% of "
-                        "sampled host expert reads (score %.1f)",
-                        tokens,
-                        100 * coverage,
-                        score,
-                    )
-                return list(peaks), score
-
-            scores: dict[int, float] = {}
-            while True:
-                # Kernel dispatch and padding can make throughput nonmonotonic.
-                peaks, scores[tokens] = sample(tokens, available)
-                larger = next_prefill_probe(tokens, sizes, margins, peaks)
-                if larger is None:
-                    break
-                tokens = larger
-                available, margins = profile(tokens)
-                if min(margins) < 0:
-                    break
-            if score_expert_cache:
-                # A smaller chunk may leave a larger expert pool.
-                smaller = next((size for size in sizes if size < first_tokens), None)
-                if smaller is not None:
-                    tokens = smaller
-                    available, margins = profile(tokens)
-                    if min(margins) >= 0:
-                        _, scores[tokens] = sample(tokens, available)
-            best_tokens = select_prefill_probe(scores)
-            if tokens != best_tokens:
-                # A larger probe can retain workspace. Recheck the winner
-                # with the current allocator state before committing KV.
-                for tokens in (size for size in sizes if size <= best_tokens):
-                    available, margins = profile(tokens)
-                    if min(margins) >= 0:
-                        break
+            tokens, available, margins = tune_prefill_probe(
+                tokens,
+                sizes,
+                available,
+                margins,
+                profile,
+                sample,
+                score_expert_cache=score_expert_cache,
+                stop_when_saturated=split_forward,
+                full_context_bytes=full_context_bytes,
+            )
 
         if fixed_kv_after_mm is not None:
             if min(margins) < 0:
@@ -732,8 +694,16 @@ class EngineCore:
             available = required
         # When using --max-model-len auto, the normal KV planner can shorten
         # the context if even the smallest profiled batch needs more headroom.
-        scheduler.max_num_scheduled_tokens = tokens
-        logger.info("Auto prefill selected %d scheduled tokens per step", tokens)
+        if split_forward:
+            scheduler.max_num_forward_tokens = tokens
+            logger.info(
+                "Auto prefill selected %d tokens per forward (scheduler budget %d)",
+                tokens,
+                scheduler.max_num_scheduled_tokens or scheduler.max_num_batched_tokens,
+            )
+        else:
+            scheduler.max_num_scheduled_tokens = tokens
+            logger.info("Auto prefill selected %d scheduled tokens per step", tokens)
         return available
 
     def _initialize_effective_attention_block_size(self) -> None:

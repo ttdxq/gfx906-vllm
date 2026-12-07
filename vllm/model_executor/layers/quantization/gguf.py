@@ -51,7 +51,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -3045,7 +3045,7 @@ class GGUFLinearMethod(LinearMethodBase):
         shard_id = qweight.shard_id
         data_container = qweight.data_container
         if len(data_container) == 1:
-            data = data_container[0].to(device=qweight.device).contiguous()
+            data = self._contiguous_shard(data_container[0], qweight.device)
             qweight.data_container.clear()
             padded_param = Parameter(data, requires_grad=False)
             set_weight_attrs(padded_param, vars(qweight))
@@ -3066,10 +3066,8 @@ class GGUFLinearMethod(LinearMethodBase):
                 # tensors to the shard cache as the single resident copy.
                 cache = {}
                 for idx in shard_id:
-                    shard = (
-                        data_container[shard_id_map[idx]]
-                        .to(device=qweight.device)
-                        .contiguous()
+                    shard = self._contiguous_shard(
+                        data_container[shard_id_map[idx]], qweight.device
                     )
                     cache[idx] = shard
                 qweight.data_container.clear()
@@ -3111,13 +3109,22 @@ class GGUFLinearMethod(LinearMethodBase):
                 start = sum(x.size(0) for x in data_container[:id_in_container])
                 end = start + data_container[id_in_container].size(0)
                 size = data_container[id_in_container].size(1)
-                padded_data[start:end, :size] = data_container[id_in_container]
+                copy_weight_(
+                    padded_data[start:end, :size], data_container[id_in_container]
+                )
                 shard_offset_map[idx] = (start, end, size)
             qweight.data_container.clear()
             padded_param = Parameter(padded_data, requires_grad=False)
             set_weight_attrs(padded_param, vars(qweight))
             set_weight_attrs(padded_param, {"shard_offset_map": shard_offset_map})
             layer.register_parameter("qweight", padded_param)
+
+    @staticmethod
+    def _contiguous_shard(data: torch.Tensor, device: torch.device) -> torch.Tensor:
+        if data.device == device:
+            return data.contiguous()
+        result = torch.empty(data.shape, dtype=data.dtype, device=device)
+        return copy_weight_(result, data)
 
     def _cache_gguf_shards(self, layer: torch.nn.Module):
         qweight = layer.qweight

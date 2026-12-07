@@ -64,9 +64,7 @@ logger = init_logger(__name__)
 # while their encoder or sampler transients are not. Measured on GB200: the
 # first prefill of an 8B model needed over 25% beyond its allocated peak before
 # the allocator could serve it, and adversarial workloads reached up to 45%.
-# ROCr also maps kernel scratch outside the allocator when a kernel first needs
-# it, so ROCm keeps a larger floor.
-KV_CACHE_MARGIN_FLOOR_BYTES = (3 if current_platform.is_rocm() else 1) << 30
+KV_CACHE_MARGIN_FLOOR_BYTES = 1 << 30
 KV_CACHE_MARGIN_FRACTION = 0.75
 # The live sizing step measures allocator growth from an emptied cache.
 # Keep an additional fraction for workspace shapes that step cannot reproduce.
@@ -80,6 +78,19 @@ KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 2
 # Share of the headroom warmup leaves uncommitted, on top of the profiled
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
+
+
+def _kv_cache_margin_floor(headroom: int, *, measured_prefill: bool = False) -> int:
+    if current_platform.is_rocm():
+        # Leave a share of the available pool for driver allocations even if
+        # warmup observed no transient. The driver reserve caps this share.
+        return min(
+            KV_CACHE_NON_TORCH_RESERVE_BYTES,
+            int(headroom * KV_CACHE_WARMUP_RESERVE_FRACTION),
+        )
+    if measured_prefill:
+        return KV_CACHE_NON_TORCH_RESERVE_BYTES + PREFILL_RUNTIME_HEADROOM
+    return KV_CACHE_MARGIN_FLOOR_BYTES
 
 
 class ExtensibleKVCache:
@@ -303,9 +314,7 @@ class ExtensibleKVCache:
         )
         return stats
 
-    def committable_blocks(
-        self, *, margin_floor_bytes: int = KV_CACHE_MARGIN_FLOOR_BYTES
-    ) -> int:
+    def committable_blocks(self, *, margin_floor_bytes: int | None = None) -> int:
         """Blocks that can be committed now without eating into the headroom.
 
         Bounds what warmup may commit: free memory plus the committed prefix,
@@ -315,6 +324,8 @@ class ExtensibleKVCache:
         """
         free_memory = current_platform.free_device_memory(self.buffer.device)
         headroom = free_memory + self.physical_bytes
+        if margin_floor_bytes is None:
+            margin_floor_bytes = _kv_cache_margin_floor(headroom)
         reserve = max(
             self.reserved_headroom_bytes,
             int(headroom * KV_CACHE_WARMUP_RESERVE_FRACTION),
@@ -647,7 +658,7 @@ def measure_kv_cache_bytes(
     requested_memory: int,
     transient_peak_bytes: int = 0,
     torch_reserve_growth_bytes: int = 0,
-    margin_floor_bytes: int = KV_CACHE_MARGIN_FLOOR_BYTES,
+    margin_floor_bytes: int | None = None,
     margin_fraction: float = KV_CACHE_MARGIN_FRACTION,
 ) -> int:
     """Bytes the KV cache may occupy given the memory measured after warmup.
@@ -662,6 +673,8 @@ def measure_kv_cache_bytes(
     """
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
+    if margin_floor_bytes is None:
+        margin_floor_bytes = _kv_cache_margin_floor(headroom)
     margin = max(margin_floor_bytes, int(transient_peak_bytes * margin_fraction))
     available = min(requested_memory - non_kv_used, headroom - margin)
     available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
@@ -686,7 +699,7 @@ def measure_kv_cache_blocks(
     allocated peak) and torch_reserve_growth_bytes. Torch's cache is emptied
     first: its blocks may not fit the large workspaces the first real steps
     allocate. Then caps torch's caching allocator to leave
-    KV_CACHE_NON_TORCH_RESERVE_BYTES free for allocations outside it.
+    part of the device margin free for allocations outside it.
     A probe reports capacity before growing the expert cache or setting a cap.
     Distributed workers agree on the committed size before setting that cap.
     """
@@ -695,21 +708,19 @@ def measure_kv_cache_blocks(
     torch.accelerator.empty_cache()
     free_memory = current_platform.free_device_memory(device)
     transient_peak = kv_cache.reserved_headroom_bytes
-    margin_floor = KV_CACHE_MARGIN_FLOOR_BYTES
-    margin_fraction = KV_CACHE_MARGIN_FRACTION
-    if (
+    measured_prefill = (
         vllm_config.scheduler_config.auto_prefill_chunk_size
         and kv_cache.torch_reserve_growth_bytes > 0
-        and (
-            expert_cache is not None
-            or (
-                current_platform.is_rocm()
-                and vllm_config.model_config.multimodal_config is None
-            )
-        )
-    ):
-        margin_floor = KV_CACHE_NON_TORCH_RESERVE_BYTES + PREFILL_RUNTIME_HEADROOM
-        margin_fraction = KV_CACHE_MEASURED_MARGIN_FRACTION
+        and (expert_cache is not None or current_platform.is_rocm())
+    )
+    margin_floor = _kv_cache_margin_floor(
+        free_memory + kv_cache.physical_bytes, measured_prefill=measured_prefill
+    )
+    margin_fraction = (
+        KV_CACHE_MEASURED_MARGIN_FRACTION
+        if measured_prefill
+        else KV_CACHE_MARGIN_FRACTION
+    )
     device_margin = max(margin_floor, int(transient_peak * margin_fraction))
     measured = dict(
         init_free_memory=init_free_memory,
@@ -783,7 +794,7 @@ def measure_kv_cache_blocks(
         num_blocks = agree_kv_blocks(num_blocks)
     # Honor both the configured budget and the physical space left after KV.
     allocator_budget = min(
-        free_memory - KV_CACHE_NON_TORCH_RESERVE_BYTES,
+        free_memory - min(device_margin, KV_CACHE_NON_TORCH_RESERVE_BYTES),
         requested_memory - (init_free_memory - free_memory),
     )
     kv_growth = kv_cache.physical_bytes_for(num_blocks) - kv_cache.physical_bytes

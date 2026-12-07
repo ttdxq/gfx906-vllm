@@ -520,12 +520,12 @@ class Qwen4ExpModel(nn.Module):
         # hidden state [T, hc_count*H] so the MTP drafter can feed a real
         # multi-stream backbone hidden on its first step (scheme A). Derived
         # purely from config (NOT node identity) so P/D nodes stay consistent.
-        needs_mtp_hidden = (
+        self.return_mtp_hidden = (
             spec_config is not None
             and getattr(spec_config, "method", None) == "mtp"
             and get_pp_group().is_last_rank
         )
-        if needs_mtp_hidden:
+        if self.return_mtp_hidden:
             self._mtp_hidden_buffer = torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 config.hc_count * config.hidden_size,
@@ -549,6 +549,12 @@ class Qwen4ExpModel(nn.Module):
                     buffer, torch.empty_like(buffer, device=device)
                 )
 
+    def resize_forward_buffers(self, num_rows: int) -> None:
+        # All target QSA layers share the same tensor object.
+        for buffer in (self.topk_indices_buffer, self._mtp_hidden_buffer):
+            if buffer is not None and buffer.size(0) != num_rows:
+                buffer.set_(buffer.new_empty((num_rows, buffer.size(1))))
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -561,7 +567,7 @@ class Qwen4ExpModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -640,7 +646,7 @@ class Qwen4ExpModel(nn.Module):
             hidden_states, block_output, injection
         )
         if self.use_hc_sequence_parallel:
-            if self._mtp_hidden_buffer is not None:
+            if self.return_mtp_hidden:
                 # Gather LM-head and MTP states together when both are needed.
                 hidden_size = self.config.hidden_size
                 packed_hidden_states = torch.cat(
@@ -657,12 +663,8 @@ class Qwen4ExpModel(nn.Module):
                 sample_hidden_states = sp_all_gather(sample_hidden_states)[
                     :full_num_tokens
                 ]
-        if self._mtp_hidden_buffer is not None:
-            # Capture the pre-final-mixer multi-stream hidden state
-            # [T, hc_count*H] for the MTP drafter (zero extra compute:
-            # this tensor is needed by the final mixer regardless).
-            num_tokens = multi_hidden.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if self.return_mtp_hidden:
+            return sample_hidden_states, multi_hidden
         return sample_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -781,13 +783,25 @@ class Qwen4ExpForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
-        return self.model(
+        model_output = self.model(
             input_ids,
             positions,
             intermediate_tensors,
             inputs_embeds,
             **kwargs,
         )
+        if isinstance(model_output, tuple):
+            sample_hidden_states, mtp_hidden_states = model_output
+            # Keep the MTP state an explicit AOT output. The outer forward
+            # copies it to the current buffer, including in a FULL graph.
+            mtp_hidden_buffer = self.model._mtp_hidden_buffer
+            assert mtp_hidden_buffer is not None
+            mtp_hidden_buffer[: mtp_hidden_states.size(0)].copy_(mtp_hidden_states)
+            return sample_hidden_states
+        return model_output
+
+    def resize_forward_buffers(self, num_rows: int) -> None:
+        self.model.resize_forward_buffers(num_rows)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -1108,6 +1122,12 @@ class Qwen4ExpForConditionalGeneration(
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.language_model.get_mtp_target_hidden_states()
 
+    def resize_forward_buffers(self, num_rows: int) -> None:
+        self.language_model.resize_forward_buffers(num_rows)
+        if self.use_deepstack and self.deepstack_input_embeds[0].size(0) != num_rows:
+            self._resize_deepstack_input_embeds(num_rows)
+            self.deepstack_input_embeds_num_tokens = 0
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -1125,7 +1145,7 @@ class Qwen4ExpForConditionalGeneration(
         else:
             deepstack_input_embeds = None
 
-        hidden_states = self.language_model.model(
+        hidden_states = self.language_model(
             input_ids=input_ids,
             positions=positions,
             intermediate_tensors=intermediate_tensors,

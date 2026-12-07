@@ -464,6 +464,10 @@ class CommonAttentionMetadata:
     (num_computed_tokens < num_prompt_tokens). Used by some backends to
     distinguish actual decodes from short extends."""
 
+    mamba_state_seq_lens: torch.Tensor | None = None
+    """Physical prefill chunks write recurrent state in the scheduler's final
+    slot, while attention and token positions use the actual seq_lens."""
+
     seq_lens_cpu_upper_bound: torch.Tensor | None = None
     """(batch_size,) CPU upper bound on seq_lens. Precise for prefill rows
     and for all rows outside async spec decode; optimistic for async-spec

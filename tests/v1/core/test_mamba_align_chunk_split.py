@@ -144,6 +144,7 @@ def _split(
         cache_config=SimpleNamespace(block_size=MAMBA_BLOCK_SIZE),
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         max_num_scheduled_tokens=max_num_scheduled_tokens,
+        _request_prefill_budget=lambda _: max_num_scheduled_tokens,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         # `prefix_match_unit` finer than the block size (#46384).
         mamba_partial_cache_hit=partial_hit,

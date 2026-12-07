@@ -35,7 +35,7 @@ from vllm.config import (
 )
 from vllm.config.attention import HiSparseConfig
 from vllm.platforms import current_platform
-from vllm.utils.mem_constants import GiB_bytes
+from vllm.utils.mem_constants import GiB_bytes, MiB_bytes
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
     _estimate_max_model_len_from_groups,
@@ -50,8 +50,11 @@ from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
 )
 from vllm.v1.core.sched.prefill_budget import (
+    PrefillSample,
+    prefill_probe_sizes,
     prefill_trials_disagree,
     select_prefill_probe,
+    tune_prefill_probe,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -89,9 +92,200 @@ def test_prefill_selection_prefers_smaller_workspace_with_similar_scores():
     assert select_prefill_probe(scores) == 8192
 
 
+def test_split_prefill_probe_stops_at_the_smallest_saturated_forward():
+    logical_limit = 3072
+    decode_width = 384
+    sizes = prefill_probe_sizes(logical_limit, decode_width, split_forward=True)
+    assert sizes == [3072, 1536, 768, 384]
+    memory = [12 * GiB_bytes]
+    margins = [4 * GiB_bytes]
+    profiled = []
+
+    def profile(tokens: int) -> tuple[list[int], list[int]]:
+        profiled.append(tokens)
+        return memory, margins
+
+    def sample(tokens: int, _: list[int] | None) -> list[PrefillSample]:
+        rate = 400 if tokens == 384 else 800
+        return [(GiB_bytes, tokens / rate, None)]
+
+    assert tune_prefill_probe(
+        sizes[-1],
+        sizes,
+        memory,
+        margins,
+        profile,
+        sample,
+        score_expert_cache=False,
+        stop_when_saturated=True,
+    ) == (768, memory, margins)
+    assert profiled == [768, 1536, 768]
+
+
+@pytest.mark.parametrize(
+    ("full_context_bytes", "small_forward_mib", "expected"),
+    [
+        pytest.param(None, 5510, 8192, id="fixed-context-or-kv-budget"),
+        pytest.param([4 * GiB_bytes, GiB_bytes, 0], 5510, 8192, id="full-context-fits"),
+        pytest.param([8 * GiB_bytes, GiB_bytes, 0], 5510, 4096, id="context-limited"),
+        pytest.param([8 * GiB_bytes, GiB_bytes, 0], 8000, 4096, id="near-peak-floor"),
+    ],
+)
+def test_split_prefill_balances_near_peak_throughput_and_available_context(
+    full_context_bytes, small_forward_mib, expected
+):
+    rates = {2048: 1403.7, 4096: 1500.3, 8192: 1565.8, 16384: 1593.6}
+    kv_mib = {2048: small_forward_mib, 4096: 5304, 8192: 4895, 16384: 4500}
+    sizes = sorted(rates, reverse=True)
+
+    def profile(tokens: int) -> tuple[list[int], list[int]]:
+        # The rank with the most KV in bytes is the tightest after accounting
+        # for its larger KV footprint. The last rank holds no KV.
+        return [kv_mib[tokens] * MiB_bytes, GiB_bytes, 0], [GiB_bytes] * 3
+
+    def sample(tokens: int, _: list[int] | None) -> list[PrefillSample]:
+        return [(GiB_bytes, tokens / rates[tokens], None)] * 3
+
+    start_size = sizes[-1]
+    memory, margins = profile(start_size)
+    assert tune_prefill_probe(
+        start_size,
+        sizes,
+        memory,
+        margins,
+        profile,
+        sample,
+        score_expert_cache=False,
+        stop_when_saturated=True,
+        full_context_bytes=full_context_bytes,
+    ) == (expected, *profile(expected))
+
+
 def test_prefill_slow_trial_triggers_a_third_measurement():
     assert prefill_trials_disagree([8.7, 35.0])
     assert not prefill_trials_disagree([8.7, 8.8])
+
+
+@pytest.mark.parametrize(("larger_rate", "expect_largest"), [(105, False), (125, True)])
+def test_auto_context_stops_when_a_larger_probe_displaces_too_much_kv(
+    larger_rate, expect_largest
+):
+    sizes = [4096, 2048, 1024]
+    rates = {1024: 100, 2048: larger_rate, 4096: 140}
+    memory = {1024: 900, 2048: 700, 4096: 600}
+    sampled = set()
+
+    def profile(tokens):
+        return [memory[tokens]], [1000]
+
+    def sample(tokens, available):
+        sampled.add(tokens)
+        return [(1, tokens / rates[tokens], None)]
+
+    selected, _, _ = tune_prefill_probe(
+        sizes[-1],
+        sizes,
+        *profile(sizes[-1]),
+        profile,
+        sample,
+        score_expert_cache=False,
+        stop_when_saturated=True,
+        full_context_bytes=[2000],
+    )
+    assert (sizes[0] in sampled) == expect_largest
+    assert selected == (4096 if expect_largest else 1024)
+
+
+@pytest.mark.parametrize(("tokens", "expected_samples"), [(16384, []), (8192, [8192])])
+def test_prefill_skips_ranking_when_only_one_probe_can_fit(tokens, expected_samples):
+    memory = [12 * GiB_bytes, 9 * GiB_bytes]
+    margins = [4 * GiB_bytes, GiB_bytes]
+    sampled = []
+
+    def profile(tokens: int) -> tuple[list[int], list[int]]:
+        pytest.fail(f"Unexpected probe of {tokens} tokens")
+
+    def sample(tokens: int, memory: list[int] | None) -> list[PrefillSample]:
+        sampled.append(tokens)
+        return [(4 * GiB_bytes, 1.0, None)] * 2
+
+    assert tune_prefill_probe(
+        tokens,
+        [16384, 12288, 8192, 4096],
+        memory,
+        margins,
+        profile,
+        sample,
+        score_expert_cache=False,
+    ) == (tokens, memory, margins)
+    assert sampled == expected_samples
+
+
+def test_prefill_reprofiles_winner_after_larger_probe_fails_memory_check():
+    memory = [12 * GiB_bytes, 12 * GiB_bytes]
+    margins = [4 * GiB_bytes, 4 * GiB_bytes]
+    rechecked_memory = [9 * GiB_bytes, 9 * GiB_bytes]
+    rechecked_margins = [GiB_bytes, GiB_bytes]
+    profiled = []
+    sampled = []
+
+    def profile(tokens: int) -> tuple[list[int], list[int]]:
+        profiled.append(tokens)
+        if tokens == 16384:
+            return [7 * GiB_bytes] * 2, [-GiB_bytes] * 2
+        return rechecked_memory, rechecked_margins
+
+    def sample(tokens: int, memory: list[int] | None) -> list[PrefillSample]:
+        sampled.append(tokens)
+        return [(4 * GiB_bytes, 1.0, None)] * 2
+
+    assert tune_prefill_probe(
+        8192,
+        [16384, 8192, 4096],
+        memory,
+        margins,
+        profile,
+        sample,
+        score_expert_cache=False,
+    ) == (8192, rechecked_memory, rechecked_margins)
+    assert profiled == [16384, 8192]
+    assert sampled == [8192, 8192]
+
+
+def test_prefill_compares_smaller_probe_for_expert_coverage_at_token_limit():
+    memory = [12 * GiB_bytes, 12 * GiB_bytes]
+    margins = [4 * GiB_bytes, 4 * GiB_bytes]
+    profiled = []
+    sampled = []
+    max_size_seconds = iter((2.0, 4.0, 2.0))
+
+    def profile(tokens: int) -> tuple[list[int], list[int]]:
+        profiled.append(tokens)
+        return memory, margins
+
+    def sample(tokens: int, memory: list[int] | None) -> list[PrefillSample]:
+        sampled.append((tokens, memory is not None))
+        seconds = next(max_size_seconds) if tokens == 16384 else 2.0
+        coverage = (0.0 if tokens == 16384 else 0.5) if memory is not None else None
+        return [(4 * GiB_bytes, seconds, None), (4 * GiB_bytes, seconds, coverage)]
+
+    assert tune_prefill_probe(
+        16384,
+        [16384, 12288, 8192],
+        memory,
+        margins,
+        profile,
+        sample,
+        score_expert_cache=True,
+    ) == (12288, memory, margins)
+    assert profiled == [12288]
+    assert sampled == [
+        (16384, True),
+        (16384, False),
+        (16384, False),
+        (12288, True),
+        (12288, False),
+    ]
 
 
 @pytest.mark.parametrize("gpu_block_size", [32, 64])

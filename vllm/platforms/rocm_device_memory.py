@@ -144,8 +144,8 @@ def exact_memory_info(
     the exact count less HIP's free memory, sampled until it stops rising. An
     erase still pending afterwards only makes the result smaller. Other
     processes' allocations lower both counts alike. The exact count leaves out
-    KFD's page-table reserve and RAS pages (about 80 MB on an R9700), which
-    KV_CACHE_MARGIN_FLOOR_BYTES covers.
+    KFD's page-table reserve and RAS pages (about 80 MB on an R9700); account
+    for unreported allocations when using this value as a memory budget.
     """
     index = (
         torch.cuda.current_device()
