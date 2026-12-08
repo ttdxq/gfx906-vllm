@@ -373,6 +373,7 @@ def test_committable_blocks_uses_profiled_warmup_margin(monkeypatch):
         buffer=SimpleNamespace(device=torch.device("cpu")),
         physical_bytes=32 * mib,
         reserved_headroom_bytes=1824 * mib,
+        torch_reserve_growth_bytes=0,
         num_committed_blocks=2,
         blocks_within=lambda size: size // (16 * mib),
     )
@@ -385,6 +386,83 @@ def test_committable_blocks_uses_profiled_warmup_margin(monkeypatch):
     )
     monkeypatch.setattr(extensible_kv_cache.current_platform, "is_rocm", lambda: True)
     assert ExtensibleKVCache.committable_blocks(cache) == 122
+    cache.torch_reserve_growth_bytes = 2048 * mib
+    assert ExtensibleKVCache.committable_blocks(cache) == 98
+
+
+@pytest.mark.parametrize("fits_after_capture", [True, False])
+def test_auto_sizing_counts_captured_graphs_once(monkeypatch, fits_after_capture):
+    from unittest.mock import Mock
+
+    from vllm.v1.worker import gpu_worker
+
+    cache = SimpleNamespace(
+        min_committed_blocks=2,
+        reserved_headroom_bytes=0,
+        torch_reserve_growth_bytes=0,
+        commit=Mock(),
+        committable_blocks=Mock(return_value=32),
+        record_transient_peak=Mock(),
+    )
+    runner = SimpleNamespace(
+        extensible_kv_cache=cache,
+        block_tables=SimpleNamespace(clear_input_block_tables=Mock()),
+    )
+    config = SimpleNamespace(uniform_decode_query_len=3)
+    worker = SimpleNamespace(
+        model_runner=runner,
+        model_config=SimpleNamespace(
+            original_max_model_len=-1, multimodal_config=object()
+        ),
+        scheduler_config=SimpleNamespace(
+            auto_prefill_chunk_size=True,
+            max_num_forward_tokens=4096,
+            max_num_seqs=1,
+            max_num_batched_tokens=16384,
+        ),
+        vllm_config=config,
+        _kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
+        _prefill_probe_activation_peaks={},
+        init_snapshot=SimpleNamespace(free_memory=100),
+        requested_memory=90,
+        cudagraph_memory_estimate=10,
+        device=torch.device("cpu"),
+        execute_model=Mock(),
+        sample_tokens=Mock(),
+        _get_auto_gguf_expert_cache=lambda: None,
+    )
+    measure = Mock(side_effect=[32 if fits_after_capture else 7, 32])
+    warmup = Mock()
+    monkeypatch.setattr(gpu_worker, "measure_kv_cache_blocks", measure)
+    monkeypatch.setattr(gpu_worker, "run_kv_cache_sizing_warmup", warmup)
+    monkeypatch.setattr(
+        gpu_worker, "get_kv_cache_block_requirement", lambda *a, **kw: 8
+    )
+    monkeypatch.setattr(
+        gpu_worker, "get_world_group", lambda: SimpleNamespace(cpu_group=None)
+    )
+    monkeypatch.setattr(
+        gpu_worker, "all_reduce_int", lambda group, value, op=None: value
+    )
+    monkeypatch.setattr(gpu_worker.torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        gpu_worker.torch.accelerator, "reset_peak_memory_stats", lambda device: None
+    )
+
+    selected = gpu_worker.Worker._warmup_extensible_kv_cache(worker, after_capture=True)
+
+    if fits_after_capture:
+        assert selected == 4096
+        warmup.assert_not_called()
+    else:
+        assert selected == 2048
+        assert cache.warmup_committable_blocks == 32
+        warmup.assert_called_once_with(
+            runner, worker.execute_model, worker.sample_tokens
+        )
+    assert [call.kwargs["requested_memory"] for call in measure.call_args_list] == [
+        90
+    ] * (1 if fits_after_capture else 2)
 
 
 @requires_cuda
@@ -496,14 +574,17 @@ def test_sizing_probe_reuses_measured_prefill_workspace(
         "committed",
         "pool_budget",
         "requested_gib",
+        "measured_prefill",
     ),
     [
-        (None, 4, 3, 4, 1, 10),
-        (0, 4, 3, 4, 1, 10),
-        (1, 4, 3, 3, 1, 10),
-        (None, 2, 3, 2, 2, 10),
-        (1, 2, 3, 2, 2, 10),
-        (1, 2, 3, 2, 2, 8),
+        (None, 4, 3, 4, 1, 10, False),
+        (0, 4, 3, 4, 1, 10, False),
+        (1, 4, 3, 3, 1, 10, False),
+        (None, 2, 3, 2, 2, 10, False),
+        (1, 2, 3, 2, 2, 10, False),
+        (1, 2, 3, 2, 2, 8, False),
+        (None, 4, 3, 4, 1, 10, True),
+        (None, 4, 3, 4, 1, 8, True),
     ],
 )
 def test_measured_sizing_caps_torch_memory(
@@ -514,6 +595,7 @@ def test_measured_sizing_caps_torch_memory(
     committed,
     pool_budget,
     requested_gib,
+    measured_prefill,
 ):
     """Torch's caching allocator may grow into what stays free once the cache
     is extended, less multimodal IPC memory and the non-torch reserve,
@@ -523,7 +605,7 @@ def test_measured_sizing_caps_torch_memory(
     free_memory = 6 * gib
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=gib,
-        torch_reserve_growth_bytes=0,
+        torch_reserve_growth_bytes=gib if measured_prefill else 0,
         physical_bytes=gib,
         bytes_per_block=gib,
         capacity_blocks=5,
@@ -532,6 +614,13 @@ def test_measured_sizing_caps_torch_memory(
         set_torch_memory_limit=limits.append,
     )
     accelerator = extensible_kv_cache.torch.accelerator
+    if measured_prefill:
+        monkeypatch.setattr(
+            extensible_kv_cache.current_platform, "is_rocm", lambda: True
+        )
+        monkeypatch.setattr(
+            extensible_kv_cache, "KV_CACHE_NON_TORCH_RESERVE_BYTES", gib
+        )
     monkeypatch.setattr(accelerator, "synchronize", lambda *args: None)
     monkeypatch.setattr(accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(
@@ -587,12 +676,15 @@ def test_measured_sizing_caps_torch_memory(
 
     assert num_blocks == committed
     # The cap accounts for the common KV size, local expert growth and 1 GiB IPC.
-    physical_limit = (8 - committed) * gib
-    physical_limit -= (
-        3 * gib // 4
-        if extensible_kv_cache.current_platform.is_rocm()
-        else extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
-    )
+    if measured_prefill:
+        # The 7 GiB of combined free and committed memory sets a 0.7 GiB
+        # margin. Torch may use half of that in addition to its measured peak.
+        non_torch_reserve = 7 * gib // 20
+    elif extensible_kv_cache.current_platform.is_rocm():
+        non_torch_reserve = 3 * gib // 4
+    else:
+        non_torch_reserve = extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    physical_limit = (8 - committed) * gib - non_torch_reserve
     configured_limit = (requested_gib - 2 - committed) * gib
     assert limits == [min(physical_limit, configured_limit)]
 

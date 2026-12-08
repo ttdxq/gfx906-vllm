@@ -566,13 +566,6 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         has_initial_state: torch.Tensor,
         cu_seqlens: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # The FLA chunk kernels require one Q/K head per value head. The
-        # checkpoint and packed decode instead keep adjacent GQA groups.
-        head_ratio = value.shape[2] // query.shape[2]
-        if head_ratio > 1:
-            query = query.repeat_interleave(head_ratio, dim=2)
-            key = key.repeat_interleave(head_ratio, dim=2)
-
         # Chunk state is KxV; the shared core's persistent cache is VxK.
         # Explicit conversion also handles unequal K/V dimensions and keeps
         # prefill -> packed decode and cached-prefix continuation consistent.
@@ -921,6 +914,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                 query_start_loc=non_spec_query_start_loc,
                 metadata=attn_metadata,
             ).transpose(0, 1)
+            del mixed_qkv_non_spec_T
         elif attn_metadata.num_decodes > 0:
             assert mixed_qkv_non_spec is not None
             mixed_qkv_non_spec = causal_conv1d_update(
@@ -1002,6 +996,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                 apply_l2norm=True,
                 output_g_exp=False,
             )
+            del mixed_qkv_prefill, mixed_qkv_non_spec
             query_non_spec = query_non_spec.unsqueeze(0)
             key_non_spec = key_non_spec.unsqueeze(0)
             value_non_spec = value_non_spec.unsqueeze(0)

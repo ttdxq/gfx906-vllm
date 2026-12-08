@@ -1507,11 +1507,13 @@ class Worker(WorkerBase):
                     scheduler.max_num_forward_tokens = tokens
                 else:
                     scheduler.max_num_scheduled_tokens = tokens
-            if use_profiled_headroom and (
-                after_capture or tokens in self._prefill_probe_activation_peaks
+            if (after_capture and index > 0) or (
+                not after_capture
+                and use_profiled_headroom
+                and tokens in self._prefill_probe_activation_peaks
             ):
-                # The dummy forward measured the same token budget. Allow
-                # enough live KV to measure the additional paged workspaces.
+                # Recompute the warmup's KV allowance for this candidate,
+                # accounting for resident graph pools if already captured.
                 torch.accelerator.empty_cache()
                 kv_cache.warmup_committable_blocks = _min_across_ranks(
                     kv_cache.committable_blocks()
@@ -1529,9 +1531,10 @@ class Worker(WorkerBase):
                     self.vllm_config,
                     self.device,
                     init_free_memory=self.init_snapshot.free_memory,
-                    requested_memory=(
-                        int(self.requested_memory) - self.cudagraph_memory_estimate
-                    ),
+                    # Once captured, the graph pools already reduce the
+                    # free-memory reading used by measure_kv_cache_blocks.
+                    requested_memory=int(self.requested_memory)
+                    - (0 if after_capture else self.cudagraph_memory_estimate),
                     expert_cache=self._get_auto_gguf_expert_cache(),
                     probe_only=True,
                 )

@@ -142,6 +142,40 @@ def _store_rotated(dst, y, o1, o2, scale, ACT_DTYPE: tl.constexpr):
     tl.store(dst + HALF + rot, _to_dst_dtype(o2, dst, scale, ACT_DTYPE))
 
 
+@triton.jit
+def _quantize_int8(x, scale):
+    q = x * (1.0 / scale)
+    q = tl.where(q >= 0, q + 0.5, q - 0.5)
+    return tl.clamp(q, -128.0, 127.0).to(tl.int8)
+
+
+@triton.jit
+def _store_int8_kv(dst, y, o1, o2, v, ACT_DTYPE: tl.constexpr):
+    D: tl.constexpr = y.shape[0]
+    HALF: tl.constexpr = o1.shape[0]
+    dims = tl.arange(0, D)
+    rot = tl.arange(0, HALF)
+    # Match the activation rounding of _store_rotated before taking absmax.
+    y = y.to(ACT_DTYPE).to(tl.float32)
+    o1 = o1.to(ACT_DTYPE).to(tl.float32)
+    o2 = o2.to(ACT_DTYPE).to(tl.float32)
+    v = v.to(tl.float32)
+    k_absmax = tl.maximum(
+        tl.max(tl.where(dims >= 2 * HALF, tl.abs(y), 0.0)),
+        tl.max(tl.maximum(tl.abs(o1), tl.abs(o2))),
+    )
+    k_scale = tl.maximum(k_absmax / 127.0, 1e-6)
+    v_scale = tl.maximum(tl.max(tl.abs(v)) / 127.0, 1e-6)
+
+    # Each K/V head has an inline float32 scale after its int8 codes.
+    tl.store(dst + dims, _quantize_int8(y, k_scale), mask=dims >= 2 * HALF)
+    tl.store(dst + rot, _quantize_int8(o1, k_scale))
+    tl.store(dst + HALF + rot, _quantize_int8(o2, k_scale))
+    tl.store((dst + D).to(tl.pointer_type(tl.float32)), k_scale)
+    tl.store(dst + D + 4 + dims, _quantize_int8(v, v_scale))
+    tl.store((dst + 2 * D + 4).to(tl.pointer_type(tl.float32)), v_scale)
+
+
 @triton.jit(
     do_not_specialize=[
         "num_tokens",
@@ -265,14 +299,19 @@ def _qsa_prepare_kernel(
                     + (slot % MAIN_PAGE_SIZE) * main_cache_stride_token
                     + kv_head * main_cache_stride_head
                 )
-                _store_rotated(
-                    dst, y, o1, o2, main_k_scale, main_qkv_ptr.dtype.element_ty
-                )
                 v = tl.load(src + MAIN_HK * MAIN_D + dims)
-                tl.store(
-                    dst + MAIN_D + dims,
-                    _to_dst_dtype(v, dst, main_v_scale, main_qkv_ptr.dtype.element_ty),
-                )
+                if main_cache_ptr.dtype.element_ty == tl.int8:
+                    _store_int8_kv(dst, y, o1, o2, v, main_qkv_ptr.dtype.element_ty)
+                else:
+                    _store_rotated(
+                        dst, y, o1, o2, main_k_scale, main_qkv_ptr.dtype.element_ty
+                    )
+                    tl.store(
+                        dst + MAIN_D + dims,
+                        _to_dst_dtype(
+                            v, dst, main_v_scale, main_qkv_ptr.dtype.element_ty
+                        ),
+                    )
         else:
             out = (token * MAIN_HQ + head) * MAIN_D
             _store_rotated(
@@ -583,6 +622,7 @@ def qsa_prepare(
     main_q_norm_weight: torch.Tensor,
     main_k_norm_weight: torch.Tensor,
     main_eps: float,
+    main_head_dim: int,
     main_kv_cache: torch.Tensor,
     main_slot_mapping: torch.Tensor,
     main_k_scale: float,
@@ -596,7 +636,16 @@ def qsa_prepare(
     caller-owned buffer, e.g. one that outlives an opaque custom op.
     """
     num_tokens = q.shape[0]
-    main_head_dim = main_kv_cache.shape[-1] // 2
+    scale_bytes = 4 if main_kv_cache.dtype == torch.int8 else 0
+    assert main_kv_cache.shape[-1] == 2 * (main_head_dim + scale_bytes)
+    assert main_kv_cache.stride(-1) == 1
+    if scale_bytes:
+        assert main_head_dim % scale_bytes == 0
+        assert main_kv_cache.storage_offset() % scale_bytes == 0
+        assert all(
+            size == 1 or stride % scale_bytes == 0
+            for size, stride in zip(main_kv_cache.shape[:-1], main_kv_cache.stride())
+        )
     num_main_kv_heads = main_kv_cache.shape[2]
     num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
     main_q_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)

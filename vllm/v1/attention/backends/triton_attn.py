@@ -33,6 +33,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import (
     compute_mm_prefix_range_tensor,
     get_num_attention_heads_from_layers,
+    get_per_token_head_scale_views,
     set_triton_ptr_range,
 )
 from vllm.v1.attention.ops.triton_prefill_attention import context_attention_fwd
@@ -424,67 +425,10 @@ class TritonAttentionImpl(AttentionImpl):
     _v_scale_cache: torch.Tensor | None = None
 
     def _ensure_scale_caches(self, kv_cache: torch.Tensor) -> None:
-        """Extract per-head scale views from the padded content dimension.
-
-        The KV cache is packed as logical shape
-        `(num_blocks, nkv, block_size, 2 * (hs + pad))` where
-        `pad = sizeof(float32) / sizeof(cache_dtype)`.  The content dim holds
-        `[K(hs) | K_scale(pad) | V(hs) | V_scale(pad)]` per (head, slot); the
-        last `pad` elements of each half hold one float32 scale.  We create
-        strided float32 views over those bytes.  `kv_cache` must be the
-        packed logical tensor (call before any transpose), but may have HND or
-        NHD physical strides.
-
-        Scale shape: `(num_blocks, block_size, num_kv_heads)`
-        """
         if self._k_scale_cache is not None:
             return
-        from vllm.utils.torch_utils import get_dtype_size
-
-        num_blocks, nkv, block_size, content = kv_cache.shape
-        dtype_sz = kv_cache.element_size()
-        scale_pad = get_dtype_size(torch.float32) // dtype_sz  # e.g. 4
-        padded_hs = content // 2
-        hs = padded_hs - scale_pad
-
-        raw = kv_cache.untyped_storage()
-        base_f32 = torch.tensor([], dtype=torch.float32, device=kv_cache.device).set_(
-            raw
-        )
-
-        def to_f32_units(elements: int) -> int:
-            nbytes = elements * dtype_sz
-            assert nbytes % 4 == 0
-            return nbytes // 4
-
-        # Actual strides (in float32 units) from the tensor. The logical cache
-        # may be physically NHD, so do not assume C-contiguous HND layout.
-        strides = kv_cache.stride()
-        block_f32 = to_f32_units(strides[0])
-        head_f32 = to_f32_units(strides[1])
-        slot_f32 = to_f32_units(strides[2])
-        # Scale sits at byte offset hs within each (K, then V) content half.
-        base_off_f32 = to_f32_units(kv_cache.storage_offset())
-        k_scale_off_f32 = base_off_f32 + to_f32_units(hs)
-        v_scale_off_f32 = base_off_f32 + to_f32_units(padded_hs + hs)
-
-        # Not initialized: each scale is written with its token before any
-        # unmasked read, and an extensible KV cache backs only a prefix of
-        # num_blocks during warmup.
-        # K scales (first content half)
-        self._k_scale_cache = torch.as_strided(
-            base_f32,
-            size=(num_blocks, block_size, nkv),
-            stride=(block_f32, slot_f32, head_f32),
-            storage_offset=k_scale_off_f32,
-        )
-
-        # V scales (second content half)
-        self._v_scale_cache = torch.as_strided(
-            base_f32,
-            size=(num_blocks, block_size, nkv),
-            stride=(block_f32, slot_f32, head_f32),
-            storage_offset=v_scale_off_f32,
+        self._k_scale_cache, self._v_scale_cache = get_per_token_head_scale_views(
+            kv_cache
         )
         if self._set_kv_ptr_range:
             set_triton_ptr_range(kv_cache, self._k_scale_cache, self._v_scale_cache)

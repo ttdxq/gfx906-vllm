@@ -1027,6 +1027,45 @@ def split_prefill_chunks(
     return chunk_bounds
 
 
+def get_per_token_head_scale_views(
+    kv_cache: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """View the inline float32 scales of a packed [B, H, N, C] cache.
+
+    Each content cell is [K | K scale | V | V scale]. The returned
+    views are [B, N, H] and preserve offsets and physical page strides.
+    """
+    num_blocks, num_heads, block_size, content = kv_cache.shape
+    dtype_size = kv_cache.element_size()
+    scale_pad = 4 // dtype_size
+    padded_head_size = content // 2
+    head_size = padded_head_size - scale_pad
+    base = torch.empty(0, dtype=torch.float32, device=kv_cache.device).set_(
+        kv_cache.untyped_storage()
+    )
+
+    def float32_offset(elements: int) -> int:
+        num_bytes = elements * dtype_size
+        assert num_bytes % 4 == 0
+        return num_bytes // 4
+
+    block_stride, head_stride, token_stride = (
+        float32_offset(stride) for stride in kv_cache.stride()[:3]
+    )
+    base_offset = float32_offset(kv_cache.storage_offset())
+    shape = (num_blocks, block_size, num_heads)
+    strides = (block_stride, token_stride, head_stride)
+    return (
+        torch.as_strided(base, shape, strides, base_offset + float32_offset(head_size)),
+        torch.as_strided(
+            base,
+            shape,
+            strides,
+            base_offset + float32_offset(padded_head_size + head_size),
+        ),
+    )
+
+
 def set_triton_ptr_range(region: torch.Tensor, *views: torch.Tensor) -> None:
     """Bound the bytes Triton kernels may access through `views`.
 
