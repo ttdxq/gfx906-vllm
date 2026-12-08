@@ -36,20 +36,6 @@
 
 - **Qwen4Exp 架构 GGUF 实验性支持** - 补齐 qwen4exp（Hyper-Connections、门控 DeltaNet、QSA）架构的 GGUF 加载（含分片 checkpoint 与量化 PLE）、分组量化 MoE 内核（IQ2_XS / IQ3_XXS / IQ3_S / IQ4_XS / Q2_0 / Q5_0）、专家缓存与 offload staging；双卡 PCIe TP2 下新增推送式 custom all-reduce 内核。已实测模型见下方列表。
 
-### ✅ 2026年10月更新
-
-- **上游 vLLM 同步至 08a65e287e（两轮合并，共 1382 个上游提交）** - 集成后 Qwen3.8-27B GGUF 实测：9.2k-token 长上下文真实 prefill 从 134.8 提升至 ≥213 tok/s，decode 持平，前缀缓存默认开启（热请求 prefill 3537 tok/s）。
-- **gfx906 专用 split-KV prefill 注意力内核默认启用** - 取代上一版本的 opt-in 路径，并对 fp8 KV cache 自动回退。
-- **安全与兼容性** - 合入两轮上游安全修复与依赖下限；扩展 Python 3.10 兼容；flash-attn 工具改为平台安全桩；移除 cascade attention、Medusa/MLP speculator、torch.compile 序列并行/异步 TP 与旧版 Ray executor。
-
-### ✅ 2026年9月更新
-
-- **Qwen3.5 MoE 架构 GGUF 支持（多模态、MTP 可用）** - 补齐 qwen35moe 架构 GGUF 的模型构建、专家权重加载与多模态输入链路；mmproj 图片输入与 MTP 投机解码均已在单张 32 GiB gfx906 GPU 上实测可用。
-
-### ✅ 2026年8月更新
-
-- **Qwen3.5 多模态 GGUF 支持** - 补齐 Qwen3.5 GGUF 主模型与 `mmproj` 的视觉配置、权重名称映射、Conv3d patch embedding 合并和多模态输入处理链路。
-
 ### 支持的模型
 
 ⚠️ **重要提示：模型支持状态**
