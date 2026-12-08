@@ -100,7 +100,7 @@
 | GPU | AMD gfx906，包括 Radeon VII、Radeon Pro VII、Instinct MI50 和 MI60 |
 | 系统 | Linux x86_64，已在 Ubuntu 26.04 LTS 验证。需要可用的 AMDGPU 内核驱动和 `/dev/kfd` 访问权限 |
 | ROCm | 10.2，包含 HIP 开发工具链和带 gfx906 Tensile 文件的 rocBLAS 5.8 |
-| Python | 3.11，本节使用的 PyTorch 和 Triton wheel 均为 `cp311` |
+| Python | 3.11，预编译的 vLLM、PyTorch 和 Triton wheel 均为 `cp311` |
 | PyTorch | `2.15.0+rocm10.2.0.gfx906` 自编版，配套 TorchVision `0.29.2` 和 TorchAudio `2.11.1` 的同栈自编版 |
 | Triton | AMD Triton `3.9.0+git0a6e13e6.rocm10.2.0` |
 | AMD SMI | `27.2.0` |
@@ -110,20 +110,26 @@
 
 ## 安装方式
 
-在已克隆的仓库目录运行下面一条命令。请先装好 [uv](https://docs.astral.sh/uv/getting-started/installation/)、ROCm 10.2 开发组件和系统编译工具（Ubuntu 上为 `build-essential git pkg-config`），并准备四个 wheel 和 RCCL 归档。预构建包发布后可在 [GitHub Releases](https://github.com/ttdxq/gfx906-vllm/releases) 下载。
+### 安装预编译 wheel（推荐）
+
+预编译包适用于 Linux x86_64、Python 3.11、ROCm 10.2 和 AMD gfx906，安装时跳过 vLLM 的 C++ 和 HIP 编译。
+
+1. 安装 uv、ROCm 10.2 开发组件，以及 Triton 运行时需要的 C 编译器（Ubuntu 上可安装 `gcc`）。[uv 安装说明](https://docs.astral.sh/uv/getting-started/installation/)
+2. 下载 vLLM、PyTorch、TorchVision、TorchAudio 和 Triton 的五个配套 wheel，以及 RCCL 归档。将下载的文件放在同一目录，其中只放一个要安装的 vLLM 版本。[GitHub Releases](https://github.com/ttdxq/gfx906-vllm/releases)
+3. 在仓库目录运行安装脚本。
 
 ```bash
 bash tools/install-gfx906.sh
 ```
 
-ROCm 路径直接回车采用 `/opt/rocm/core-10.2`。按提示输入四个 wheel 所在的目录，可以放在任意位置。RCCL 归档放在同一目录时会自动找到，也可以在提示时输入归档路径。如果标准位置缺少 gfx906 Tensile 文件，脚本会询问它们所在的目录。
+按提示输入 ROCm 和下载目录。ROCm 路径直接回车使用 `/opt/rocm/core-10.2`。脚本会自动查找同目录的 RCCL 归档，找不到时会询问归档路径。如果标准位置缺少 gfx906 Tensile 文件，脚本会询问它们所在的目录。
 
 安装完成后，在仓库目录使用 `./.venv/bin/vllm-gfx906` 启动。新终端可以直接用这个入口，库路径会自动加载。
 
 <details>
-<summary>高级安装：手动构建与自定义依赖</summary>
+<summary>高级安装 · 从源码构建 vLLM</summary>
 
-即使只用单卡，本文使用的自编 PyTorch 也需要加载兼容的 RCCL。
+需要编译本地修改或使用自定义依赖时，按以下步骤从源码安装。即使只用单卡，本文使用的自编 PyTorch 也需要加载兼容的 RCCL。
 
 ```bash
 sudo apt update
@@ -156,7 +162,7 @@ ASSET_DIR=/path/to/rocm102-packages
 mkdir -p "$RCCL_PREFIX"
 tar -xzf "$ASSET_DIR/rccl-gfx906-2.32.3-rocm10.2.tar.gz" --strip-components=1 -C "$RCCL_PREFIX"
 
-uv pip install -r requirements/rocm.txt "$ASSET_DIR"/*.whl \
+uv pip install -r requirements/rocm.txt "$ASSET_DIR"/torch*.whl "$ASSET_DIR"/triton-*.whl \
   'amdsmi==27.2.0' 'cmake==4.2.3' ninja 'setuptools-scm>=8' wheel jinja2
 PYTORCH_ROCM_ARCH=gfx906 MAX_JOBS="$(nproc)" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
   uv pip install --no-build-isolation --no-deps -e .

@@ -37,14 +37,14 @@ has_gfx906_tensile() {
 }
 
 if [[ "${1:-}" == --help ]]; then
-    printf 'Usage: %s\nInstall vLLM with ROCm 10.2 and the local gfx906 release packages.\n' "$0"
+    printf 'Usage: %s\nInstall the prebuilt vLLM wheel with the local ROCm 10.2 gfx906 release packages.\n' "$0"
     exit 0
 fi
 [[ $# -eq 0 ]] || die "Use --help for usage."
+[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] \
+    || die "The gfx906 wheels require Linux x86_64."
 command -v uv >/dev/null || die "Install uv from https://docs.astral.sh/uv/getting-started/installation/ and try again."
-for tool in cc c++ pkg-config; do
-    command -v "$tool" >/dev/null || die "Missing $tool. On Ubuntu, install build-essential and pkg-config."
-done
+command -v cc >/dev/null || die "A C compiler is required by Triton at runtime. On Ubuntu, install gcc."
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 rocm_dir="$(read_path 'ROCm 10.2 installation directory' /opt/rocm/core-10.2)"
@@ -63,7 +63,7 @@ if ! has_gfx906_tensile "$tensile_dir"; then
     has_gfx906_tensile "$tensile_dir" || die "No readable gfx906 Tensile library files in $tensile_dir."
 fi
 
-wheel_dir="$(read_path 'Directory containing the four gfx906 wheel files')"
+wheel_dir="$(read_path 'Directory containing the vLLM and gfx906 dependency wheels')"
 [[ -d "$wheel_dir" ]] || die "Wheel directory does not exist: $wheel_dir"
 wheel_names=(
     torch-2.15.0+rocm10.2.0.gfx906-cp311-cp311-linux_x86_64.whl
@@ -77,6 +77,16 @@ for name in "${wheel_names[@]}"; do
     [[ -f "$wheel" && -r "$wheel" ]] || die "Missing wheel: $wheel"
     wheels+=("$wheel")
 done
+
+shopt -s nullglob
+vllm_wheels=("$wheel_dir"/vllm-*+*rocm102.gfx906-*-linux_x86_64.whl)
+shopt -u nullglob
+case "${#vllm_wheels[@]}" in
+    0) die "No ROCm 10.2 gfx906 vLLM wheel found in $wheel_dir. Get the wheel from https://github.com/ttdxq/gfx906-vllm/releases." ;;
+    1) vllm_wheel="${vllm_wheels[0]}" ;;
+    *) die "More than one gfx906 vLLM wheel found in $wheel_dir. Keep only the version you want to install in that directory." ;;
+esac
+[[ -f "$vllm_wheel" && -r "$vllm_wheel" ]] || die "Cannot read vLLM wheel: $vllm_wheel"
 
 rccl_archive="$wheel_dir/rccl-gfx906-2.32.3-rocm10.2.tar.gz"
 if [[ ! -f "$rccl_archive" || ! -r "$rccl_archive" ]]; then
@@ -121,12 +131,8 @@ trap 'rm -f -- "$runtime_env"' EXIT
 # shellcheck source=/dev/null
 source "$runtime_env"
 
-uv pip install --python "$venv_dir/bin/python" -r requirements/rocm.txt "${wheels[@]}" \
-    'amdsmi==27.2.0' 'cmake==4.2.3' ninja 'setuptools-scm>=8' wheel jinja2
-build_jobs="${MAX_JOBS:-$(nproc)}"
-PYTORCH_ROCM_ARCH=gfx906 MAX_JOBS="$build_jobs" \
-    CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$build_jobs}" \
-    uv pip install --python "$venv_dir/bin/python" --no-build-isolation --no-deps -e .
+uv pip install --python "$venv_dir/bin/python" "$vllm_wheel" "${wheels[@]}" \
+    'amdsmi==27.2.0'
 
 mv -- "$runtime_env" "$venv_dir/bin/.gfx906-env"
 launcher="$venv_dir/bin/vllm-gfx906"

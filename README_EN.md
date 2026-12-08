@@ -97,7 +97,7 @@ The project now targets **ROCm 10.2** for builds and runtime.
 | GPU | AMD gfx906, including Radeon VII, Radeon Pro VII, Instinct MI50, and MI60 |
 | System | Linux x86_64, tested on Ubuntu 26.04 LTS. Requires a working AMDGPU kernel driver and access to `/dev/kfd` |
 | ROCm | 10.2 with the HIP development toolchain and rocBLAS 5.8 with gfx906 Tensile files |
-| Python | 3.11. The PyTorch and Triton wheels used here are tagged `cp311` |
+| Python | 3.11. The prebuilt vLLM, PyTorch, and Triton wheels are tagged `cp311` |
 | PyTorch | Custom `2.15.0+rocm10.2.0.gfx906` build with TorchVision `0.29.2` and TorchAudio `2.11.1` built for the same stack |
 | Triton | AMD Triton `3.9.0+git0a6e13e6.rocm10.2.0` |
 | AMD SMI | `27.2.0` |
@@ -107,20 +107,26 @@ vLLM built from the current source may be incompatible with older ROCm, PyTorch,
 
 ## Installation
 
-Run this command from the cloned repository. First install [uv](https://docs.astral.sh/uv/getting-started/installation/), the ROCm 10.2 development components, and the system build tools (`build-essential git pkg-config` on Ubuntu). Have the four wheels and the RCCL archive ready. Download them from [GitHub Releases](https://github.com/ttdxq/gfx906-vllm/releases) once published.
+### Install the prebuilt wheel (recommended)
+
+The prebuilt package targets Linux x86_64, Python 3.11, ROCm 10.2, and AMD gfx906. Installation skips the vLLM C++ and HIP build.
+
+1. Install uv, the ROCm 10.2 development components, and a C compiler for Triton at runtime (`gcc` on Ubuntu). [uv installation](https://docs.astral.sh/uv/getting-started/installation/)
+2. Download the matching vLLM, PyTorch, TorchVision, TorchAudio, and Triton wheels and the RCCL archive. Put them in the same directory with one version of the vLLM wheel. [GitHub Releases](https://github.com/ttdxq/gfx906-vllm/releases)
+3. Run the installer from the repository directory.
 
 ```bash
 bash tools/install-gfx906.sh
 ```
 
-Press Enter to use the default ROCm path, `/opt/rocm/core-10.2`. When prompted, enter the directory containing the four wheels. You can store them anywhere. The installer finds the RCCL archive in that directory or asks for its path. If gfx906 Tensile files are missing from the standard location, it asks where they are installed.
+Enter the ROCm and download directories when prompted. Press Enter to use the default ROCm path, `/opt/rocm/core-10.2`. The installer looks for the RCCL archive in the download directory and asks for its path if needed. If gfx906 Tensile files are missing from the standard location, it asks where they are installed.
 
 After installation, use `./.venv/bin/vllm-gfx906` from the repository directory. The launcher sets the library paths when you run it in a new terminal.
 
 <details>
-<summary>Advanced installation: manual build and custom dependencies</summary>
+<summary>Advanced installation (build vLLM from source)</summary>
 
-The custom PyTorch build used here needs a compatible RCCL library even on a single GPU.
+Use these steps to build local changes or use custom dependencies. The custom PyTorch build used here needs a compatible RCCL library even on a single GPU.
 
 ```bash
 sudo apt update
@@ -153,7 +159,7 @@ ASSET_DIR=/path/to/rocm102-packages
 mkdir -p "$RCCL_PREFIX"
 tar -xzf "$ASSET_DIR/rccl-gfx906-2.32.3-rocm10.2.tar.gz" --strip-components=1 -C "$RCCL_PREFIX"
 
-uv pip install -r requirements/rocm.txt "$ASSET_DIR"/*.whl \
+uv pip install -r requirements/rocm.txt "$ASSET_DIR"/torch*.whl "$ASSET_DIR"/triton-*.whl \
   'amdsmi==27.2.0' 'cmake==4.2.3' ninja 'setuptools-scm>=8' wheel jinja2
 PYTORCH_ROCM_ARCH=gfx906 MAX_JOBS="$(nproc)" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
   uv pip install --no-build-isolation --no-deps -e .
