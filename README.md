@@ -311,12 +311,14 @@ print(message.content or "")
 ### 通用建议
 
 - 先用默认配置与 `--max-model-len auto`，查看日志中的上下文、prefill 分块、Graph 和卸载结果。
+- **显存紧张且需要长上下文时，可以启用 INT8 KV 缓存。** 使用 `--kv-cache-dtype int8_per_token_head`，在相同的显存预算下可缓存更多 token。INT8 KV 量化可能造成精度损失，建议用实际业务输入验证输出质量。
 - **专家能留在显存时保留默认 Graph；需要专家卸载时保留自动卸载路径。** 后者不要显式指定 `--cpu-offload-gb`、`--cpu-offload-params`、编译模式或 Graph 参数；纯文本且自动估算发现装不下时，程序会卸载 `experts` 并切到 eager。开启视觉时，改为手动设置卸载量，例如已测 Flash TP2 的 `--cpu-offload-gb 9 --cpu-offload-params experts --enforce-eager`，容量须按显卡调整。只跑文本则可加 `--language-model-only` 恢复自动估算。
 
 ### Qwen4-35B-A3B
 
 - 保留默认 HIP Graph，不加 `--enforce-eager`；MTP 可使用深度 2。
 - 单请求优先 `--max-num-seqs 1`。需要多并发时增大该值，并保留自动 Graph 捕获尺寸。
+- **可将第 3、39 层的 KV 缓存保留为 FP16，以改善解码速度。** 在 FP16 计算配置下，启用 INT8 KV 后追加 `--kv-cache-dtype-skip-layers 3 39`。在 128K 上下文配置下，缓存相同数量的 token 时，混合方案的 **KV 缓存显存占用**比纯 INT8 约高 **16%**。
 
 ### Qwen3.8-27B
 
