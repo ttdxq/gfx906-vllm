@@ -883,6 +883,7 @@ def _qsa_merge_splitk_kernel(
     partial_output_ptr,
     partial_lse_ptr,
     output_ptr,
+    rht_signs_ptr,
     stride_output_row,
     stride_output_head,
     num_rows,
@@ -890,6 +891,7 @@ def _qsa_merge_splitk_kernel(
     NUM_QUERY_HEADS: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
+    INVERSE_RHT: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
     head = tl.program_id(1)
@@ -916,6 +918,17 @@ def _qsa_merge_splitk_kernel(
     )
     merged = tl.sum(partial_output * weights[:, None], axis=0)
     merged = tl.where(denominator > 0, merged / denominator, 0.0)
+    if INVERSE_RHT:
+        # Match the standalone inverse transform's FP16/BF16 input rounding.
+        merged = merged.to(output_ptr.dtype.element_ty).to(tl.float32)
+        signs = tl.load(rht_signs_ptr + dim_offsets)
+        for stage in tl.static_range(HEAD_DIM.bit_length() - 1):
+            step = 1 << stage
+            partner = tl.gather(merged, dim_offsets ^ step, axis=0)
+            merged = tl.where(
+                (dim_offsets & step) == 0, merged + partner, partner - merged
+            )
+        merged = merged * signs / HEAD_DIM
     tl.store(
         output_ptr + row * stride_output_row + head * stride_output_head + dim_offsets,
         merged,
@@ -1772,6 +1785,14 @@ def qsa_sparse_paged_attention(
     # Avoid empty splits when the selection width is smaller than the profile.
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
     num_splits = min(max_useful_splits, target_splits)
+    fuse_inverse_rht = (
+        is_int4 and on_gfx906() and q.shape[0] <= small_profile_limit and num_splits > 1
+    )
+    rht_signs = out
+    if fuse_inverse_rht:
+        from vllm.v1.attention.ops.int4_per_token_head import _get_rht_signs
+
+        rht_signs = _get_rht_signs(head_dim, 0, q.device)
 
     # Split=1 writes output directly and compiles out all workspace accesses.
     if num_splits == 1:
@@ -1854,6 +1875,7 @@ def qsa_sparse_paged_attention(
             partial_output,
             partial_lse,
             out,
+            rht_signs,
             out.stride(0),
             out.stride(1),
             q.shape[0],
@@ -1861,10 +1883,11 @@ def qsa_sparse_paged_attention(
             NUM_QUERY_HEADS=q.shape[1],
             NUM_SPLITS=num_splits,
             BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+            INVERSE_RHT=fuse_inverse_rht,
             num_warps=2,
             num_stages=1,
         )
-    if is_int4:
+    if is_int4 and not fuse_inverse_rht:
         single_rht(out, inverse=True, scale=1.0 / head_dim, out=out)
     return out
 
