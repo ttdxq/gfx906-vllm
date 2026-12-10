@@ -586,6 +586,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
 
     head_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
+    packed_dim_offsets = tl.arange(0, HEAD_DIM // 2)
     column_offsets = tl.arange(0, BLOCK_N)
     first_head = kv_head * GROUP_SIZE
     query = tl.load(
@@ -666,14 +667,32 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             keys = tl.trans(
                 _load_qsa_int8_as_fp16(k_cache_ptr, k_offsets, valid, HEAD_DIM)
             )
+        elif IS_INT4:
+            key_packed = tl.load(
+                k_cache_ptr
+                + safe_page[:, None] * stride_k_block
+                + page_offset[:, None] * stride_k_token
+                + cache_head * stride_k_head
+                + packed_dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0,
+            )
+            value_packed = tl.load(
+                v_cache_ptr
+                + safe_page[:, None] * stride_v_block
+                + page_offset[:, None] * stride_v_token
+                + cache_head * stride_v_head
+                + packed_dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0,
+            )
         else:
-            byte_dims = dim_offsets // 2 if IS_INT4 else dim_offsets
             keys = tl.load(
                 k_cache_ptr
                 + safe_page[None, :] * stride_k_block
                 + page_offset[None, :] * stride_k_token
                 + cache_head * stride_k_head
-                + byte_dims[:, None],
+                + dim_offsets[:, None],
                 mask=valid[None, :],
                 other=0.0,
             )
@@ -682,7 +701,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 + safe_page[:, None] * stride_v_block
                 + page_offset[:, None] * stride_v_token
                 + cache_head * stride_v_head
-                + byte_dims[None, :],
+                + dim_offsets[None, :],
                 mask=valid[:, None],
                 other=0.0,
             )
@@ -720,23 +739,30 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 other=0.0,
             )
             if IS_INT4:
-                shift = (dim_offsets % 2) * 4
                 k_meta = k_scales.to(tl.int32, bitcast=True)
                 v_meta = v_scales.to(tl.int32, bitcast=True)
-                keys = ((keys >> shift[:, None]) & 15).to(tl.int32) - (
-                    k_meta[None, :] & 15
+                key_codes = tl.interleave(key_packed & 15, key_packed >> 4).to(
+                    tl.int32
                 )
-                values = ((values >> shift[None, :]) & 15).to(tl.int32) - (
-                    v_meta[:, None] & 15
+                value_codes = tl.interleave(
+                    value_packed & 15, value_packed >> 4
+                ).to(tl.int32)
+                keys = tl.trans(
+                    (key_codes - (k_meta[:, None] & 15)).to(query.dtype)
                 )
+                values = value_codes - (v_meta[:, None] & 15)
                 k_scales = (k_meta & -16).to(tl.float32, bitcast=True)
                 v_scales = (v_meta & -16).to(tl.float32, bitcast=True)
-            keys = keys.to(query.dtype)
+                values = (
+                    values.to(tl.float32) * v_scales[:, None]
+                ).to(query.dtype)
+            else:
+                keys = keys.to(query.dtype)
             if PACKED_INT8:
                 values = _load_qsa_int8_as_fp16(
                     v_cache_ptr, v_offsets, valid, HEAD_DIM, v_scales
                 )
-            else:
+            elif not IS_INT4:
                 values = (values.to(tl.float32) * v_scales[:, None]).to(query.dtype)
         if CACHE_WORD_OFFSETS:
             # Keep the packed K tile on the left of the dot on gfx906.
@@ -1626,6 +1652,17 @@ def qsa_sparse_paged_attention(
     ):
         # The wide single-split dot spills registers on gfx906.
         block_n = 16
+    if (
+        on_gfx906()
+        and is_int4
+        and q.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and base_programs >= 32
+    ):
+        # INT4 dequantization raises register pressure; 16-column tiles avoid
+        # spills in the wide gfx906 attention kernel.
+        block_n, partial_warps = 16, 2
     if (
         on_gfx906()
         and q.dtype == torch.float16
