@@ -1584,7 +1584,7 @@ def qsa_sparse_paged_attention(
     if is_int4:
         from vllm.v1.attention.ops.int4_per_token_head import single_rht
 
-        q = single_rht(q.float()).to(q.dtype)
+        q = single_rht(q)
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
     base_programs = q.shape[0] * k_cache.shape[2]
@@ -1816,7 +1816,7 @@ def qsa_sparse_paged_attention(
             num_stages=1,
         )
     if is_int4:
-        out.copy_(single_rht(out.float(), inverse=True) / head_dim)
+        single_rht(out, inverse=True, scale=1.0 / head_dim, out=out)
     return out
 
 

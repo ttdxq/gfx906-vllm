@@ -1503,6 +1503,25 @@ def test_qsa_int4_sparse_matches_packed_reference(rows: int) -> None:
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize("shape", [(1, 16, 256), (3, 16, 256)])
+def test_qsa_int4_rht_half_input_and_inplace_inverse(shape: tuple[int, ...]) -> None:
+    from vllm.v1.attention.ops.int4_per_token_head import single_rht
+
+    source = torch.randn(*shape, device="cuda", dtype=torch.float16)
+    expected = single_rht(source.float()).to(source.dtype)
+    actual = single_rht(source)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    actual = actual.clone()
+    result = single_rht(actual, inverse=True, scale=1 / shape[-1], out=actual)
+    expected = (
+        single_rht(expected.float(), inverse=True).div(shape[-1]).to(actual.dtype)
+    )
+    assert result.data_ptr() == actual.data_ptr()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@requires_qsa_kernels
 @pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3"])
 def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
     """QSA accepts FP8 KV cache dtypes without probing FlashAttention."""

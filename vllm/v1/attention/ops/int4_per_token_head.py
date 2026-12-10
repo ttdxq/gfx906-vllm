@@ -889,8 +889,8 @@ def reshape_and_cache_int4(
     v_scale_cache: torch.Tensor,
 ) -> None:
     """Pre-rotate (RHT), pack to INT4 and write into the paged cache."""
-    key = single_rht(key.float()).to(key.dtype)
-    value = single_rht(value.float()).to(value.dtype)
+    key = single_rht(key)
+    value = single_rht(value)
     _run_reshape_kernel(
         _reshape_cache_int4_kernel,
         key=key,
@@ -939,8 +939,7 @@ def unified_attention_int4(
     `softmax_scale` is divided by `b` and the inverse RHT divides the output
     by `b` as well.
     """
-    q_orig_dtype = q.dtype
-    q = single_rht(q.float()).to(q_orig_dtype)
+    q = single_rht(q)
     rht_norm = largest_power_of_2_divisor(q.shape[2])
     softmax_scale = softmax_scale / rht_norm
 
@@ -972,8 +971,7 @@ def unified_attention_int4(
         packing_factor=_INT4_PACKING_FACTOR,
     )
 
-    out_f = single_rht(out.float(), inverse=True) / rht_norm
-    out.copy_(out_f.to(q_orig_dtype))
+    single_rht(out, inverse=True, scale=1.0 / rht_norm, out=out)
 
 
 # ----------------------------------------------------------------------
@@ -1184,13 +1182,18 @@ def _rht_rows_kernel(
     Out,
     stride_row,
     stride_head,
+    stride_out_row,
+    stride_out_head,
     HEADS: tl.constexpr,
     D: tl.constexpr,
     INVERSE: tl.constexpr,
+    SCALE: tl.constexpr,
 ):
     row = tl.program_id(0)
     dims = tl.arange(0, D)
-    x = tl.load(X + (row // HEADS) * stride_row + (row % HEADS) * stride_head + dims)
+    x = tl.load(
+        X + (row // HEADS) * stride_row + (row % HEADS) * stride_head + dims
+    ).to(tl.float32)
     signs = tl.load(Signs + dims)
     if not INVERSE:
         x *= signs
@@ -1200,14 +1203,26 @@ def _rht_rows_kernel(
         x = tl.where((dims & step) == 0, x + partner, partner - x)
     if INVERSE:
         x *= signs
-    tl.store(Out + row * D + dims, x)
+    if SCALE != 1.0:
+        x *= SCALE
+    tl.store(
+        Out + (row // HEADS) * stride_out_row + (row % HEADS) * stride_out_head + dims,
+        x,
+    )
 
 
-def single_rht(x: torch.Tensor, inverse: bool = False) -> torch.Tensor:
+def single_rht(
+    x: torch.Tensor,
+    inverse: bool = False,
+    *,
+    scale: float = 1.0,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Single Randomized Hadamard Transform: H × D₁ × x.
 
     Used by INT4 per-token-head quantization to gaussianize data
-    before asymmetric quantization.
+    before asymmetric quantization. Accumulates in FP32 and rounds once to
+    the input dtype after scaling. `out` may alias `x`.
     """
     d = x.shape[-1]
     block = largest_power_of_2_divisor(d)
@@ -1217,15 +1232,19 @@ def single_rht(x: torch.Tensor, inverse: bool = False) -> torch.Tensor:
         # largest power-of-two divisor of d.  That keeps H @ H.T = b * I
         # without padding the row, hence the norm is sqrt(b), not sqrt(d).
         lead = x.shape[:-1]
-        return single_rht(x.reshape(*lead, d // block, block), inverse).reshape(
-            *lead, d
-        )
+        transformed = single_rht(
+            x.reshape(*lead, d // block, block), inverse, scale=scale
+        ).reshape(*lead, d)
+        if out is not None:
+            out.copy_(transformed)
+            return out
+        return transformed
     d1 = _get_rht_signs(d, 0, x.device)
     if (
         current_platform.is_rocm()
         and x.is_cuda
         and x.ndim == 3
-        and x.dtype == torch.float32
+        and x.dtype in (torch.float16, torch.float32)
         and x.stride(-1) == 1
         and d == 256
         and x.numel()
@@ -1233,20 +1252,36 @@ def single_rht(x: torch.Tensor, inverse: bool = False) -> torch.Tensor:
         from vllm.platforms.rocm import on_gfx906
 
         if on_gfx906():
-            out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+            if out is None:
+                out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+            else:
+                assert out.shape == x.shape and out.dtype == x.dtype
+                assert out.device == x.device and out.stride(-1) == 1
             _rht_rows_kernel[(x.shape[0] * x.shape[1],)](
                 x,
                 d1,
                 out,
                 x.stride(0),
                 x.stride(1),
+                out.stride(0),
+                out.stride(1),
                 x.shape[1],
                 d,
                 inverse,
+                scale,
                 num_warps=1,
             )
             return out
+    if out is not None:
+        assert out.shape == x.shape and out.dtype == x.dtype and out.device == x.device
+    x_float = x.float()
     if inverse:
-        return fast_hadamard_transform(x) * d1
+        transformed = fast_hadamard_transform(x_float) * d1
     else:
-        return fast_hadamard_transform(x * d1)
+        transformed = fast_hadamard_transform(x_float * d1)
+    if scale != 1.0:
+        transformed = transformed * scale
+    if out is not None:
+        out.copy_(transformed)
+        return out
+    return transformed.to(x.dtype)
