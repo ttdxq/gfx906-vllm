@@ -1644,6 +1644,16 @@ def qsa_sparse_paged_attention(
             target_splits = 4
         else:
             target_splits = 1
+    gfx906_int4_small_decode = (
+        on_gfx906()
+        and is_int4
+        and q.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and base_programs <= small_profile_limit
+    )
+    if gfx906_int4_small_decode:
+        partial_warps = 2
     # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
     # stage keeps the wide TP4 tile within that shared-memory budget.
     partial_stages = 1 if current_platform.is_rocm() else 2
@@ -1717,6 +1727,8 @@ def qsa_sparse_paged_attention(
     if use_word_offsets or (packed_int8 and group_size == 8 and base_programs < 32):
         # Interleave packed loads and FP16 conversion even when small decode
         # grids resolve the cache addresses inside the attention kernel.
+        launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
+    if gfx906_int4_small_decode:
         launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
 
     num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
