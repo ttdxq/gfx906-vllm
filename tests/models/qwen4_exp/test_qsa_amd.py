@@ -1448,7 +1448,7 @@ def test_qsa_int4_sparse_matches_packed_reference(rows: int) -> None:
     q = torch.randn(rows, 16, d, device="cuda", dtype=torch.float16)
     table = torch.tensor([[2, 0], [0, 1]], device="cuda", dtype=torch.int32)
     req = torch.arange(rows, device="cuda", dtype=torch.int32) % 2
-    indices = torch.randint(-1, 80, (rows, 65), device="cuda", dtype=torch.int32)
+    indices = torch.randint(-1, 80, (rows, 515), device="cuda", dtype=torch.int32)
     if rows > 1:
         indices[-1].fill_(-1)
     pos = torch.full_like(req, 60)
