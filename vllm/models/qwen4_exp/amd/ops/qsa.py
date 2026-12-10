@@ -538,6 +538,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     partial_output_ptr,
     partial_lse_ptr,
     output_ptr,
+    rht_signs_ptr,
     stride_q_row,
     stride_q_head,
     stride_k_block,
@@ -572,6 +573,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     IS_FP8: tl.constexpr,
     IS_INT8: tl.constexpr,
     IS_INT4: tl.constexpr = False,
+    FUSE_QUERY_RHT: tl.constexpr = False,
     query_positions_ptr=None,
     PACKED_INT8: tl.constexpr = False,
     CACHE_WORD_OFFSETS: tl.constexpr = False,
@@ -597,6 +599,22 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         mask=head_offsets[:, None] < GROUP_SIZE,
         other=0.0,
     )
+    if FUSE_QUERY_RHT:
+        query = query.to(tl.float32)
+        signs = tl.load(rht_signs_ptr + dim_offsets)
+        query *= signs[None, :]
+        for stage in tl.static_range(HEAD_DIM.bit_length() - 1):
+            rht_step = 1 << stage
+            query_partners = tl.broadcast_to(
+                (dim_offsets ^ rht_step)[None, :], (BLOCK_M, HEAD_DIM)
+            )
+            partner = tl.gather(query, query_partners, axis=1)
+            query = tl.where(
+                (dim_offsets[None, :] & rht_step) == 0,
+                query + partner,
+                partner - query,
+            )
+        query = query.to(q_ptr.dtype.element_ty)
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -1620,11 +1638,25 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
+    group_size = q.shape[1] // k_cache.shape[2]
+    fuse_query_rht = (
+        is_int4
+        and on_gfx906()
+        and q.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and q.shape[0] <= 8
+    )
+    rht_signs = None
     if is_int4:
         from vllm.v1.attention.ops.int4_per_token_head import single_rht
 
-        q = single_rht(q)
-    group_size = q.shape[1] // k_cache.shape[2]
+        if fuse_query_rht:
+            from vllm.v1.attention.ops.int4_per_token_head import _get_rht_signs
+
+            rht_signs = _get_rht_signs(head_dim, 0, q.device)
+        else:
+            q = single_rht(q)
     block_m = triton.next_power_of_2(group_size)
     base_programs = q.shape[0] * k_cache.shape[2]
     cdna_version = get_cdna_version()
@@ -1810,8 +1842,7 @@ def qsa_sparse_paged_attention(
     fuse_inverse_rht = (
         is_int4 and on_gfx906() and q.shape[0] <= small_profile_limit and num_splits > 1
     )
-    rht_signs = out
-    if fuse_inverse_rht:
+    if fuse_inverse_rht and rht_signs is None:
         from vllm.v1.attention.ops.int4_per_token_head import _get_rht_signs
 
         rht_signs = _get_rht_signs(head_dim, 0, q.device)
@@ -1852,6 +1883,7 @@ def qsa_sparse_paged_attention(
         partial_output,
         partial_lse,
         out,
+        rht_signs if rht_signs is not None else out,
         q.stride(0),
         q.stride(1),
         k_cache.stride(0),
@@ -1882,6 +1914,7 @@ def qsa_sparse_paged_attention(
         IS_FP8=is_fp8,
         IS_INT8=is_int8,
         IS_INT4=is_int4,
+        FUSE_QUERY_RHT=fuse_query_rht,
         query_positions_ptr=query_positions,
         PACKED_INT8=packed_int8,
         CACHE_WORD_OFFSETS=use_word_offsets,
