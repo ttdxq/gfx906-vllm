@@ -1781,8 +1781,8 @@ def qsa_sparse_paged_attention(
         and q.dtype == torch.float16
         and head_dim == 256
         and group_size == 8
-        and base_programs >= 32
-        and logical_indices.shape[1] > 512
+        and base_programs >= 2
+        and logical_indices.shape[1] > 1024
         and logical_indices.numel()
         <= _CACHE_WORD_OFFSETS_MAX_BYTES // torch.int32.itemsize
         and k_cache.data_ptr() % 4 == 0
