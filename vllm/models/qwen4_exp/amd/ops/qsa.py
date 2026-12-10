@@ -668,21 +668,27 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 _load_qsa_int8_as_fp16(k_cache_ptr, k_offsets, valid, HEAD_DIM)
             )
         elif IS_INT4:
+            if CACHE_WORD_OFFSETS:
+                key_base = k_offsets
+                value_base = v_offsets
+            else:
+                key_base = (
+                    safe_page * stride_k_block
+                    + page_offset * stride_k_token
+                    + cache_head * stride_k_head
+                )
+                value_base = (
+                    safe_page * stride_v_block
+                    + page_offset * stride_v_token
+                    + cache_head * stride_v_head
+                )
             key_packed = tl.load(
-                k_cache_ptr
-                + safe_page[:, None] * stride_k_block
-                + page_offset[:, None] * stride_k_token
-                + cache_head * stride_k_head
-                + packed_dim_offsets[None, :],
+                k_cache_ptr + key_base[:, None] + packed_dim_offsets[None, :],
                 mask=valid[:, None],
                 other=0,
             )
             value_packed = tl.load(
-                v_cache_ptr
-                + safe_page[:, None] * stride_v_block
-                + page_offset[:, None] * stride_v_token
-                + cache_head * stride_v_head
-                + packed_dim_offsets[None, :],
+                v_cache_ptr + value_base[:, None] + packed_dim_offsets[None, :],
                 mask=valid[:, None],
                 other=0,
             )
@@ -741,21 +747,15 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             if IS_INT4:
                 k_meta = k_scales.to(tl.int32, bitcast=True)
                 v_meta = v_scales.to(tl.int32, bitcast=True)
-                key_codes = tl.interleave(key_packed & 15, key_packed >> 4).to(
+                key_codes = tl.interleave(key_packed & 15, key_packed >> 4).to(tl.int32)
+                value_codes = tl.interleave(value_packed & 15, value_packed >> 4).to(
                     tl.int32
                 )
-                value_codes = tl.interleave(
-                    value_packed & 15, value_packed >> 4
-                ).to(tl.int32)
-                keys = tl.trans(
-                    (key_codes - (k_meta[:, None] & 15)).to(query.dtype)
-                )
+                keys = tl.trans((key_codes - (k_meta[:, None] & 15)).to(query.dtype))
                 values = value_codes - (v_meta[:, None] & 15)
                 k_scales = (k_meta & -16).to(tl.float32, bitcast=True)
                 v_scales = (v_meta & -16).to(tl.float32, bitcast=True)
-                values = (
-                    values.to(tl.float32) * v_scales[:, None]
-                ).to(query.dtype)
+                values = (values.to(tl.float32) * v_scales[:, None]).to(query.dtype)
             else:
                 keys = keys.to(query.dtype)
             if PACKED_INT8:
@@ -1728,7 +1728,29 @@ def qsa_sparse_paged_attention(
     # token strides match in 32-bit words. Handle each head's stride separately.
     words_per_page = k_cache.stride(0) // 4
     words_per_token = k_cache.stride(1) // 4
-    use_word_offsets = (
+    int4_word_offsets = (
+        on_gfx906()
+        and is_int4
+        and q.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and base_programs >= 32
+        and logical_indices.shape[1] > 512
+        and logical_indices.numel()
+        <= _CACHE_WORD_OFFSETS_MAX_BYTES // torch.int32.itemsize
+        and k_cache.data_ptr() % 4 == 0
+        and v_cache.data_ptr() % 4 == 0
+        and k_cache.stride()[:2] == v_cache.stride()[:2]
+        and all(stride % 4 == 0 for stride in k_cache.stride()[:2])
+        and all(stride % 4 == 0 for stride in v_cache.stride()[:2])
+        and (words_per_page, words_per_token)
+        == k_scale_strides[:2]
+        == v_scale_strides[:2]
+        and (k_cache.shape[0] - 1) * words_per_page
+        + (k_cache.shape[1] - 1) * words_per_token
+        < 2**31
+    )
+    use_word_offsets = int4_word_offsets or (
         packed_int8
         and (base_programs > 512 or (group_size == 8 and base_programs >= 32))
         and logical_indices.shape[1] > 512
