@@ -1177,6 +1177,32 @@ def init_rht_signs(head_size: int, device: torch.device) -> None:
     _get_rht_signs(largest_power_of_2_divisor(head_size), 0, device)
 
 
+@triton.jit
+def _rht_rows_kernel(
+    X,
+    Signs,
+    Out,
+    stride_row,
+    stride_head,
+    HEADS: tl.constexpr,
+    D: tl.constexpr,
+    INVERSE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    dims = tl.arange(0, D)
+    x = tl.load(X + (row // HEADS) * stride_row + (row % HEADS) * stride_head + dims)
+    signs = tl.load(Signs + dims)
+    if not INVERSE:
+        x *= signs
+    for stage in tl.static_range(D.bit_length() - 1):
+        step = 1 << stage
+        partner = tl.gather(x, dims ^ step, axis=0)
+        x = tl.where((dims & step) == 0, x + partner, partner - x)
+    if INVERSE:
+        x *= signs
+    tl.store(Out + row * D + dims, x)
+
+
 def single_rht(x: torch.Tensor, inverse: bool = False) -> torch.Tensor:
     """Single Randomized Hadamard Transform: H × D₁ × x.
 
@@ -1195,6 +1221,31 @@ def single_rht(x: torch.Tensor, inverse: bool = False) -> torch.Tensor:
             *lead, d
         )
     d1 = _get_rht_signs(d, 0, x.device)
+    if (
+        current_platform.is_rocm()
+        and x.is_cuda
+        and x.ndim == 3
+        and x.dtype == torch.float32
+        and x.stride(-1) == 1
+        and d == 256
+        and x.numel()
+    ):
+        from vllm.platforms.rocm import on_gfx906
+
+        if on_gfx906():
+            out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+            _rht_rows_kernel[(x.shape[0] * x.shape[1],)](
+                x,
+                d1,
+                out,
+                x.stride(0),
+                x.stride(1),
+                x.shape[1],
+                d,
+                inverse,
+                num_warps=1,
+            )
+            return out
     if inverse:
         return fast_hadamard_transform(x) * d1
     else:
