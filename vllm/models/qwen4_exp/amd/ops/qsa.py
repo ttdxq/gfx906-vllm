@@ -615,6 +615,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 partner - query,
             )
         query = query.to(q_ptr.dtype.element_ty)
+    if IS_INT4:
+        query_sum = tl.sum(query.to(tl.float32), axis=1)
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -769,11 +771,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 value_codes = tl.interleave(value_packed & 15, value_packed >> 4).to(
                     tl.int32
                 )
-                keys = tl.trans((key_codes - (k_meta[:, None] & 15)).to(query.dtype))
-                values = value_codes - (v_meta[:, None] & 15)
+                k_zero = k_meta & 15
+                v_zero = v_meta & 15
+                keys = tl.trans(key_codes.to(query.dtype))
+                values = value_codes.to(query.dtype)
                 k_scales = (k_meta & -16).to(tl.float32, bitcast=True)
                 v_scales = (v_meta & -16).to(tl.float32, bitcast=True)
-                values = (values.to(tl.float32) * v_scales[:, None]).to(query.dtype)
             else:
                 keys = keys.to(query.dtype)
             if PACKED_INT8:
@@ -788,6 +791,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         else:
             scores = tl.dot(query, keys)
         if IS_INT4:
+            scores -= query_sum[:, None] * k_zero[None, :]
             # The unnormalized forward Hadamard on Q and K multiplies QK by D.
             scores *= k_scales[None, :] / HEAD_DIM
         elif IS_INT8:
@@ -800,18 +804,29 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         probabilities = tl.where(
             valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
         )
+        if IS_INT4:
+            value_probabilities = (probabilities * v_scales[None, :]).to(query.dtype)
+            value_zero_correction = tl.sum(
+                value_probabilities.to(tl.float32) * v_zero[None, :], axis=1
+            )
+        else:
+            value_probabilities = probabilities
         if TRANSPOSE_PV:
             accumulator = tl.dot(
                 tl.trans(values),
-                tl.trans(probabilities.to(values.dtype)),
+                tl.trans(value_probabilities.to(values.dtype)),
                 acc=accumulator * alpha[None, :],
             )
+            if IS_INT4:
+                accumulator -= value_zero_correction[None, :]
         else:
             accumulator = tl.dot(
-                probabilities.to(values.dtype),
+                value_probabilities.to(values.dtype),
                 values,
                 acc=accumulator * alpha[:, None],
             )
+            if IS_INT4:
+                accumulator -= value_zero_correction[:, None]
         if CACHE_WORD_OFFSETS:
             # Preserve the original FP32 sum after changing the dot layout.
             tl.static_assert(BLOCK_N == 16 or BLOCK_N == 64)
