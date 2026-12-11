@@ -357,6 +357,18 @@ def test_qwen4_exp_gguf_vision_config_and_patch_layout(qwen4_exp_vision_gguf):
     assert gguf_adapters.get_mmproj_file(text_config) is None
     assert text_config.hf_text_config.to_dict() == config.hf_text_config.to_dict()
 
+    # Automatic expert placement must budget the companion encoder weights.
+    text_bytes = 6 * 32 * np.dtype(np.float32).itemsize
+    vision_bytes = 2 * patch.nbytes + 256 * 16 * np.dtype(np.float32).itemsize
+    assert gguf_loader._gguf_placement_bytes(config, host_ple=True) == (
+        0,
+        text_bytes + vision_bytes,
+    )
+    assert gguf_loader._gguf_placement_bytes(text_config, host_ple=True) == (
+        0,
+        text_bytes,
+    )
+
 
 def test_qwen4_exp_gguf_processor_preserves_patch_tokens_and_normalization(
     qwen4_exp_vision_gguf,
