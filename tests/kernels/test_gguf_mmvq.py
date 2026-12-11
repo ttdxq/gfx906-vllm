@@ -295,6 +295,53 @@ def test_native_gguf_moe_decode_preserves_expert_order_and_graph(
             torch.testing.assert_close(observed, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("q1", [18, 23])  # IQ3_XXS and IQ4_XS
+@pytest.mark.parametrize("indirect", [False, True])
+@torch.inference_mode()
+def test_gguf_moe_paired_decode_replays_updated_routes(q1, indirect):
+    """Shared gate/up weights must preserve each route across graph replays."""
+    torch.manual_seed(781)
+    hidden, intermediate, experts = 2560, 256, 5
+    w1 = _packed_moe_test_weights(q1, experts, 2 * intermediate, hidden)
+    w2 = _packed_moe_test_weights(6, experts, hidden, intermediate)
+    x = torch.randn(3, hidden, device="cuda", dtype=torch.float16) * 0.001
+    ids = torch.tensor(
+        [[1, 1, 2], [2, -1, 3], [1, 4, 3]], device="cuda", dtype=torch.int32
+    )
+    weights = torch.softmax(torch.randn(3, 3, device="cuda"), dim=-1)
+    pointers = (
+        tuple(
+            torch.arange(experts, device="cuda") * w.stride(0) + w.data_ptr()
+            for w in (w1, w2)
+        )
+        if indirect
+        else (None, None)
+    )
+
+    def decode(group_by_expert):
+        return torch.ops._C.ggml_moe_decode_silu(
+            x, w1, w2, ids, weights, q1, 6, *pointers, group_by_expert
+        )
+
+    expected = decode(False)
+    assert torch.isfinite(expected).all()
+    torch.testing.assert_close(decode(True), expected, rtol=0, atol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = decode(True)
+    graph.replay()
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    ids.copy_(
+        torch.tensor(
+            [[-1, 0, 4], [3, 0, 4], [0, -1, 4]], device="cuda", dtype=torch.int32
+        )
+    )
+    x.mul_(-0.5)
+    expected = decode(False)
+    graph.replay()
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("qtype", [12, 21])  # Q4_K and IQ3_S
 @torch.inference_mode()
 def test_gguf_moe_vec_zeros_padding_on_graph_replay(monkeypatch, qtype):

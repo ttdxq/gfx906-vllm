@@ -915,7 +915,16 @@ if hasattr(torch.ops._C, "ggml_mul_mat_vec_a8"):
 
         @register_fake("_C::ggml_moe_decode_silu")
         def _ggml_moe_decode_silu_fake(
-            X, W1, W2, ids, weights, w1_type, w2_type, pointers1, pointers2
+            X,
+            W1,
+            W2,
+            ids,
+            weights,
+            w1_type,
+            w2_type,
+            pointers1,
+            pointers2,
+            group_by_expert=False,
         ):
             return torch.empty_like(X)
 

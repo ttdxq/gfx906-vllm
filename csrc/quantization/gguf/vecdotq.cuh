@@ -2355,31 +2355,46 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
 #endif
 }
 
-static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+template <int N>
+static __device__ __forceinline__ void vec_dot_iq3_xxs_q8_1_rows(
+    const block_iq3_xxs* weight, const block_q8_1* const (&y)[N], int iqs,
+    float (&result)[N]) {
 #if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM
-    const block_iq3_xxs * bq2 = (const block_iq3_xxs *) vbq;
-
-    const int ib32 = iqs;
-    const uint8_t  * q3 = bq2->qs + 8*ib32;
-    const uint16_t * gas = (const uint16_t *)(bq2->qs + QK_K/4) + 2*ib32;
-    const int8_t   * q8 = bq8_1[ib32].qs;
-    uint32_t aux32 = gas[0] | (gas[1] << 16);
-    int sumi = 0;
+    const uint8_t* q3 = weight->qs + 8 * iqs;
+    const uint16_t* gas =
+        reinterpret_cast<const uint16_t*>(weight->qs + QK_K / 4) + 2 * iqs;
+    uint32_t signs_scale = gas[0] | (static_cast<uint32_t>(gas[1]) << 16);
+    int sums[N] = {};
     for (int l = 0; l < 4; ++l) {
-        const uint32_t * grid1 = iq3xxs_grid + q3[2*l+0];
-        const uint32_t * grid2 = iq3xxs_grid + q3[2*l+1];
-        const uint32_t * signs = (const uint32_t *)(ksigns64 + (aux32 & 127));
-        const int grid_l = __vsub4(grid1[0] ^ signs[0], signs[0]);
-        const int grid_h = __vsub4(grid2[0] ^ signs[1], signs[1]);
-        sumi = __dp4a(grid_l, *((int *)q8+0), sumi);
-        sumi = __dp4a(grid_h, *((int *)q8+1), sumi);
-        q8 += 8;
-        aux32 >>= 7;
+        const uint32_t* signs =
+            reinterpret_cast<const uint32_t*>(ksigns64 + (signs_scale & 127));
+        const int grid_l = __vsub4(iq3xxs_grid[q3[2 * l]] ^ signs[0], signs[0]);
+        const int grid_h =
+            __vsub4(iq3xxs_grid[q3[2 * l + 1]] ^ signs[1], signs[1]);
+#pragma unroll
+        for (int r = 0; r < N; ++r) {
+            const int* q8 = reinterpret_cast<const int*>(y[r][iqs].qs) + 2 * l;
+            sums[r] = __dp4a(grid_l, q8[0], sums[r]);
+            sums[r] = __dp4a(grid_h, q8[1], sums[r]);
+        }
+        signs_scale >>= 7;
     }
-    const float d = __half2float(bq2->d) * (0.5f + aux32) * __low2float(bq8_1[ib32].ds) * 0.5f;
-    return d * sumi;
+    const float scale = __half2float(weight->d) * (0.5f + signs_scale);
+#pragma unroll
+    for (int r = 0; r < N; ++r) {
+        const float d = scale * __low2float(y[r][iqs].ds) * 0.5f;
+        result[r] = d * sums[r];
+    }
 #endif
+}
+
+static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+    const int& iqs) {
+    float result[1];
+    vec_dot_iq3_xxs_q8_1_rows(
+        static_cast<const block_iq3_xxs*>(vbq), {bq8_1}, iqs, result);
+    return result[0];
 }
 
 static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
@@ -3089,28 +3104,40 @@ template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinlin
 
 #define VDR_IQ4_XS_Q8_1_MMVQ 4
 
-static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+template <int N>
+static __device__ __forceinline__ void vec_dot_iq4_xs_q8_1_rows(
+    const block_iq4_xs* weight, const block_q8_1* const (&y)[N], int iqs,
+    float (&result)[N]) {
 #if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM
-    const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq;
-    const uint8_t * values = (const uint8_t *)kvalues_iq4nl;
-
-    int sumi = 0;
+    const uint8_t* values = reinterpret_cast<const uint8_t*>(kvalues_iq4nl);
+    int sums[N] = {};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const uint32_t aux_q4 = get_int_b4(bq4->qs, iqs + j);
+        const uint32_t aux_q4 = get_int_b4(weight->qs, iqs + j);
         int v1, v2;
         get_int_from_iq4nl_table_16(aux_q4, values, v1, v2);
-
-        const int u0 = get_int_b4(bq8_1[iqs/4].qs, j + 0);
-        const int u1 = get_int_b4(bq8_1[iqs/4].qs, j + 4);
-
-        sumi = __dp4a(v1, u0, sumi);
-        sumi = __dp4a(v2, u1, sumi);
+#pragma unroll
+        for (int r = 0; r < N; ++r) {
+            const auto& activation = y[r][iqs / 4];
+            sums[r] = __dp4a(v1, get_int_b4(activation.qs, j), sums[r]);
+            sums[r] = __dp4a(v2, get_int_b4(activation.qs, j + 4), sums[r]);
+        }
     }
-
-    const int ls = ((bq4->scales_l[iqs/8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs/2)) & 0x03) << 4);
-    const float d = __half2float(bq4->d) * (ls - 32) * __low2float(bq8_1[iqs/4].ds);
-    return d * sumi;
+    const int ls = ((weight->scales_l[iqs / 8] >> (iqs & 4)) & 15) |
+                   (((weight->scales_h >> (iqs / 2)) & 3) << 4);
+    const float scale = __half2float(weight->d) * (ls - 32);
+#pragma unroll
+    for (int r = 0; r < N; ++r) {
+        result[r] = scale * __low2float(y[r][iqs / 4].ds) * sums[r];
+    }
 #endif
+}
+
+static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+    const int& iqs) {
+    float result[1];
+    vec_dot_iq4_xs_q8_1_rows(
+        static_cast<const block_iq4_xs*>(vbq), {bq8_1}, iqs, result);
+    return result[0];
 }
