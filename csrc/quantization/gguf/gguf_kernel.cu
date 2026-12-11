@@ -3882,11 +3882,42 @@ void ggml_moe_a8_vec_silu_q8_weighted_sum_out(
                                    w2_row, tokens, w1_row / 2);
 }
 
+#ifdef USE_ROCM
+template <bool Indirect>
+static void launch_moe_pair_up(const void* weight, const torch::Tensor& quant,
+                               const torch::Tensor& ids, torch::Tensor& output,
+                               int type, int cols, cudaStream_t stream) {
+  const int rows = output.size(1), topk = ids.size(1), blocks = cols / QK_K;
+  auto partners = torch::empty_like(ids);
+  plan_moe_vec_pairs<<<1, 64, 0, stream>>>(
+      ids.data_ptr<int>(), partners.data_ptr<int>(), ids.numel());
+  const dim3 block(64, GGML_CUDA_MMV_Y);
+  const dim3 grid((rows + block.y - 1) / block.y, 1, ids.numel());
+  auto* out = reinterpret_cast<half*>(output.data_ptr());
+  auto* activations = quant.data_ptr<int>();
+  auto* routes = ids.data_ptr<int>();
+  auto* pairs = partners.data_ptr<int>();
+  const int stride = quant.stride(0);
+  if (type == 18) {
+    moe_vec_pair_up<block_iq3_xxs, half, Indirect, QI3_XXS, 1,
+                    vec_dot_iq3_xxs_q8_1_rows<2>, vec_dot_iq3_xxs_q8_1>
+        <<<grid, block, 0, stream>>>(weight, activations, out, routes, pairs,
+                                     topk, rows, blocks, stride);
+  } else {
+    constexpr int vdr = VDR_IQ4_XS_Q8_1_MMVQ;
+    moe_vec_pair_up<block_iq4_xs, half, Indirect, QI4_XS / vdr, vdr,
+                    vec_dot_iq4_xs_q8_1_rows<2>, vec_dot_iq4_xs_q8_1>
+        <<<grid, block, 0, stream>>>(weight, activations, out, routes, pairs,
+                                     topk, rows, blocks, stride);
+  }
+}
+#endif
+
 torch::Tensor ggml_moe_decode_silu(
     torch::Tensor X, torch::Tensor W1, torch::Tensor W2,
     torch::Tensor topk_ids, torch::Tensor topk_weights, int64_t w1_type,
     int64_t w2_type, std::optional<torch::Tensor> pointers1,
-    std::optional<torch::Tensor> pointers2) {
+    std::optional<torch::Tensor> pointers2, bool group_by_expert) {
   TORCH_CHECK(X.is_cuda() && X.dim() == 2 && X.is_contiguous() &&
                   X.size(0) > 0 && X.size(0) <= 4,
               "GGUF native decode requires contiguous [1..4, hidden] input");
@@ -3908,12 +3939,37 @@ torch::Tensor ggml_moe_decode_silu(
   const at::cuda::OptionalCUDAGuard guard(device_of(X));
   const auto tokens = X.size(0), topk = topk_ids.size(1);
   auto quant_x = ggml_quantize_row_q8_1(X);
-  auto up = pointers1.has_value()
+  torch::Tensor up;
+#ifdef USE_ROCM
+  const char* grouped = std::getenv("VLLM_GGUF_MOE_GROUPED_DECODE");
+  if ((group_by_expert || (grouped != nullptr && grouped[0] == '1')) &&
+      tokens == 3 && topk_ids.numel() <= 64 && X.size(1) == 2560 &&
+      X.scalar_type() == at::kHalf && (w1_type == 18 || w1_type == 23) &&
+      std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
+          .starts_with("gfx906")) {
+    up = torch::empty({tokens * topk, W1.size(1)}, X.options());
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    if (pointers1.has_value()) {
+      const auto& ptr = *pointers1;
+      TORCH_CHECK(ptr.device() == X.device() && ptr.scalar_type() == at::kLong &&
+                      ptr.dim() == 1 && ptr.is_contiguous() && ptr.numel() > 0,
+                  "Expected contiguous int64 expert addresses on the activation GPU");
+      launch_moe_pair_up<true>(ptr.data_ptr(), quant_x, topk_ids, up, w1_type,
+                               X.size(1), stream);
+    } else {
+      launch_moe_pair_up<false>(W1.data_ptr(), quant_x, topk_ids, up, w1_type,
+                                X.size(1), stream);
+    }
+  } else
+#endif
+  {
+    up = pointers1.has_value()
                 ? ggml_moe_q8_vec_indirect(quant_x, *pointers1, topk_ids,
                                            w1_type, W1.size(1), tokens,
                                            X.size(1), X.scalar_type())
                 : ggml_moe_q8_vec(quant_x, W1, topk_ids, topk, w1_type,
                                    W1.size(1), tokens, X.size(1), X.scalar_type());
+  }
   auto quant_up = ggml_silu_and_mul_quantize_row_q8_1(up);
   auto down = pointers2.has_value()
                   ? ggml_moe_q8_vec_indirect(

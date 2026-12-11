@@ -187,6 +187,7 @@ _QSA_CACHE_DTYPES: tuple[CacheDType, ...] = (
     "fp8",
     "fp8_e4m3",
     "int8_per_token_head",
+    "int4_per_token_head",
     *_OCTAVE_CACHE_DTYPES,
 )
 
@@ -208,7 +209,10 @@ class Qwen4ExpQSABackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        if spec.kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD:
+        if spec.kv_quant_mode in (
+            KVQuantMode.INT8_PER_TOKEN_HEAD,
+            KVQuantMode.INT4_PER_TOKEN_HEAD,
+        ):
             from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 
             return TritonAttentionBackend.customize_spec(spec)
@@ -264,7 +268,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             )
         if kv_cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
-                "Qwen4Exp QSA requires an FP16, BF16, FP8-e4m3, INT8 per-token-head, "
+                "Qwen4Exp QSA requires an FP16, BF16, FP8-e4m3, INT4/8 per-token-head, "
                 "or Octave KV cache"
             )
         self.num_heads = num_heads
@@ -378,20 +382,20 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         )
         return mid_o, splits, output
 
-    def _int8_cache_views(
+    def _quant_cache_views(
         self, kv_cache: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return unpadded data and inline scales for the currently bound cache."""
         cached = self._kv_view_cache
         if cached is None or cached[0] is not kv_cache:
-            padded_head_size = self.head_size + 4
-            assert kv_cache.dtype == torch.int8
+            is_int4 = self.kv_cache_dtype == "int4_per_token_head"
+            width = self.head_size // 2 if is_int4 else self.head_size
+            padded_head_size = width + 4
+            assert kv_cache.dtype == (torch.uint8 if is_int4 else torch.int8)
             assert kv_cache.shape[-1] == 2 * padded_head_size
             data = kv_cache.transpose(1, 2)
-            key_cache = data[..., : self.head_size]
-            value_cache = data[
-                ..., padded_head_size : padded_head_size + self.head_size
-            ]
+            key_cache = data[..., :width]
+            value_cache = data[..., padded_head_size : padded_head_size + width]
             k_scale, v_scale = get_per_token_head_scale_views(kv_cache)
             views = (key_cache, value_cache, k_scale, v_scale)
             set_triton_ptr_range(kv_cache, *views)
@@ -410,12 +414,12 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         positions: torch.Tensor | None = None,
     ) -> None:
         """Store K/V in the configured paged cache format."""
-        if self.kv_cache_dtype == "int8_per_token_head":
+        if self.kv_cache_dtype in ("int4_per_token_head", "int8_per_token_head"):
             from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
                 triton_reshape_and_cache_flash_per_token_head_quant,
             )
 
-            key_cache, value_cache, k_scale, v_scale = self._int8_cache_views(kv_cache)
+            key_cache, value_cache, k_scale, v_scale = self._quant_cache_views(kv_cache)
             n = slot_mapping.shape[0]
             if n == 0:
                 return
@@ -427,7 +431,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 k_scale,
                 v_scale,
                 slot_mapping,
-                kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
+                kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
             )
             return
         if self.octave_fmt is None:
@@ -551,9 +555,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             )
             return output
         k_scale_cache = v_scale_cache = None
-        if self.kv_cache_dtype == "int8_per_token_head":
+        if self.kv_cache_dtype in ("int4_per_token_head", "int8_per_token_head"):
             key_cache, value_cache, k_scale_cache, v_scale_cache = (
-                self._int8_cache_views(kv_cache)
+                self._quant_cache_views(kv_cache)
             )
         else:
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
@@ -766,6 +770,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.attn_output_gate
             and self.indexer.use_fused_pre_indexer
             and self.head_dim & (self.head_dim - 1) == 0
+            and self.kv_cache_dtype != "int4_per_token_head"
             and self.kv_cache_dtype not in _OCTAVE_CACHE_DTYPES
         )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens

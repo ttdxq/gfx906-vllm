@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 
@@ -31,26 +32,71 @@ def _stage_resident_experts(
     ALIGNMENT: tl.constexpr,
     COMPACT: tl.constexpr,
     BLOCK: tl.constexpr,
+    active_count=None,
 ):
     expert = tl.program_id(1)
-    source_expert = tl.load(routes + expert) if COMPACT else expert
-    address = tl.multiple_of(tl.load(sources + source_expert), ALIGNMENT)
     COPY_BYTES: tl.constexpr = 4 if ALIGNMENT >= 4 else 1
     COPY_TYPE: tl.constexpr = tl.uint32 if COPY_BYTES == 4 else tl.uint8
     EXPERT_ELEMENTS: tl.constexpr = EXPERT_BYTES // COPY_BYTES
-    source = address.to(tl.pointer_type(COPY_TYPE))
-    output = output.to(tl.pointer_type(COPY_TYPE))
-    for start in range(
-        tl.program_id(0) * BLOCK, EXPERT_ELEMENTS, tl.num_programs(0) * BLOCK
-    ):
-        offsets = start + tl.arange(0, BLOCK)
-        valid = offsets < EXPERT_ELEMENTS
-        values = tl.load(source + offsets, valid, other=0)
-        tl.store(output + expert * EXPERT_ELEMENTS + offsets, values, valid)
+    destination = output.to(tl.pointer_type(COPY_TYPE))
+    if active_count is None or expert < tl.load(active_count):
+        source_expert = tl.load(routes + expert) if COMPACT else expert
+        address = tl.multiple_of(tl.load(sources + source_expert), ALIGNMENT)
+        source = address.to(tl.pointer_type(COPY_TYPE))
+        for start in range(
+            tl.program_id(0) * BLOCK, EXPERT_ELEMENTS, tl.num_programs(0) * BLOCK
+        ):
+            offsets = start + tl.arange(0, BLOCK)
+            valid = offsets < EXPERT_ELEMENTS
+            values = tl.load(source + offsets, valid, other=0)
+            tl.store(destination + expert * EXPERT_ELEMENTS + offsets, values, valid)
+
+
+def supports_gfx906_gguf_expert_graph(model, parallel, scheduler, spec) -> bool:
+    """Single-request Qwen4Exp MTP can refresh resident experts before replay."""
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx906
+
+    return (
+        envs.VLLM_GGUF_MOE_EXPERT_GRAPH
+        and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE", "1") == "1"
+        and model is not None
+        and model.quantization == "gguf"
+        and model.dtype == torch.float16
+        and not model.enforce_eager
+        and model.hf_text_config.model_type in ("qwen4_exp", "qwen4_exp_text")
+        and scheduler.max_num_seqs == 1
+        and spec is not None
+        and spec.method == "mtp"
+        and spec.num_speculative_tokens == 2
+        and parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
+        and not parallel.use_ubatching
+        and on_gfx906()
+    )
+
+
+def use_gfx906_gguf_expert_graph(config) -> bool:
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    compilation = config.compilation_config
+    return (
+        supports_gfx906_gguf_expert_graph(
+            config.model_config,
+            config.parallel_config,
+            config.scheduler_config,
+            config.speculative_config,
+        )
+        and compilation.mode == CompilationMode.NONE
+        and compilation.cudagraph_mode
+        in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY)
+    )
 
 
 def use_gfx906_gguf_expert_cache(config) -> bool:
-    """Packed expert pointers and route observations share one eager stream."""
+    """Packed expert pointers and route observations share one execution stream."""
     if config is None:
         return False
     from vllm.platforms import current_platform
@@ -63,7 +109,7 @@ def use_gfx906_gguf_expert_cache(config) -> bool:
     if (
         model.quantization != "gguf"
         or model.dtype != torch.float16
-        or not model.enforce_eager
+        or not (model.enforce_eager or use_gfx906_gguf_expert_graph(config))
         or config.parallel_config.use_ubatching
     ):
         return False
@@ -219,14 +265,14 @@ class GGUFMoEStaging:
             size = self._route_count * weight[0].numel() * weight.element_size()
         if not self._ensure_capacity(size):
             return weight
+        buffer = self.buffer
+        assert buffer is not None
         if self._route_ids is not None:
             staged = (
-                self.buffer[:size]
-                .view(weight.dtype)
-                .view((self._route_count, *row_shape))
+                buffer[:size].view(weight.dtype).view((self._route_count, *row_shape))
             )
         else:
-            staged = self.buffer[:size].view(weight.dtype).view(weight.shape)
+            staged = buffer[:size].view(weight.dtype).view(weight.shape)
         if self._scratch_bytes and size > self._scratch_bytes:
             # Discard protected pointers before writing past the declared prefix.
             self.generation += 1

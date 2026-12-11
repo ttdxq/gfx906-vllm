@@ -3,12 +3,21 @@
 """Model-runner state for Qwen4Exp PLE inputs."""
 
 import gc
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+    GGUFMoEExpertCache,
+    get_gguf_expert_cache,
+)
+from vllm.model_executor.layers.quantization.gguf_moe_staging import (
+    use_gfx906_gguf_expert_cache,
+    use_gfx906_gguf_expert_graph,
+)
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -23,6 +32,23 @@ class Qwen4ExpModelState(MambaHybridModelState):
 
     def supports_prefill_forward_split(self) -> bool:
         return self._supports_mamba_prefill_forward_split()
+
+    def fullgraph_capture_context(
+        self, mode: CUDAGraphMode
+    ) -> AbstractContextManager[None]:
+        if (
+            mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and use_gfx906_gguf_expert_cache(self.vllm_config)
+            and use_gfx906_gguf_expert_graph(self.vllm_config)
+        ):
+            self._gguf_graph_cache = get_gguf_expert_cache(self.device)
+            return self._gguf_graph_cache.capture_decode()
+        self._gguf_graph_cache = None
+        return nullcontext()
+
+    def prepare_fullgraph_replay(self, num_tokens: int) -> None:
+        if self._gguf_graph_cache is not None:
+            self._gguf_graph_cache.prepare_graph_replay(num_tokens)
 
     def trim_rope_cache(self, max_model_len: int) -> None:
         compilation_config = self.vllm_config.compilation_config
@@ -51,6 +77,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
         device: torch.device,
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
+        self._gguf_graph_cache: GGUFMoEExpertCache | None = None
         config = self.model_config.hf_text_config
         self.uses_ngram_embedding = bool(config.ple_layer_ids)
         if not self.uses_ngram_embedding:

@@ -440,7 +440,7 @@ class _GGUFMoeTimer:
     def report(self) -> None:
         if not self.enabled or not self.events:
             return
-        torch.cuda.synchronize(self.x.device)
+        torch.accelerator.synchronize(self.x.device)
         count = _GGUF_MOE_TIMING_COUNTS.get(self.path, 0) + 1
         _GGUF_MOE_TIMING_COUNTS[self.path] = count
         try:
@@ -886,8 +886,7 @@ class GGUFConfig(QuantizationConfig):
         return None
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper: "WeightsMapper"):
-        """
-        Interface for models to update module names referenced in
+        """Interface for models to update module names referenced in
         quantization configs in order to reflect the vllm model structure
 
         :param hf_to_vllm_mapper: maps from hf model structure (the assumed
@@ -2076,6 +2075,7 @@ def _fused_moe_gguf(
     w2_offloaded: bool = False,
     expert_cache_default: bool = False,
     expert_cache_decode_tokens: int = 1,
+    expert_cache_auto_staging: bool = False,
 ) -> torch.Tensor:
     expert_cache = None
     if (
@@ -2088,49 +2088,26 @@ def _fused_moe_gguf(
         and w2.is_contiguous()
         and topk_ids.dtype == torch.int32
         and current_platform.is_rocm()
-        and not torch.cuda.is_current_stream_capturing()
     ):
         from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+            _CACHES,
             get_gguf_expert_cache,
         )
         from vllm.platforms.rocm import on_gfx906
 
         if on_gfx906():
             num_tokens = x.shape[0]
-            is_decode = (
-                get_forward_context().is_decode
-                if is_forward_context_available()
-                else None
-            )
-            if is_decode is None:
-                is_decode = 0 < num_tokens <= expert_cache_decode_tokens
-            entry = None
-            # For sparse decode batches even disjoint routes touch only a
-            # fraction of the experts. Grouped MMQ reads the original weights,
-            # whereas indirect MMVQ keeps using the resident expert rows.
-            sparse_routes = (
-                num_tokens < MIN_STAGING_TOKENS and 4 * topk_ids.numel() <= w1.shape[0]
-            )
-            if not is_decode or sparse_routes or not (
-                _gguf_moe_use_mmq(qweight_type, num_tokens)
-                or _gguf_moe_use_mmq(qweight_type2, num_tokens)
-            ):
-                expert_cache = get_gguf_expert_cache(x.device)
-                entry = expert_cache.observe(
-                    w1,
-                    w2,
-                    topk_ids,
-                    offloaded=(w1_offloaded, w2_offloaded),
-                    is_decode=is_decode,
-                )
-            if entry is not None:
-                top_k = topk_ids.shape[1]
+            cache = _CACHES.get(x.device)
+            if cache is not None and cache.capturing_decode:
                 if (
-                    x.is_contiguous()
-                    and 0 < num_tokens <= 4
+                    0 < num_tokens <= 4
+                    and x.is_contiguous()
                     and topk_ids.is_contiguous()
                     and topk_weights.is_contiguous()
                 ):
+                    pointers = cache.graph_pointers(
+                        w1, w2, topk_ids, (w1_offloaded, w2_offloaded)
+                    )
                     return torch.ops._C.ggml_moe_decode_silu(
                         x,
                         w1,
@@ -2139,38 +2116,99 @@ def _fused_moe_gguf(
                         topk_weights,
                         qweight_type,
                         qweight_type2,
-                        *entry.pointers,
+                        *pointers,
                     )
-                quant_x = _quantize_row_q8_1_cached(
-                    x, None, ("_gguf_expert_cache_x", w1.data_ptr())
+            elif not torch.cuda.is_current_stream_capturing() and (
+                cache is None or cache.can_observe_on_current_stream()
+            ):
+                is_decode = (
+                    get_forward_context().is_decode
+                    if is_forward_context_available()
+                    else None
                 )
-                out = torch.ops._C.ggml_moe_q8_vec_indirect(
-                    quant_x,
-                    entry.pointers[0],
-                    topk_ids,
-                    qweight_type,
-                    w1.shape[1],
-                    num_tokens,
-                    x.shape[1],
-                    x.dtype,
+                if is_decode is None:
+                    is_decode = 0 < num_tokens <= expert_cache_decode_tokens
+                entry = None
+                # For sparse decode batches even disjoint routes touch only a
+                # fraction of the experts. Grouped MMQ reads the original weights,
+                # whereas indirect MMVQ keeps using the resident expert rows.
+                sparse_routes = (
+                    num_tokens < MIN_STAGING_TOKENS
+                    and 4 * topk_ids.numel() <= w1.shape[0]
                 )
-                quant_out = _silu_and_mul_quantize_row_q8_1_cached(
-                    out, None, ("_gguf_expert_cache_act", w2.data_ptr())
-                )
-                top_k = topk_ids.shape[1]
-                out = torch.ops._C.ggml_moe_q8_vec_indirect(
-                    quant_out,
-                    entry.pointers[1],
-                    topk_ids.reshape(-1, 1),
-                    qweight_type2,
-                    w2.shape[1],
-                    num_tokens * top_k,
-                    out.shape[1] // 2,
-                    x.dtype,
-                ).view(num_tokens, top_k, w2.shape[1])
-                output = torch.empty_like(x)
-                ops.moe_weighted_sum(out, topk_weights, output)
-                return output
+                if (
+                    not is_decode
+                    or sparse_routes
+                    or not (
+                        _gguf_moe_use_mmq(qweight_type, num_tokens)
+                        or _gguf_moe_use_mmq(qweight_type2, num_tokens)
+                    )
+                ):
+                    expert_cache = get_gguf_expert_cache(x.device)
+                    entry = expert_cache.observe(
+                        w1,
+                        w2,
+                        topk_ids,
+                        offloaded=(w1_offloaded, w2_offloaded),
+                        is_decode=is_decode,
+                    )
+                if entry is not None:
+                    top_k = topk_ids.shape[1]
+                    if (
+                        x.is_contiguous()
+                        and 0 < num_tokens <= 4
+                        and topk_ids.is_contiguous()
+                        and topk_weights.is_contiguous()
+                    ):
+                        pointers = entry.pointers
+                        assert expert_cache is not None
+                        if num_tokens > 1 and _env_flag(
+                            "VLLM_GGUF_MOE_DECODE_STAGING",
+                            expert_cache_auto_staging
+                            and num_tokens == 3
+                            and expert_cache.prefers_decode_staging(),
+                        ):
+                            pointers = expert_cache.stage_decode_misses(entry, topk_ids)
+                        return torch.ops._C.ggml_moe_decode_silu(
+                            x,
+                            w1,
+                            w2,
+                            topk_ids,
+                            topk_weights,
+                            qweight_type,
+                            qweight_type2,
+                            *pointers,
+                        )
+                    quant_x = _quantize_row_q8_1_cached(
+                        x, None, ("_gguf_expert_cache_x", w1.data_ptr())
+                    )
+                    out = torch.ops._C.ggml_moe_q8_vec_indirect(
+                        quant_x,
+                        entry.pointers[0],
+                        topk_ids,
+                        qweight_type,
+                        w1.shape[1],
+                        num_tokens,
+                        x.shape[1],
+                        x.dtype,
+                    )
+                    quant_out = _silu_and_mul_quantize_row_q8_1_cached(
+                        out, None, ("_gguf_expert_cache_act", w2.data_ptr())
+                    )
+                    top_k = topk_ids.shape[1]
+                    out = torch.ops._C.ggml_moe_q8_vec_indirect(
+                        quant_out,
+                        entry.pointers[1],
+                        topk_ids.reshape(-1, 1),
+                        qweight_type2,
+                        w2.shape[1],
+                        num_tokens * top_k,
+                        out.shape[1] // 2,
+                        x.dtype,
+                    ).view(num_tokens, top_k, w2.shape[1])
+                    output = torch.empty_like(x)
+                    ops.moe_weighted_sum(out, topk_weights, output)
+                    return output
     staging = get_gguf_moe_staging(x, w1, w2, topk_ids, w1_offloaded, w2_offloaded)
     with ExitStack() as stack:
         workspace = stack.enter_context(
@@ -2691,6 +2729,7 @@ def _fused_moe_gguf_fake(
     w2_offloaded: bool = False,
     expert_cache_default: bool = False,
     expert_cache_decode_tokens: int = 1,
+    expert_cache_auto_staging: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(x)
 
@@ -2820,6 +2859,7 @@ class GGUFLinearMethod(LinearMethodBase):
 
     Args:
         quant_config: The GGUF quantization config.
+
     """
 
     def __init__(self, quant_config: GGUFConfig):
@@ -2875,8 +2915,8 @@ class GGUFLinearMethod(LinearMethodBase):
         """Tie a GGUF-quantized LM head to a GGUF-quantized embedding.
 
         Tied GGUF models (e.g. Gemma) keep the vocabulary only as a quantized
-        ``token_embd``, so both modules must share the quantized parameter
-        pair instead of the dense ``weight`` tensor.
+        `token_embd`, so both modules must share the quantized parameter
+        pair instead of the dense `weight` tensor.
         """
         if hasattr(embed_tokens, "qweight"):
             layer.qweight = embed_tokens.qweight
@@ -2915,7 +2955,7 @@ class GGUFLinearMethod(LinearMethodBase):
         # which the later KV-cache sizing counts as consumed GPU memory.
         # Hand them back to the driver so the KV budget is measured cleanly.
         if _gguf_planar_k_enabled():
-            torch.cuda.empty_cache()
+            torch.accelerator.empty_cache()
 
     def _maybe_planar_pack_kquants(self, layer: torch.nn.Module) -> None:
         """Rewrite q4_K/q5_K/q6_K weights into the plane
@@ -3336,6 +3376,7 @@ class GGUFMoEMethod(FusedMoEMethodBase):
 
     Args:
         quant_config: The GGUF quantization config.
+
     """
 
     def __init__(
@@ -3347,6 +3388,16 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         self.quant_config = quant_config
         vllm_config = get_current_vllm_config_or_none()
         self._expert_cache_default = use_gfx906_gguf_expert_cache(vllm_config)
+        self._expert_cache_auto_staging = (
+            self._expert_cache_default
+            and vllm_config is not None
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.method == "mtp"
+            and vllm_config.num_speculative_tokens == 2
+            and vllm_config.model_config is not None
+            and vllm_config.model_config.hf_text_config.model_type
+            in ("qwen4_exp", "qwen4_exp_text")
+        )
         self._expert_cache_decode_tokens = 1
         if vllm_config is not None:
             self._expert_cache_decode_tokens = (
@@ -3457,6 +3508,7 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             getattr(layer.w2_qweight, "_vllm_is_uva_offloaded", False),
             self._expert_cache_default,
             self._expert_cache_decode_tokens,
+            self._expert_cache_auto_staging,
         )
 
 
@@ -3465,6 +3517,7 @@ class GGUFEmbeddingMethod(GGUFLinearMethod):
 
     Args:
         quant_config: The GGUF quantization config.
+
     """
 
     def embedding(self, layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:

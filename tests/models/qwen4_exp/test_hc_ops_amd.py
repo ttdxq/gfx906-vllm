@@ -8,6 +8,8 @@ import torch.nn.functional as F
 
 from tests.kernels.utils import opcheck
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.forward_context import set_forward_context
 from vllm.models.qwen4_exp.amd import hyperconnection  # noqa: F401
 from vllm.models.qwen4_exp.amd.ops.hc import (
     grouped_gemma_rmsnorm,
@@ -16,6 +18,7 @@ from vllm.models.qwen4_exp.amd.ops.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_random_seed
@@ -35,6 +38,57 @@ NUM_TOKENS = [1, 17, 2048]
 # A [HIDDEN_SIZE] norm weight is shared by all streams; a [HYPER_HIDDEN_SIZE]
 # one is per branch (hc_per_branch_norm).
 NORM_SIZES = [HIDDEN_SIZE, HYPER_HIDDEN_SIZE]
+
+
+@torch.inference_mode()
+def test_native_gated_residual_full_graph_replays_eager_result(dist_init) -> None:
+    from vllm.platforms.rocm import on_gfx906
+
+    if not on_gfx906() or not hasattr(torch.ops._rocm_C, "qwen4exp_hc_mix"):
+        pytest.skip("native HC decode requires gfx906")
+
+    set_random_seed(0)
+    config = HyperConnectionConfig(
+        hc_count=HC,
+        hidden_size=HIDDEN_SIZE,
+        params_dtype=torch.float16,
+        hc_lowrank=LORA_RANK,
+    )
+    with torch.device("cuda"):
+        module = hyperconnection.GatedResidual(config)
+    down = module.input_mix_weight_down_block_inject.weight
+    up = module.input_mix_weight_up.weight
+    down.normal_(std=HYPER_HIDDEN_SIZE**-0.5)
+    down[LORA_RANK + HC :].zero_()
+    up.normal_(std=LORA_RANK**-0.5)
+    residual = torch.randn(3, HYPER_HIDDEN_SIZE, device="cuda", dtype=torch.float16)
+    block = torch.randn_like(residual[:, :HIDDEN_SIZE].contiguous())
+
+    def forward():
+        mixed = module.mix(residual)
+        assert mixed[2] is not None
+        combined = module.combine_and_mix(mixed[0], block, mixed[2])
+        return mixed + combined
+
+    def assert_replay_matches_eager() -> None:
+        expected = forward()
+        graph.replay()
+        for left, right in zip(captured, expected, strict=True):
+            torch.testing.assert_close(left, right, atol=0, rtol=0)
+
+    forward()
+    graph = torch.cuda.CUDAGraph()
+    with (
+        set_forward_context(
+            None, get_current_vllm_config(), cudagraph_runtime_mode=CUDAGraphMode.FULL
+        ),
+        torch.cuda.graph(graph),
+    ):
+        captured = forward()
+    assert_replay_matches_eager()
+    residual.normal_()
+    block.normal_()
+    assert_replay_matches_eager()
 
 
 def _randn(*shape: int) -> torch.Tensor:

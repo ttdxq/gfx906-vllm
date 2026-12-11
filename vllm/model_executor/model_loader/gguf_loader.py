@@ -57,6 +57,10 @@ def _gguf_placement_bytes(model: ModelConfig, host_ple: bool) -> tuple[int, int]
                 packed_experts += tensor.n_bytes
             else:
                 other_weights += tensor.n_bytes
+    # Companion encoder weights are resident on each TP rank during loading.
+    mmproj = get_mmproj_file(model)
+    if mmproj is not None:
+        other_weights += sum(tensor.n_bytes for tensor in read_gguf(mmproj).tensors)
     return packed_experts, other_weights
 
 
@@ -82,10 +86,6 @@ def estimate_gguf_expert_offload_gib(
         or not model.is_moe
         or model.dtype != torch.float16
         or model.enable_sleep_mode
-        or (
-            model.multimodal_config is not None
-            and not model.multimodal_config.language_model_only
-        )
         or parallel.nnodes != 1
         or parallel.pipeline_parallel_size != 1
         or parallel.data_parallel_size != 1
@@ -126,6 +126,14 @@ def estimate_gguf_expert_offload_gib(
         return 0.0
     utilization = cache.gpu_memory_utilization or 1.0
     budget = min(min(free, int(total * utilization)) for free, total in vram)
+    if model.multimodal_config is not None:
+        from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
+
+        budget = reserve_mm_ipc_gpu_memory(
+            budget,
+            model.multimodal_config,
+            getattr(parallel, "_api_process_count", 1),
+        )
     # Fully resident models with ample room retain their normal execution path.
     if weights <= budget - PREFILL_RUNTIME_HEADROOM:
         return 0.0

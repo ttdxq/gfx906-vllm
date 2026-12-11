@@ -29,9 +29,13 @@ from torch import nn
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import get_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -396,14 +400,19 @@ class GatedResidual(nn.Module):
             or hidden_states.dtype != torch.float16
             or not hidden_states.is_cuda
             or not hidden_states.is_contiguous()
-            or torch.cuda.is_current_stream_capturing()
             or not hasattr(self.input_mix_weight_up, "weight")
             or not hasattr(torch.ops._rocm_C, "qwen4exp_hc_mix")
         ):
             return False
         from vllm.platforms.rocm import on_gfx906
 
-        return on_gfx906()
+        return on_gfx906() and (
+            not torch.cuda.is_current_stream_capturing()
+            or (
+                is_forward_context_available()
+                and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+            )
+        )
 
     @property
     def hyper_hidden_size(self) -> int:

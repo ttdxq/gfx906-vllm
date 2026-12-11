@@ -537,6 +537,7 @@ steps:
   - vllm/model_executor/layers/vocab_parallel_embedding.py
   - vllm/model_executor/model_loader/gguf_adapters/qwen4_exp.py
   - vllm/model_executor/model_loader/gguf_adapters/base.py
+  - vllm/model_executor/model_loader/gguf_loader.py
   - vllm/config/model.py
   - vllm/model_executor/model_loader/weight_utils.py
   - vllm/transformers_utils/gguf_utils.py

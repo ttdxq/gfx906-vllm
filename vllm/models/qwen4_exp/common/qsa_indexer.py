@@ -55,7 +55,6 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-
 QSA_ACTIVATION_DTYPES = (torch.bfloat16, torch.float16)
 
 
@@ -877,7 +876,6 @@ class _QSAIndexerCache(nn.Module, AttentionLayerBase):
             )
         self.head_size = head_size
         self.dtype = dtype
-        self.cache_config = cache_config
         self.prefix = prefix
         self.compress_ratio = compress_ratio
         self.kv_cache = torch.tensor([])
@@ -951,9 +949,10 @@ class QSARawKeyCache(_QSAIndexerCache):
         # the attention block size). Anything narrower lets a rejected draft row
         # overwrite a committed key the next step needs to close the group.
         capacity = self.get_block_size_alignment(vllm_config)
-        assert self.cache_config.block_size % capacity == 0, (
+        block_size = vllm_config.cache_config.block_size
+        assert block_size % capacity == 0, (
             f"QSA ring capacity {capacity} must divide the attention block "
-            f"size {self.cache_config.block_size}"
+            f"size {block_size}"
         )
         spec = AttentionSpec(
             block_size=capacity,
@@ -969,9 +968,8 @@ class QSACompressedKeyCache(_QSAIndexerCache):
     """Normed, group-first-RoPE key at one row per complete group."""
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
-        del vllm_config
         spec = MLAAttentionSpec(
-            block_size=self.cache_config.block_size,
+            block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_size,
             dtype=self.dtype,

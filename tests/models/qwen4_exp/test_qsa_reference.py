@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import SpeculativeConfig, VllmConfig
+from vllm.config import CacheConfig, SpeculativeConfig, VllmConfig
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
@@ -116,11 +116,15 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
         assert len(result.outputs[0].token_ids) == 2
 
 
-@requires_qsa_kernels
-def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
-    """Hybrid block sizing must preserve the 32-row ring for 16 draft tokens."""
+@requires_qsa_metadata_kernels
+@pytest.mark.parametrize("method", ["ngram", "mtp"])
+def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner, method):
+    """Speculative caches must follow the final hybrid attention block size."""
     from transformers import Qwen4ExpTextConfig
 
+    from vllm import SamplingParams
+
+    dtype = "float16" if current_platform.is_rocm() else "bfloat16"
     Qwen4ExpTextConfig(
         **_TINY_QSA_TEXT_CONFIG,
         architectures=["Qwen4ExpForCausalLM"],
@@ -133,22 +137,37 @@ def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
         output_gate_type="sigmoid",
         hc_lowrank=28,
     ).save_pretrained(tmp_path)
+    speculative_config = {"method": method, "num_speculative_tokens": 16}
+    if method == "mtp":
+        speculative_config.update(num_speculative_tokens=2, kv_cache_dtype=dtype)
     with vllm_runner(
         str(tmp_path),
         skip_tokenizer_init=True,
         load_format="dummy",
-        block_size=48,
-        speculative_config={"method": "ngram", "num_speculative_tokens": 16},
+        dtype=dtype,
+        block_size=48 if method == "ngram" else None,
+        speculative_config=speculative_config,
         enable_prefix_caching=False,
+        enable_chunked_prefill=method == "mtp",
         additional_config={"gdn_prefill_backend": "triton"},
         enforce_eager=True,
-        max_model_len=128,
+        max_model_len=128 if method == "ngram" else 8192,
+        max_num_batched_tokens=128,
         max_num_seqs=2,
         kv_cache_memory_bytes=128 * 1024**2,
     ) as runner:
         cache_config = runner.llm.llm_engine.vllm_config.cache_config
         effective_size = cache_config.effective_attention_block_size
         assert effective_size is not None and effective_size % 32 == 0
+        if method == "mtp":
+            assert effective_size > CacheConfig.DEFAULT_BLOCK_SIZE
+            (result,) = runner.llm.generate(
+                {"prompt_token_ids": [1, 2, 3, 4] * 256},
+                SamplingParams(
+                    temperature=0, max_tokens=6, ignore_eos=True, detokenize=False
+                ),
+            )
+            assert len(result.outputs[0].token_ids) == 6
 
 
 @requires_qsa_kernels
@@ -604,6 +623,38 @@ def test_qsa_state_caches_adapt_the_unified_logical_layout() -> None:
     assert compressed_cache.kv_cache.shape == (2, 8, 1, 64)
     assert raw_cache.kv_cache.data_ptr() == raw_view.data_ptr()
     assert compressed_cache.kv_cache.data_ptr() == compressed_view.data_ptr()
+
+
+@pytest.mark.parametrize("initial_block_size", [4, 64])
+@pytest.mark.parametrize(
+    ("cache_class", "expected_block_size"),
+    [(qsa_common.QSARawKeyCache, 8), (qsa_common.QSACompressedKeyCache, 1152)],
+)
+def test_qsa_draft_cache_uses_final_attention_block_size(
+    initial_block_size: int,
+    cache_class: type,
+    expected_block_size: int,
+    default_vllm_config: VllmConfig,
+) -> None:
+    """A draft dtype override retains a config from before hybrid alignment."""
+    draft_cache_config = CacheConfig(block_size=initial_block_size)
+    default_vllm_config.cache_config.block_size = 1152
+    default_vllm_config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=2
+    )
+    cache = cache_class(
+        head_size=128,
+        dtype=torch.float16,
+        cache_config=draft_cache_config,
+        prefix="draft.indexer.cache",
+        vllm_config=default_vllm_config,
+        compress_ratio=4,
+    )
+
+    spec = cache.get_kv_cache_config(default_vllm_config).spec
+
+    assert spec.block_size == expected_block_size
+    assert draft_cache_config.block_size == initial_block_size
 
 
 def test_clearing_qsa_key_cache_releases_its_storage() -> None:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, ClassVar, cast
 
 import torch
@@ -156,6 +157,16 @@ class ModelState(ABC):
     ) -> None:
         """Capture the CUDA graphs this state runs inside the model's forward,
         on `stream`: the model graphs' capture stream."""
+        return None
+
+    def fullgraph_capture_context(
+        self, mode: CUDAGraphMode
+    ) -> AbstractContextManager[None]:
+        """Prepare model-specific resources used by the target graph."""
+        return nullcontext()
+
+    def prepare_fullgraph_replay(self, num_tokens: int) -> None:
+        """Update model-specific buffers on the stream used for target replay."""
         return None
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:

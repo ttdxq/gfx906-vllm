@@ -122,6 +122,106 @@ static void launch_moe_vec(
             INDIRECT ? static_cast<const int64_t*>(vx) : nullptr);
 }
 
+#ifdef USE_ROCM
+// Consecutive occurrences of each expert share a CTA. Unpaired routes keep
+// their original slots and the second slot of each pair is skipped.
+static __global__ void plan_moe_vec_pairs(const int* ids, int* partners,
+                                          int routes) {
+  const int route = threadIdx.x;
+  if (route >= routes) {
+    return;
+  }
+  const int expert = ids[route];
+  int partner = -1;
+  if (expert >= 0) {
+    bool second = false;
+    for (int i = 0; i < route; ++i) {
+      second ^= ids[i] == expert;
+    }
+    if (second) {
+      partner = -2;
+    } else {
+      for (int i = route + 1; i < routes; ++i) {
+        if (ids[i] == expert) {
+          partner = i;
+          break;
+        }
+      }
+    }
+  }
+  partners[route] = partner;
+}
+
+template <typename Weight, typename Out, bool Indirect, int WeightLanes,
+          int DotStride,
+          void (*dot)(const Weight*, const block_q8_1* const (&)[2], int,
+                      float (&)[2]),
+          vec_dot_q_cuda_t single_dot>
+static __global__ void moe_vec_pair_up(
+    const void* weights, const int* quant, Out* output, const int* ids,
+    const int* partners, int top_k, int rows, int blocks, int stride) {
+  const int route = blockIdx.z;
+  const int row = blockIdx.x * blockDim.y + threadIdx.y;
+  const int partner = partners[route];
+  if (row >= rows || partner == -2) {
+    return;
+  }
+  const int expert = ids[route];
+  if (expert < 0) {
+    if (threadIdx.x == 0) {
+      output[route * rows + row] = 0;
+    }
+    return;
+  }
+
+  const Weight* weight;
+  if constexpr (Indirect) {
+    weight = reinterpret_cast<const Weight*>(
+        static_cast<const int64_t*>(weights)[expert]);
+  } else {
+    weight = static_cast<const Weight*>(weights) + expert * rows * blocks;
+  }
+  weight += row * blocks;
+  const auto* y0 = reinterpret_cast<const block_q8_1*>(
+      quant + (route / top_k) * stride);
+  constexpr int q8_per_block = QK_K / QK8_1;
+  constexpr int blocks_per_wave = 64 / WeightLanes;
+  const int first = threadIdx.x / WeightLanes;
+  const int iqs = DotStride * (threadIdx.x % WeightLanes);
+  float a = 0.0f;
+  float b = 0.0f;
+  if (partner < 0) {
+    for (int i = first; i < blocks; i += blocks_per_wave) {
+      a += single_dot(weight + i, y0 + i * q8_per_block, iqs);
+    }
+  } else {
+    const auto* y1 = reinterpret_cast<const block_q8_1*>(
+        quant + (partner / top_k) * stride);
+    for (int i = first; i < blocks; i += blocks_per_wave) {
+      const int j = i * q8_per_block;
+      float result[2];
+      dot(weight + i, {y0 + j, y1 + j}, iqs, result);
+      a += result[0];
+      b += result[1];
+    }
+#pragma unroll
+    for (int mask = 32; mask > 0; mask >>= 1) {
+      b += VLLM_SHFL_XOR_SYNC(b, mask);
+    }
+    if (threadIdx.x == 0) {
+      output[partner * rows + row] = b;
+    }
+  }
+#pragma unroll
+  for (int mask = 32; mask > 0; mask >>= 1) {
+    a += VLLM_SHFL_XOR_SYNC(a, mask);
+  }
+  if (threadIdx.x == 0) {
+    output[route * rows + row] = a;
+  }
+}
+#endif
+
 template <typename scalar_t, bool INDIRECT = false>
 static void moe_vec_q4_0_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,

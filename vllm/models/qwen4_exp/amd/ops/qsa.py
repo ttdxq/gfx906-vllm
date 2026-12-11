@@ -538,6 +538,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     partial_output_ptr,
     partial_lse_ptr,
     output_ptr,
+    rht_signs_ptr,
     stride_q_row,
     stride_q_head,
     stride_k_block,
@@ -571,9 +572,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
     IS_INT8: tl.constexpr,
+    IS_INT4: tl.constexpr = False,
+    FUSE_QUERY_RHT: tl.constexpr = False,
     query_positions_ptr=None,
     PACKED_INT8: tl.constexpr = False,
     CACHE_WORD_OFFSETS: tl.constexpr = False,
+    TRANSPOSE_PV: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -584,6 +588,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
 
     head_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
+    packed_dim_offsets = tl.arange(0, HEAD_DIM // 2)
     column_offsets = tl.arange(0, BLOCK_N)
     first_head = kv_head * GROUP_SIZE
     query = tl.load(
@@ -594,10 +599,31 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         mask=head_offsets[:, None] < GROUP_SIZE,
         other=0.0,
     )
+    if FUSE_QUERY_RHT:
+        query = query.to(tl.float32)
+        signs = tl.load(rht_signs_ptr + dim_offsets)
+        query *= signs[None, :]
+        for stage in tl.static_range(HEAD_DIM.bit_length() - 1):
+            rht_step = 1 << stage
+            query_partners = tl.broadcast_to(
+                (dim_offsets ^ rht_step)[None, :], (BLOCK_M, HEAD_DIM)
+            )
+            partner = tl.gather(query, query_partners, axis=1)
+            query = tl.where(
+                (dim_offsets[None, :] & rht_step) == 0,
+                query + partner,
+                partner - query,
+            )
+        query = query.to(q_ptr.dtype.element_ty)
+    if IS_INT4:
+        query_sum = tl.sum(query.to(tl.float32), axis=1)
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+    if TRANSPOSE_PV:
+        accumulator = tl.zeros((HEAD_DIM, BLOCK_M), dtype=tl.float32)
+    else:
+        accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
     softmax_scale_log2: tl.constexpr = (HEAD_DIM**-0.5) * 1.4426950408889634
 
     # Dynamic bounds avoid padded main-loop iterations for uneven splits.
@@ -631,7 +657,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 & (logical_token >= 0)
                 & (logical_page < PAGE_TABLE_WIDTH)
             )
-            if IS_INT8:
+            if IS_INT8 or IS_INT4:
                 page_offset = page_offset.to(tl.int64)
                 if query_positions_ptr is not None:
                     valid &= logical_token < visible
@@ -645,7 +671,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
             # Cache offsets can exceed int32 for large caches or padded pages.
             safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-            cache_head = kv_head.to(tl.int64) if IS_INT8 else kv_head
+            cache_head = kv_head.to(tl.int64) if IS_INT8 or IS_INT4 else kv_head
             if PACKED_INT8:
                 k_offsets = (
                     safe_page * stride_k_block
@@ -660,6 +686,31 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         if PACKED_INT8:
             keys = tl.trans(
                 _load_qsa_int8_as_fp16(k_cache_ptr, k_offsets, valid, HEAD_DIM)
+            )
+        elif IS_INT4:
+            if CACHE_WORD_OFFSETS:
+                key_base = k_offsets
+                value_base = v_offsets
+            else:
+                key_base = (
+                    safe_page * stride_k_block
+                    + page_offset * stride_k_token
+                    + cache_head * stride_k_head
+                )
+                value_base = (
+                    safe_page * stride_v_block
+                    + page_offset * stride_v_token
+                    + cache_head * stride_v_head
+                )
+            key_packed = tl.load(
+                k_cache_ptr + key_base[:, None] + packed_dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0,
+            )
+            value_packed = tl.load(
+                v_cache_ptr + value_base[:, None] + packed_dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0,
             )
         else:
             keys = tl.load(
@@ -688,7 +739,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             # fp16 has the range, its wider mantissa is more accurate, and
             # the fp8->fp16 upcast with an fp16 PV dot is faster.
             values = values.to(tl.float16)
-        elif IS_INT8:
+        elif IS_INT8 or IS_INT4:
             if CACHE_WORD_OFFSETS:
                 ks_offsets = word_offset + kv_head.to(tl.int64) * stride_ks_head
                 vs_offsets = word_offset + kv_head.to(tl.int64) * stride_vs_head
@@ -713,19 +764,37 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 mask=valid,
                 other=0.0,
             )
-            keys = keys.to(query.dtype)
+            if IS_INT4:
+                k_meta = k_scales.to(tl.int32, bitcast=True)
+                v_meta = v_scales.to(tl.int32, bitcast=True)
+                key_codes = tl.interleave(key_packed & 15, key_packed >> 4).to(tl.int32)
+                value_codes = tl.interleave(value_packed & 15, value_packed >> 4).to(
+                    tl.int32
+                )
+                k_zero = k_meta & 15
+                v_zero = v_meta & 15
+                keys = tl.trans(key_codes.to(query.dtype))
+                values = value_codes.to(query.dtype)
+                k_scales = (k_meta & -16).to(tl.float32, bitcast=True)
+                v_scales = (v_meta & -16).to(tl.float32, bitcast=True)
+            else:
+                keys = keys.to(query.dtype)
             if PACKED_INT8:
                 values = _load_qsa_int8_as_fp16(
                     v_cache_ptr, v_offsets, valid, HEAD_DIM, v_scales
                 )
-            else:
+            elif not IS_INT4:
                 values = (values.to(tl.float32) * v_scales[:, None]).to(query.dtype)
         if CACHE_WORD_OFFSETS:
             # Keep the packed K tile on the left of the dot on gfx906.
             scores = tl.trans(tl.dot(tl.trans(keys), tl.trans(query)))
         else:
             scores = tl.dot(query, keys)
-        if IS_INT8:
+        if IS_INT4:
+            scores -= query_sum[:, None] * k_zero[None, :]
+            # The unnormalized forward Hadamard on Q and K multiplies QK by D.
+            scores *= k_scales[None, :] / HEAD_DIM
+        elif IS_INT8:
             scores *= k_scales[None, :]
         # Scaling scores avoids re-quantizing a scaled query to BF16.
         scores *= softmax_scale_log2
@@ -735,27 +804,53 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         probabilities = tl.where(
             valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
         )
-        accumulator = tl.dot(
-            probabilities.to(values.dtype),
-            values,
-            acc=accumulator * alpha[:, None],
-        )
+        if IS_INT4:
+            value_probabilities = (probabilities * v_scales[None, :]).to(query.dtype)
+            value_zero_correction = tl.sum(
+                value_probabilities.to(tl.float32) * v_zero[None, :], axis=1
+            )
+        else:
+            value_probabilities = probabilities
+        if TRANSPOSE_PV:
+            accumulator = tl.dot(
+                tl.trans(values),
+                tl.trans(value_probabilities.to(values.dtype)),
+                acc=accumulator * alpha[None, :],
+            )
+            if IS_INT4:
+                accumulator -= value_zero_correction[None, :]
+        else:
+            accumulator = tl.dot(
+                value_probabilities.to(values.dtype),
+                values,
+                acc=accumulator * alpha[:, None],
+            )
+            if IS_INT4:
+                accumulator -= value_zero_correction[:, None]
         if CACHE_WORD_OFFSETS:
-            # Preserve the untransposed tile's FP32 sum, which combines columns
-            # at distances 8, 4, 2, and 1. The transposed layout changes tl.sum.
-            tl.static_assert(BLOCK_N == 16)
+            # Preserve the original FP32 sum after changing the dot layout.
+            tl.static_assert(BLOCK_N == 16 or BLOCK_N == 64)
+            sum_order: tl.constexpr = (
+                (1, 32, 16, 8, 4, 2) if BLOCK_N == 64 else (8, 4, 2, 1)
+            )
             sums = probabilities
-            for bit in tl.static_range(3, -1, -1):
+            for step in tl.static_range(len(sum_order)):
                 partners = tl.broadcast_to(
-                    (column_offsets ^ (1 << bit))[None, :], (BLOCK_M, BLOCK_N)
+                    (column_offsets ^ sum_order[step])[None, :], (BLOCK_M, BLOCK_N)
                 )
                 sums += tl.gather(sums, partners, axis=1)
             tile_sum = tl.sum(tl.where(column_offsets[None, :] == 0, sums, 0.0), 1)
         else:
             tile_sum = tl.sum(probabilities, axis=1)
-        normalizer = normalizer * alpha + tile_sum
+        if TRANSPOSE_PV:
+            # Keep one FP32 rounding when software-pipelining the tile loop.
+            normalizer = tl.fma(normalizer, alpha, tile_sum)
+        else:
+            normalizer = normalizer * alpha + tile_sum
         max_value = next_max
 
+    if TRANSPOSE_PV:
+        accumulator = tl.trans(accumulator)
     has_values = normalizer > 0
     normalized_output = tl.where(
         has_values[:, None],
@@ -821,6 +916,7 @@ def _qsa_merge_splitk_kernel(
     partial_output_ptr,
     partial_lse_ptr,
     output_ptr,
+    rht_signs_ptr,
     stride_output_row,
     stride_output_head,
     num_rows,
@@ -828,6 +924,7 @@ def _qsa_merge_splitk_kernel(
     NUM_QUERY_HEADS: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
+    INVERSE_RHT: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
     head = tl.program_id(1)
@@ -854,6 +951,17 @@ def _qsa_merge_splitk_kernel(
     )
     merged = tl.sum(partial_output * weights[:, None], axis=0)
     merged = tl.where(denominator > 0, merged / denominator, 0.0)
+    if INVERSE_RHT:
+        # Match the standalone inverse transform's FP16/BF16 input rounding.
+        merged = merged.to(output_ptr.dtype.element_ty).to(tl.float32)
+        signs = tl.load(rht_signs_ptr + dim_offsets)
+        for stage in tl.static_range(HEAD_DIM.bit_length() - 1):
+            step = 1 << stage
+            partner = tl.gather(merged, dim_offsets ^ step, axis=0)
+            merged = tl.where(
+                (dim_offsets & step) == 0, merged + partner, partner - merged
+            )
+        merged = merged * signs / HEAD_DIM
     tl.store(
         output_ptr + row * stride_output_row + head * stride_output_head + dim_offsets,
         merged,
@@ -1495,7 +1603,9 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention cache and block table must be nonempty")
     if logical_indices.shape[1] <= 0:
         raise ValueError("QSA sparse attention requires a positive selection width")
-    if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
+    is_int4 = k_cache.dtype == torch.uint8
+    packing = 2 if is_int4 else 1
+    if q.shape[2] != packing * k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
@@ -1503,24 +1613,24 @@ def qsa_sparse_paged_attention(
     is_int8 = k_cache.dtype == torch.int8
     assert q.dtype in (torch.float16, torch.bfloat16)
     assert k_cache.dtype == v_cache.dtype
-    assert is_fp8 or is_int8 or k_cache.dtype == q.dtype, (
-        "QSA sparse attention requires matching 16-bit, FP8-e4m3, or INT8 K/V"
+    assert is_fp8 or is_int8 or is_int4 or k_cache.dtype == q.dtype, (
+        "QSA sparse attention requires matching 16-bit, FP8-e4m3, INT4 or INT8 K/V"
     )
-    if is_int8:
+    if is_int8 or is_int4:
         if k_scale_cache is None or v_scale_cache is None:
-            raise ValueError("QSA INT8 attention requires K/V scale caches")
+            raise ValueError("QSA quantized attention requires K/V scale caches")
         for scale_cache in (k_scale_cache, v_scale_cache):
             if (
                 scale_cache.shape != k_cache.shape[:3]
                 or scale_cache.dtype != torch.float32
                 or scale_cache.device != q.device
             ):
-                raise ValueError("QSA INT8 scale caches must match K/V token heads")
+                raise ValueError("QSA scale caches must match K/V token heads")
         k_scale_strides = k_scale_cache.stride()
         v_scale_strides = v_scale_cache.stride()
     else:
         if k_scale_cache is not None or v_scale_cache is not None:
-            raise ValueError("QSA scale caches require INT8 K/V caches")
+            raise ValueError("QSA scale caches require INT4 or INT8 K/V caches")
         k_scale_strides = v_scale_strides = (0, 0, 0)
     assert logical_indices.dtype == block_table.dtype == torch.int32
     assert token_to_req.dtype == torch.int32
@@ -1544,6 +1654,24 @@ def qsa_sparse_paged_attention(
         return out
 
     group_size = q.shape[1] // k_cache.shape[2]
+    fuse_query_rht = (
+        is_int4
+        and on_gfx906()
+        and q.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and q.shape[0] <= 8
+    )
+    rht_signs = None
+    if is_int4:
+        from vllm.v1.attention.ops.int4_per_token_head import single_rht
+
+        if fuse_query_rht:
+            from vllm.v1.attention.ops.int4_per_token_head import _get_rht_signs
+
+            rht_signs = _get_rht_signs(head_dim, 0, q.device)
+        else:
+            q = single_rht(q)
     block_m = triton.next_power_of_2(group_size)
     base_programs = q.shape[0] * k_cache.shape[2]
     cdna_version = get_cdna_version()
@@ -1586,6 +1714,17 @@ def qsa_sparse_paged_attention(
         block_n = 16
     if (
         on_gfx906()
+        and is_int4
+        and q.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and base_programs >= 32
+    ):
+        # INT4 dequantization raises register pressure; 16-column tiles avoid
+        # spills in the wide gfx906 attention kernel.
+        block_n, partial_warps = 16, 2
+    if (
+        on_gfx906()
         and q.dtype == torch.float16
         and not is_fp8
         and head_dim == 256
@@ -1602,6 +1741,16 @@ def qsa_sparse_paged_attention(
             target_splits = 4
         else:
             target_splits = 1
+    gfx906_int4_small_decode = (
+        on_gfx906()
+        and is_int4
+        and q.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and base_programs <= small_profile_limit
+    )
+    if gfx906_int4_small_decode:
+        partial_warps = 2
     # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
     # stage keeps the wide TP4 tile within that shared-memory budget.
     partial_stages = 1 if current_platform.is_rocm() else 2
@@ -1612,7 +1761,7 @@ def qsa_sparse_paged_attention(
         and q.dtype == torch.float16
         and head_dim == 256
         and group_size in (8, 12)
-        and block_n == 16
+        and block_n in (16, 64)
         and all(
             cache.data_ptr() % 4 == 0
             and all(stride % 4 == 0 for stride in cache.stride()[:3])
@@ -1626,9 +1775,31 @@ def qsa_sparse_paged_attention(
     # token strides match in 32-bit words. Handle each head's stride separately.
     words_per_page = k_cache.stride(0) // 4
     words_per_token = k_cache.stride(1) // 4
-    use_word_offsets = (
+    int4_word_offsets = (
+        on_gfx906()
+        and is_int4
+        and q.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and base_programs >= 2
+        and logical_indices.shape[1] > 1024
+        and logical_indices.numel()
+        <= _CACHE_WORD_OFFSETS_MAX_BYTES // torch.int32.itemsize
+        and k_cache.data_ptr() % 4 == 0
+        and v_cache.data_ptr() % 4 == 0
+        and k_cache.stride()[:2] == v_cache.stride()[:2]
+        and all(stride % 4 == 0 for stride in k_cache.stride()[:2])
+        and all(stride % 4 == 0 for stride in v_cache.stride()[:2])
+        and (words_per_page, words_per_token)
+        == k_scale_strides[:2]
+        == v_scale_strides[:2]
+        and (k_cache.shape[0] - 1) * words_per_page
+        + (k_cache.shape[1] - 1) * words_per_token
+        < 2**31
+    )
+    use_word_offsets = int4_word_offsets or (
         packed_int8
-        and base_programs > 512
+        and (base_programs > 512 or (group_size == 8 and base_programs >= 32))
         and logical_indices.shape[1] > 512
         and logical_indices.numel()
         <= _CACHE_WORD_OFFSETS_MAX_BYTES // torch.int32.itemsize
@@ -1640,6 +1811,13 @@ def qsa_sparse_paged_attention(
         + (k_cache.shape[1] - 1) * words_per_token
         < 2**31
     )
+    if block_n == 64:
+        # Keep the original wide-tile layout when packed offsets are unavailable.
+        packed_int8 = use_word_offsets
+    transpose_pv = use_word_offsets and (group_size == 12 or block_n == 64)
+    if transpose_pv:
+        partial_warps = 4
+        partial_stages = 2 if block_n == 16 else 1
     indices = logical_indices
     launch_options = {}
     if use_word_offsets:
@@ -1665,12 +1843,24 @@ def qsa_sparse_paged_attention(
             BLOCK=256,
             num_warps=4,
         )
+    if use_word_offsets or (packed_int8 and group_size == 8 and base_programs < 32):
+        # Interleave packed loads and FP16 conversion even when small decode
+        # grids resolve the cache addresses inside the attention kernel.
+        launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
+    if gfx906_int4_small_decode:
         launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
 
     num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
     # Avoid empty splits when the selection width is smaller than the profile.
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
     num_splits = min(max_useful_splits, target_splits)
+    fuse_inverse_rht = (
+        is_int4 and on_gfx906() and q.shape[0] <= small_profile_limit and num_splits > 1
+    )
+    if fuse_inverse_rht and rht_signs is None:
+        from vllm.v1.attention.ops.int4_per_token_head import _get_rht_signs
+
+        rht_signs = _get_rht_signs(head_dim, 0, q.device)
 
     # Split=1 writes output directly and compiles out all workspace accesses.
     if num_splits == 1:
@@ -1691,7 +1881,7 @@ def qsa_sparse_paged_attention(
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
     partial_kernel = (
         _qsa_sparse_paged_gqa_int8_gfx906_kernel
-        if use_gfx906_int8
+        if use_gfx906_int8 or (is_int4 and on_gfx906())
         else _qsa_sparse_paged_gqa_splitk_kernel
     )
     launch_qsa(
@@ -1708,6 +1898,7 @@ def qsa_sparse_paged_attention(
         partial_output,
         partial_lse,
         out,
+        rht_signs if rht_signs is not None else out,
         q.stride(0),
         q.stride(1),
         k_cache.stride(0),
@@ -1737,32 +1928,37 @@ def qsa_sparse_paged_attention(
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
         IS_INT8=is_int8,
+        IS_INT4=is_int4,
+        FUSE_QUERY_RHT=fuse_query_rht,
         query_positions_ptr=query_positions,
         PACKED_INT8=packed_int8,
         CACHE_WORD_OFFSETS=use_word_offsets,
+        TRANSPOSE_PV=transpose_pv,
         num_warps=partial_warps,
         num_stages=partial_stages,
         **launch_options,
     )
-    if num_splits == 1:
-        return out
-
-    launch_qsa(
-        _qsa_merge_splitk_kernel,
-        (q.shape[0], q.shape[1]),
-        partial_output,
-        partial_lse,
-        out,
-        out.stride(0),
-        out.stride(1),
-        q.shape[0],
-        HEAD_DIM=q.shape[2],
-        NUM_QUERY_HEADS=q.shape[1],
-        NUM_SPLITS=num_splits,
-        BLOCK_SPLITS=triton.next_power_of_2(num_splits),
-        num_warps=2,
-        num_stages=1,
-    )
+    if num_splits > 1:
+        launch_qsa(
+            _qsa_merge_splitk_kernel,
+            (q.shape[0], q.shape[1]),
+            partial_output,
+            partial_lse,
+            out,
+            rht_signs,
+            out.stride(0),
+            out.stride(1),
+            q.shape[0],
+            HEAD_DIM=q.shape[2],
+            NUM_QUERY_HEADS=q.shape[1],
+            NUM_SPLITS=num_splits,
+            BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+            INVERSE_RHT=fuse_inverse_rht,
+            num_warps=2,
+            num_stages=1,
+        )
+    if is_int4 and not fuse_inverse_rht:
+        single_rht(out, inverse=True, scale=1.0 / head_dim, out=out)
     return out
 
 
