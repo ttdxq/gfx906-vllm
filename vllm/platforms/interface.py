@@ -9,7 +9,7 @@ import os
 import platform
 import sys
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, NamedTuple, get_args
+from typing import TYPE_CHECKING, Any, NamedTuple, cast, get_args
 
 import torch
 
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from torch.distributed import PrefixStore, ProcessGroup
 
     from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config.cache import CacheDType
     from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.inputs import EngineInput
@@ -725,6 +726,20 @@ class Platform:
                 backends.append(b)
         return backends
 
+    @staticmethod
+    def _backend_for_kv_cache_dtype(
+        backends: "list[type[AttentionBackend]]", cache_dtype: "CacheDType"
+    ) -> "type[AttentionBackend]":
+        """Return a backend whose page layout matches the configured KV dtype."""
+        return next(
+            (
+                backend
+                for backend in backends
+                if backend.supports_kv_cache_dtype(cache_dtype)
+            ),
+            backends[0],
+        )
+
     @classmethod
     def _preferred_block_size_for_backends(
         cls,
@@ -810,6 +825,9 @@ class Platform:
         backend_classes = cls._find_non_ssm_backends(vllm_config)
         if not backend_classes:
             return
+        sizing_backend = cls._backend_for_kv_cache_dtype(
+            backend_classes, cast("CacheDType", cache_config.cache_dtype)
+        )
 
         # Phase 1: Pick a block size every attention backend supports (skip if
         # user set --block-size). Models can mix backends with disjoint
@@ -831,13 +849,13 @@ class Platform:
         # (may override user settings).
         pre_block_size = cache_config.block_size
         if model_config.is_hybrid:
-            cls._align_hybrid_block_size(vllm_config, backend_classes[0])
+            cls._align_hybrid_block_size(vllm_config, sizing_backend)
 
         # Phase 3: Align block/page sizes when multiple KV dtypes share the
         # block pool (e.g. nvfp4 primary + unquantized skip layers).
         # May override the user's --block-size.
         if cache_config.kv_cache_dtype_skip_layers:
-            cls._align_heterogeneous_kv_block_size(vllm_config, backend_classes[0])
+            cls._align_heterogeneous_kv_block_size(vllm_config, sizing_backend)
         cls._check_aligned_block_size(vllm_config, backend_classes, pre_block_size)
 
     @classmethod

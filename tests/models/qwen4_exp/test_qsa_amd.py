@@ -27,6 +27,7 @@ from vllm.platforms import current_platform
 from vllm.platforms.rocm import on_gfx906
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.kv_cache_interface import KVQuantMode
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(),
@@ -118,6 +119,109 @@ def test_qsa_post_load_refreshes_checkpoint_scales(tmp_path, dist_init) -> None:
         )
     assert layer._k_scale_float == 0.5
     assert layer._v_scale_float == 0.25
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_content_bytes"),
+    [
+        (KVQuantMode.INT4_PER_TOKEN_HEAD, 264),
+        (KVQuantMode.INT8_PER_TOKEN_HEAD, 520),
+        (KVQuantMode.FP8_PER_TOKEN_HEAD, 520),
+    ],
+)
+def test_qsa_quantized_spec_counts_storage_bytes(
+    mode: KVQuantMode, expected_content_bytes: int
+) -> None:
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    spec = AttentionSpec(
+        block_size=1,
+        num_kv_heads=2,
+        head_size=256,
+        dtype=torch.float16,
+        kv_quant_mode=mode,
+    )
+
+    packed = TritonAttentionBackend.customize_spec(spec)
+
+    assert packed.state_content_bytes == expected_content_bytes
+    assert packed.page_size_bytes == 2 * expected_content_bytes
+
+
+def test_hybrid_int4_kv_sizing_uses_primary_qsa_page(tmp_path, cpu_dist_init) -> None:
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import (
+        CacheConfig,
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpModel
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSABackend
+    from vllm.platforms.interface import Platform
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+    config = Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        vocab_size=128,
+        hidden_size=128,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        num_hidden_layers=2,
+        layer_types=["indexed_attention", "linear_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        hc_count=2,
+        hc_lowrank=16,
+        max_position_embeddings=128,
+        eos_token_id=1,
+        ple_layer_ids=[],
+    )
+    config.save_pretrained(tmp_path)
+    cache_config = CacheConfig(block_size=80, cache_dtype="int4_per_token_head")
+    model_config = ModelConfig(model=str(tmp_path), dtype="half", max_model_len=128)
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        cache_config=cache_config,
+        scheduler_config=SchedulerConfig(
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            max_num_seqs=1,
+            is_encoder_decoder=False,
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
+        Platform.update_block_size_for_backend(vllm_config)
+        primary_page_bytes = Qwen4ExpQSABackend.customize_spec(
+            AttentionSpec(
+                block_size=1,
+                num_kv_heads=model_config.get_num_kv_heads(vllm_config.parallel_config),
+                head_size=model_config.get_head_size(),
+                dtype=model_config.dtype,
+                kv_quant_mode=get_kv_quant_mode(cache_config.cache_dtype),
+            )
+        ).page_size_bytes
+
+    assert model_config.is_hybrid
+    assert cache_config.mamba_page_size_padded == (
+        cache_config.block_size * primary_page_bytes
+    )
 
 
 @pytest.mark.parametrize("indexer_budget", [16, 32])
