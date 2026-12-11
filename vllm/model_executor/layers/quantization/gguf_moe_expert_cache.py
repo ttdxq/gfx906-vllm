@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Packed expert residency using the idle prefill staging allocation.
 
-Enabled by default for eager FP16 GGUF MoE on gfx906 without microbatching.
+Enabled by default for eager FP16 GGUF MoE on gfx906 without microbatching,
+and single-request Qwen4Exp MTP=2 FULL decode graphs.
 Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. An explicit
 VLLM_GGUF_MOE_PREFILL_STAGING_MB caps residency capacity; otherwise eligible
 workers can grow the shared allocation within profiled memory headroom.
@@ -13,6 +14,8 @@ steps by default). Each refresh spreads packed expert copies across steps.
 import heapq
 import os
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import gcd
 
@@ -22,6 +25,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
     _STAGING,
     GGUFMoEStaging,
+    _stage_resident_experts,
 )
 from vllm.triton_utils import tl, triton
 
@@ -163,6 +167,44 @@ class ExpertCacheEntry:
 
 
 @triton.jit
+def _plan_decode_misses(
+    ids,
+    resident,
+    source1,
+    source2,
+    pointers1,
+    pointers2,
+    scratch1,
+    scratch2,
+    misses,
+    miss_count,
+    NUM_ROUTES: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    BYTES1: tl.constexpr,
+    BYTES2: tl.constexpr,
+    ROUTES: tl.constexpr,
+    EXPERTS: tl.constexpr,
+):
+    r = tl.arange(0, ROUTES)
+    e = tl.arange(0, EXPERTS)
+    ids = tl.load(ids + r, r < NUM_ROUTES, other=-1)
+    selected = tl.histogram(ids, EXPERTS) != 0
+    valid = e < NUM_EXPERTS
+    missing = valid & selected & ~tl.load(resident + e, valid, other=False)
+    slot = tl.cumsum(missing.to(tl.int32), 0) - 1
+    tl.store(misses + slot, e, missing)
+    tl.store(miss_count, tl.sum(missing.to(tl.int32), 0))
+    if BYTES1:
+        original = tl.load(source1 + e, valid, other=0)
+        staged = scratch1.to(tl.int64) + slot.to(tl.int64) * BYTES1
+        tl.store(pointers1 + e, tl.where(missing, staged, original), valid)
+    if BYTES2:
+        original = tl.load(source2 + e, valid, other=0)
+        staged = scratch2.to(tl.int64) + slot.to(tl.int64) * BYTES2
+        tl.store(pointers2 + e, tl.where(missing, staged, original), valid)
+
+
+@triton.jit
 def _invalidate_staging_prefix(
     resident,
     slots,
@@ -262,8 +304,35 @@ def _copy_pending_experts(
         tl.store(cached + slot * EXPERT_ELEMENTS + within, value, valid)
 
 
+@triton.jit
+def _publish_expert_pointers(
+    slots,
+    pointers1,
+    pointers2,
+    weight1,
+    weight2,
+    cached1,
+    cached2,
+    EXPERTS: tl.constexpr,
+    BYTES1: tl.constexpr,
+    BYTES2: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    expert = tl.arange(0, BLOCK).to(tl.int64)
+    valid = expert < EXPERTS
+    slot = tl.load(slots + expert, valid, other=-1).to(tl.int64)
+    if BYTES1:
+        host = weight1.to(tl.int64) + expert * BYTES1
+        device = cached1.to(tl.int64) + slot * BYTES1
+        tl.store(pointers1 + expert, tl.where(slot >= 0, device, host), valid)
+    if BYTES2:
+        host = weight2.to(tl.int64) + expert * BYTES2
+        device = cached2.to(tl.int64) + slot * BYTES2
+        tl.store(pointers2 + expert, tl.where(slot >= 0, device, host), valid)
+
+
 class GGUFMoEExpertCache:
-    """One eager stream owns the shared staging/cache storage on this device.
+    """One execution stream owns the shared staging/cache storage on this device.
 
     Prefill invalidates residents covered by its staging prefix. Decode uses
     prefill routes to seed residency and updates it as decode routes accumulate.
@@ -274,36 +343,40 @@ class GGUFMoEExpertCache:
         self.device = device
         self.pool = pool
         self.entries: dict[tuple[int, int], ExpertCacheEntry] = {}
+        self._offloaded_weight_bytes = 0
         self.phase = "prefill"
         self.ready = False
         self.steps = 0
         self.refreshes = 0
         self.generation = -1
         self.stream: int | None = None
+        self.capturing_decode = False
+        self.graph_decode_widths: set[int] = set()
+        self._graph_capture_stream: torch.cuda.Stream | None = None
         self.next_refresh = 1
         self._pending_refresh: deque[tuple[ExpertCacheEntry, int, int]] = deque()
         self._decay_on_refresh = True
         self.staging_prefix = 0
         self.staging_sources: dict[int, tuple[torch.Tensor, int]] = {}
+        self.async_route_snapshot = os.getenv("VLLM_GGUF_MOE_ASYNC_ROUTES", "0") == "1"
+        self.fused_refresh_pointers = (
+            os.getenv("VLLM_GGUF_MOE_REFRESH_POINTERS", "0") == "1"
+        )
+        self._route_snapshot: tuple[torch.Tensor, torch.cuda.Event] | None = None
+        self.decode_scratch: list[torch.Tensor | None] = [None, None]
+        self.decode_pointers: list[torch.Tensor | None] = [None, None]
+        self.decode_misses: torch.Tensor | None = None
+        self.decode_miss_count: torch.Tensor | None = None
         self.refresh_interval = max(
             1, int(os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "256"))
         )
 
-    def observe(
+    def _get_entry(
         self,
         w1: torch.Tensor,
         w2: torch.Tensor,
-        ids: torch.Tensor,
-        decode_token_limit: int = 1,
-        *,
-        offloaded: tuple[bool, bool] = (True, True),
-        is_decode: bool | None = None,
-    ) -> ExpertCacheEntry | None:
-        stream = torch.cuda.current_stream(self.device)
-        if self.stream is None:
-            self.stream = stream.cuda_stream
-        if self.stream != stream.cuda_stream:
-            raise RuntimeError("GGUF expert residency requires one eager model stream")
+        offloaded: tuple[bool, bool],
+    ) -> ExpertCacheEntry:
         key = (w1.data_ptr(), w2.data_ptr())
         if key not in self.entries:
             self.ready = False
@@ -323,16 +396,161 @@ class GGUFMoEExpertCache:
                 torch.full((experts,), -1, device=self.device, dtype=torch.int32),
                 offloaded=offloaded,
             )
-        entry = self.entries[key]
+            self._offloaded_weight_bytes += experts * self.entries[key].pair_bytes
+        return self.entries[key]
+
+    def _execution_stream(self) -> torch.cuda.Stream:
+        stream = torch.cuda.current_stream(self.device)
+        if self.stream is None:
+            self.stream = stream.cuda_stream
+        if self.stream != stream.cuda_stream:
+            raise RuntimeError("GGUF expert residency requires one eager model stream")
+        return stream
+
+    def can_observe_on_current_stream(self) -> bool:
+        return (
+            not self.graph_decode_widths
+            or self.stream == torch.cuda.current_stream(self.device).cuda_stream
+        )
+
+    def _advance_decode(self, stream: torch.cuda.Stream, new_step: bool) -> None:
+        first_decode = self.phase == "prefill"
+        self.phase = "decode"
+        if self.generation != self.pool.generation:
+            self.ready = False
+        if new_step:
+            self.steps += 1
+        if not self.ready:
+            self._route_snapshot = None
+            self._fill(stream, first_decode)
+        elif new_step and self._pending_refresh:
+            with self.pool.lock:
+                self._refresh_layers()
+        elif new_step and self.steps >= self.next_refresh:
+            if not self.async_route_snapshot or len(self.entries) == 1:
+                self._fill(stream)
+            elif self._route_snapshot is not None:
+                counts, done = self._route_snapshot
+                if done.query():
+                    self._route_snapshot = None
+                    self._fill(stream, route_counts=counts)
+
+    @staticmethod
+    def _record_routes(
+        entry: ExpertCacheEntry, ids: torch.Tensor, decode: bool
+    ) -> None:
+        _observe_routes[(triton.cdiv(ids.numel(), 256),)](
+            ids,
+            entry.counts,
+            entry.resident,
+            entry.stats,
+            N=ids.numel(),
+            PAIR_BYTES=entry.pair_bytes,
+            DECODE=decode,
+            BLOCK=256,
+        )
+
+    def _maybe_snapshot(self, stream: torch.cuda.Stream) -> None:
+        if (
+            self.async_route_snapshot
+            and self.ready
+            and self.steps + 1 >= self.next_refresh
+            and self._route_snapshot is None
+            and not self._pending_refresh
+            and len(self.entries) > 1
+        ):
+            counts = torch.cat([entry.counts for entry in self.entries.values()])
+            host = torch.empty_like(counts, device="cpu", pin_memory=True)
+            host.copy_(counts, non_blocking=True)
+            done = torch.cuda.Event()
+            done.record(stream)
+            self._route_snapshot = host, done
+
+    @contextmanager
+    def capture_decode(self) -> Iterator[None]:
+        stream = self._execution_stream()
+        if self.pool.done is not None:
+            stream.wait_event(self.pool.done)
+        if self.generation != self.pool.generation:
+            self._discard_resident_pointers()
+        self.capturing_decode = True
+        self.graph_decode_widths.clear()
+        try:
+            yield
+        finally:
+            self.capturing_decode = False
+            if self._graph_capture_stream is not None:
+                stream.wait_stream(self._graph_capture_stream)
+                self._graph_capture_stream = None
+
+    def graph_pointers(
+        self,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        ids: torch.Tensor,
+        offloaded: tuple[bool, bool],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if torch.cuda.is_current_stream_capturing():
+            # The preceding eager warmup creates these buffers outside the graph.
+            entry = self.entries[w1.data_ptr(), w2.data_ptr()]
+            self.graph_decode_widths.add(ids.shape[0])
+        else:
+            self._graph_capture_stream = torch.cuda.current_stream(self.device)
+            entry = self._get_entry(w1, w2, offloaded)
+        entry.routes_per_token = ids.shape[1]
+        self._record_routes(entry, ids, True)
+        return entry.pointers
+
+    def prepare_graph_replay(self, num_tokens: int) -> None:
+        if num_tokens not in self.graph_decode_widths:
+            return
+        stream = self._execution_stream()
+        if self.pool.done is not None:
+            stream.wait_event(self.pool.done)
+        self._maybe_snapshot(stream)
+        self._advance_decode(stream, True)
+        if self.ready and self.pool.buffer is not None:
+            self.pool.buffer.record_stream(stream)
+        else:
+            # A graph always loads addresses from the table, including when
+            # allocating a new cache pool fails after the old pool was released.
+            self._discard_resident_pointers()
+
+    def _discard_resident_pointers(self) -> None:
+        self.ready = False
+        self._pending_refresh.clear()
+        for entry in self.entries.values():
+            if entry.slots:
+                self._reset_pointers(entry)
+                entry.resident.zero_()
+                entry.expert_slots.fill_(-1)
+                entry.slots = 0
+                entry.layout = None
+
+    def observe(
+        self,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        ids: torch.Tensor,
+        decode_token_limit: int = 1,
+        *,
+        offloaded: tuple[bool, bool] = (True, True),
+        is_decode: bool | None = None,
+    ) -> ExpertCacheEntry | None:
+        stream = self._execution_stream()
+        entry = self._get_entry(w1, w2, offloaded)
         entry.routes_per_token = ids.shape[1]
         decode = (
             is_decode
             if is_decode is not None
             else (0 < ids.shape[0] <= decode_token_limit)
         )
+        key = (w1.data_ptr(), w2.data_ptr())
+        new_step = decode and key == next(iter(self.entries))
         if not decode:
             if self.phase == "decode":
                 self._pending_refresh.clear()
+                self._route_snapshot = None
                 for value in self.entries.values():
                     value.counts.zero_()
                     value.stats.zero_()
@@ -341,31 +559,95 @@ class GGUFMoEExpertCache:
             self.phase = "prefill"
             self.ready = False
         else:
-            first_decode = self.phase == "prefill"
-            self.phase = "decode"
-            if self.generation != self.pool.generation:
-                self.ready = False
-            new_step = key == next(iter(self.entries))
-            if new_step:
-                self.steps += 1
-            if not self.ready:
-                self._fill(stream, first_decode)
-            elif new_step and self._pending_refresh:
-                with self.pool.lock:
-                    self._refresh_layers()
-            elif new_step and self.steps >= self.next_refresh:
-                self._fill(stream)
-        _observe_routes[(triton.cdiv(ids.numel(), 256),)](
-            ids,
-            entry.counts,
-            entry.resident,
-            entry.stats,
-            N=ids.numel(),
-            PAIR_BYTES=entry.pair_bytes,
-            DECODE=decode and self.ready,
-            BLOCK=256,
-        )
+            self._advance_decode(stream, new_step)
+        self._record_routes(entry, ids, decode and self.ready)
+        if decode and (
+            key == next(reversed(self.entries))
+            or (new_step and self.steps >= self.next_refresh)
+        ):
+            self._maybe_snapshot(stream)
         return entry if decode and self.ready and entry.slots else None
+
+    def prefers_decode_staging(self) -> bool:
+        # At high residency, scanning routes and staging a few misses can cost
+        # more than indirect host reads. Use the current, possibly loaned pool.
+        buffer = self.pool.buffer
+        return (
+            buffer is not None and 0 < 3 * buffer.nbytes <= self._offloaded_weight_bytes
+        )
+
+    def stage_decode_misses(
+        self, entry: ExpertCacheEntry, topk_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Copy each routed host expert once without changing residency."""
+        experts = entry.resident.numel()
+        routes = topk_ids.numel()
+        if routes > 64 or experts > 2048 or entry.slots == experts:
+            return entry.pointers
+        slots = min(experts, routes)
+        strides = tuple(
+            w.stride(0) * w.element_size() if host else 0
+            for w, host in zip(entry.weights, entry.offloaded, strict=True)
+        )
+        if slots * sum(strides) > self.pool.max_bytes:
+            return entry.pointers
+        try:
+            if self.decode_misses is None or slots > self.decode_misses.numel():
+                self.decode_misses = torch.empty(
+                    slots, dtype=torch.int32, device=self.device
+                )
+            if self.decode_miss_count is None:
+                self.decode_miss_count = torch.empty(
+                    1, dtype=torch.int32, device=self.device
+                )
+            for i, stride in enumerate(strides):
+                if not stride:
+                    continue
+                scratch = self.decode_scratch[i]
+                if scratch is None or slots * stride > scratch.numel():
+                    self.decode_scratch[i] = torch.empty(
+                        slots * stride, dtype=torch.uint8, device=self.device
+                    )
+                pointers = self.decode_pointers[i]
+                if pointers is None or experts > pointers.numel():
+                    self.decode_pointers[i] = torch.empty(
+                        experts, dtype=torch.int64, device=self.device
+                    )
+        except torch.cuda.OutOfMemoryError:
+            return entry.pointers
+
+        _plan_decode_misses[(1,)](
+            topk_ids,
+            entry.resident,
+            *entry.pointers,
+            *self.decode_pointers,
+            *self.decode_scratch,
+            self.decode_misses,
+            self.decode_miss_count,
+            routes,
+            experts,
+            *strides,
+            triton.next_power_of_2(routes),
+            triton.next_power_of_2(experts),
+        )
+        staged = list(entry.pointers)
+        for i, stride in enumerate(strides):
+            if not stride:
+                continue
+            _stage_resident_experts[(min(64, triton.cdiv(stride, 1024)), slots)](
+                entry.pointers[i],
+                self.decode_misses,
+                self.decode_scratch[i],
+                EXPERT_BYTES=stride,
+                ALIGNMENT=gcd(entry.weights[i].data_ptr(), stride, 4),
+                COMPACT=True,
+                BLOCK=256,
+                active_count=self.decode_miss_count,
+            )
+            pointers = self.decode_pointers[i]
+            assert pointers is not None
+            staged[i] = pointers[:experts]
+        return staged[0], staged[1]
 
     def prepare_staging(
         self, scratch_bytes: int
@@ -464,10 +746,7 @@ class GGUFMoEExpertCache:
         if self.pool.max_bytes <= 0:
             return 0
         current = self.pool.buffer.numel() if self.pool.buffer is not None else 0
-        weights = sum(
-            entry.counts.numel() * entry.pair_bytes for entry in self.entries.values()
-        )
-        return max(0, weights - current)
+        return max(0, self._offloaded_weight_bytes - current)
 
     def restore_pool(self, buffer: torch.Tensor, limit: int) -> None:
         """End a decode loan before prefill reuses the shared staging buffer."""
@@ -478,20 +757,30 @@ class GGUFMoEExpertCache:
             self.ready = False
             self._pending_refresh.clear()
 
-    def sample_routes(self) -> tuple[list[list[float]], list[int]]:
+    def sample_routes(
+        self, counts: torch.Tensor | None = None
+    ) -> tuple[list[list[float]], list[int]]:
         entries = list(self.entries.values())
-        counts = torch.cat([entry.counts for entry in entries]).cpu().tolist()
+        if counts is None:
+            counts = torch.cat([entry.counts for entry in entries]).cpu()
+        values_by_expert = counts.tolist()
         rates = []
         start = 0
         for entry in entries:
             end = start + entry.counts.numel()
-            values = counts[start:end]
+            values = values_by_expert[start:end]
             scale = entry.routes_per_token / max(sum(values), 1)
             rates.append([value * scale for value in values])
             start = end
         return rates, [entry.pair_bytes for entry in entries]
 
-    def _fill(self, stream: torch.cuda.Stream, first_decode: bool = False) -> None:
+    def _fill(
+        self,
+        stream: torch.cuda.Stream,
+        first_decode: bool = False,
+        *,
+        route_counts: torch.Tensor | None = None,
+    ) -> None:
         # A short decode sample must not freeze the prompt's expert selection
         # for a full steady-state interval. Double the observation window until
         # reaching the configured limit, without per-token host readbacks.
@@ -525,7 +814,7 @@ class GGUFMoEExpertCache:
                     for entry in entries
                 ]
             if len(entries) > 1:
-                rates, pair_bytes = self.sample_routes()
+                rates, pair_bytes = self.sample_routes(route_counts)
                 capacities = _allocate_slots(
                     rates,
                     pair_bytes,
@@ -623,10 +912,12 @@ class GGUFMoEExpertCache:
             BLOCK=triton.next_power_of_2(entry.counts.numel()),
         )
         entry.expert_slots = new_slots
-        self._reset_pointers(entry)
-        for weight, pointers, offloaded in zip(
-            entry.weights, entry.pointers, entry.offloaded, strict=True
-        ):
+        if not self.fused_refresh_pointers:
+            self._reset_pointers(entry)
+        cached_weights: list[torch.Tensor | None] = [None, None]
+        packed_bytes = [0, 0]
+        for index, weight in enumerate(entry.weights):
+            offloaded = entry.offloaded[index]
             if not offloaded:
                 continue
             expert_bytes = weight[0].numel() * weight.element_size()
@@ -645,13 +936,30 @@ class GGUFMoEExpertCache:
                 EXPERT_ELEMENTS=weight[0].numel(),
                 BLOCK=4096,
             )
-            addresses = (
-                torch.arange(slots, device=storage.device, dtype=torch.int64)
-                * expert_bytes
-                + cached.data_ptr()
-            )
-            pointers.scatter_(0, entry.slot_experts.to(torch.int64), addresses)
+            if self.fused_refresh_pointers:
+                cached_weights[index] = cached
+                packed_bytes[index] = expert_bytes
+            else:
+                addresses = (
+                    torch.arange(slots, device=storage.device, dtype=torch.int64)
+                    * expert_bytes
+                    + cached.data_ptr()
+                )
+                entry.pointers[index].scatter_(
+                    0, entry.slot_experts.to(torch.int64), addresses
+                )
             offset += size
+        if self.fused_refresh_pointers:
+            experts = entry.expert_slots.numel()
+            _publish_expert_pointers[(1,)](
+                entry.expert_slots,
+                *entry.pointers,
+                *entry.weights,
+                *cached_weights,
+                experts,
+                *packed_bytes,
+                triton.next_power_of_2(experts),
+            )
         entry.layout = layout
 
 

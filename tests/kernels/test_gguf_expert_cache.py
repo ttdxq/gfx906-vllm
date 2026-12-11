@@ -64,6 +64,61 @@ def test_flash_gguf_default_policy_uses_text_config(tmp_path, variant):
     )
 
 
+@pytest.mark.parametrize("variant", ["default", "disabled", "eager", "batch", "mtp1"])
+def test_expert_graph_default_respects_execution_overrides(
+    tmp_path, monkeypatch, variant
+):
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import (
+        ModelConfig,
+        ParallelConfig,
+        SchedulerConfig,
+        SpeculativeConfig,
+    )
+    from vllm.model_executor.layers.quantization.gguf_moe_staging import (
+        supports_gfx906_gguf_expert_graph,
+    )
+
+    monkeypatch.delenv("VLLM_GGUF_MOE_EXPERT_GRAPH", raising=False)
+    monkeypatch.delenv("VLLM_GGUF_MOE_EXPERT_CACHE", raising=False)
+    Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        eos_token_id=1,
+        ple_layer_ids=[],
+        num_nextn_predict_layers=1,
+    ).save_pretrained(tmp_path)
+    model = ModelConfig(
+        model=str(tmp_path),
+        dtype="half",
+        max_model_len=4096,
+        quantization="gguf",
+        enforce_eager=variant == "eager",
+    )
+    parallel = ParallelConfig()
+    scheduler = SchedulerConfig(
+        max_num_seqs=2 if variant == "batch" else 1,
+        max_model_len=4096,
+        is_encoder_decoder=False,
+    )
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=1 if variant == "mtp1" else 2,
+        target_model_config=model,
+        target_parallel_config=parallel,
+    )
+    if variant == "disabled":
+        monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_GRAPH", "0")
+    supported = False
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        supported = on_gfx906()
+    assert supports_gfx906_gguf_expert_graph(model, parallel, scheduler, spec) == (
+        variant == "default" and supported
+    )
+
+
 @pytest.mark.parametrize("top_k", [2, 10])
 @pytest.mark.parametrize(
     "num_tokens,experts", [(1, 16), (2, 16), (3, 16), (5, 16), (12, 96)]
@@ -126,10 +181,18 @@ def test_cached_fused_moe_matches_original(
 
 
 @pytest.mark.parametrize("interval", [1, 4])
+@pytest.mark.parametrize("async_routes", [False, True])
+@pytest.mark.parametrize("fused_refresh_pointers", [False, True])
 @torch.inference_mode()
-def test_expert_cache_retains_refreshes_and_rebuilds(monkeypatch, interval):
+def test_expert_cache_retains_refreshes_and_rebuilds(
+    monkeypatch, interval, async_routes, fused_refresh_pointers
+):
     """Exercise real UVA misses, retained HBM hits and prefill scratch reuse."""
     monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", str(interval))
+    monkeypatch.setenv("VLLM_GGUF_MOE_ASYNC_ROUTES", str(int(async_routes)))
+    monkeypatch.setenv(
+        "VLLM_GGUF_MOE_REFRESH_POINTERS", str(int(fused_refresh_pointers))
+    )
     device = torch.device("cuda", torch.cuda.current_device())
     layers = []
     for i in range(2):
@@ -221,6 +284,88 @@ def test_expert_cache_retains_refreshes_and_rebuilds(monkeypatch, interval):
 
 
 @torch.inference_mode()
+def test_expert_graph_replays_after_staging_reuses_resident_memory(monkeypatch):
+    """Captured MMVQ must read the refreshed addresses after prefill reuse."""
+    from vllm.model_executor.layers.quantization import gguf as gg
+    from vllm.model_executor.layers.quantization import gguf_moe_expert_cache as ec
+    from vllm.model_executor.layers.quantization import gguf_moe_staging as gs
+
+    if not current_platform.is_rocm():
+        pytest.skip("expert graph uses the ROCm GGUF kernels")
+    from vllm.platforms.rocm import on_gfx906
+
+    if not on_gfx906():
+        pytest.skip("expert graph requires gfx906")
+    monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE", "1")
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    torch.manual_seed(713)
+    layer = torch.nn.Module()
+    for name, shape in (("w1", (8, 512, 256)), ("w2", (8, 256, 256))):
+        data = gguf.quantize(
+            (torch.randn(shape) * 0.01).numpy(), gguf.GGMLQuantizationType.Q8_0
+        )
+        layer.register_parameter(
+            name, torch.nn.Parameter(torch.from_numpy(data).to(device), False)
+        )
+    UVAOffloader(2**30, {"w1", "w2"}).wrap_modules(iter([layer]))
+    pool = GGUFMoEStaging(device, 2 * (layer.w1[0].numel() + layer.w2[0].numel()))
+    cache = GGUFMoEExpertCache(device, pool)
+    monkeypatch.setitem(gs._STAGING, device, pool)
+    monkeypatch.setitem(ec._CACHES, device, cache)
+    routes = torch.tensor([[2, 3]] * 3, device=device, dtype=torch.int32)
+    x = torch.randn(3, 256, device=device, dtype=torch.float16)
+    gains = torch.full((3, 2), 0.5, device=device)
+
+    def forward():
+        return gg._fused_moe_gguf(
+            x, layer.w1, layer.w2, gains, routes, 8, 8, "silu", True, True
+        )
+
+    def replay_and_check():
+        expected = torch.ops._C.ggml_moe_decode_silu(
+            x, layer.w1, layer.w2, routes, gains, 8, 8, None, None
+        )
+        cache.prepare_graph_replay(3)
+        graph.replay()
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+    current = torch.cuda.current_stream()
+    capture = torch.cuda.Stream()
+    with cache.capture_decode():
+        capture.wait_stream(current)
+        with torch.cuda.stream(capture):
+            forward()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture):
+            output = forward()
+
+    entry = next(iter(cache.entries.values()))
+    addresses = tuple(p.data_ptr() for p in entry.pointers)
+    replay_and_check()
+    assert entry.resident[2] and entry.resident[3]
+    routes.copy_(torch.tensor([[1, 5], [1, 5], [-1, 5]], device=device))
+    cache.observe(layer.w1, layer.w2, routes, offloaded=(True, True), is_decode=False)
+    with pool.lease():
+        assert pool.buffer is not None
+        pool.buffer.fill_(255)
+    replay_and_check()
+    assert entry.resident[1] and entry.resident[5]
+    assert cache.steps == 1
+    assert tuple(p.data_ptr() for p in entry.pointers) == addresses
+
+    assert pool.buffer is not None
+    replacement = torch.full_like(pool.buffer, 255)
+    cache.restore_pool(replacement, replacement.numel())
+    replay_and_check()
+    assert tuple(p.data_ptr() for p in entry.pointers) == addresses
+
+    cache.restore_pool(torch.empty(0, device=device, dtype=torch.uint8), 0)
+    replay_and_check()
+    assert not entry.resident.any()
+    assert tuple(p.data_ptr() for p in entry.pointers) == addresses
+
+
+@torch.inference_mode()
 def test_padding_routes_survive_compact_staging_without_counting_as_experts():
     device = torch.device("cuda", torch.accelerator.current_device_index())
     w1 = torch.arange(8, dtype=torch.uint8, device=device).view(8, 1, 1)
@@ -241,6 +386,66 @@ def test_padding_routes_survive_compact_staging_without_counting_as_experts():
         torch.testing.assert_close(remapped >= 0, routes >= 0)
         valid = routes >= 0
         torch.testing.assert_close(staged[remapped[valid]], w1[routes[valid]])
+
+
+@pytest.mark.parametrize("offloaded", [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize("fused_refresh_pointers", [False, True])
+@pytest.mark.parametrize("pool_slots", [6, 7])
+@torch.inference_mode()
+def test_decode_stages_unique_misses_with_padding(
+    monkeypatch, offloaded, fused_refresh_pointers, pool_slots
+):
+    from vllm.platforms.rocm import on_gfx906
+
+    if not current_platform.is_rocm() or not on_gfx906():
+        pytest.skip("Requires gfx906 fused GGUF MoE decode")
+    monkeypatch.setenv(
+        "VLLM_GGUF_MOE_REFRESH_POINTERS", str(int(fused_refresh_pointers))
+    )
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    layer = torch.nn.Module()
+    quant_types = (gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.Q5_0)
+    for name, shape, quant in zip(
+        ("w1", "w2"), ((20, 64, 256), (20, 256, 32)), quant_types, strict=True
+    ):
+        packed = gguf.quantize((torch.randn(shape) * 0.01).numpy(), quant)
+        layer.register_parameter(
+            name,
+            torch.nn.Parameter(
+                torch.from_numpy(packed).to(device), requires_grad=False
+            ),
+        )
+    UVAOffloader(
+        2**30,
+        {name for name, host in zip(("w1", "w2"), offloaded, strict=True) if host},
+    ).wrap_modules(iter([layer]))
+    pair_bytes = sum(
+        weight[0].nbytes
+        for weight, host in zip(layer.parameters(), offloaded, strict=True)
+        if host
+    )
+    cache = GGUFMoEExpertCache(device, GGUFMoEStaging(device, pool_slots * pair_bytes))
+    prompt = torch.tensor(
+        [[0, 1], [0, 2], [3, 4], [5, 6], [0, 7]], device=device, dtype=torch.int32
+    )
+    cache.observe(layer.w1, layer.w2, prompt, offloaded=offloaded, is_decode=False)
+    ids = torch.tensor([[0, 11, -1], [11, 12, 0]], dtype=torch.int32, device=device)
+    entry = cache.observe(layer.w1, layer.w2, ids, offloaded=offloaded, is_decode=True)
+    assert entry is not None
+    assert cache.prefers_decode_staging() == (pool_slots == 6)
+    x = torch.randn(2, 256, device=device, dtype=torch.float16)
+    routing_weights = torch.full(ids.shape, 1 / 3, device=device)
+    args = (x, layer.w1, layer.w2, ids, routing_weights, *map(int, quant_types))
+    expected = torch.ops._C.ggml_moe_decode_silu(*args, *entry.pointers).clone()
+    staged = cache.stage_decode_misses(entry, ids)
+    actual = torch.ops._C.ggml_moe_decode_silu(*args, *staged)
+
+    assert cache.decode_miss_count.item() == 2
+    assert cache.decode_misses[:2].tolist() == [11, 12]
+    for pointers, original, host in zip(staged, entry.pointers, offloaded, strict=True):
+        changed = (pointers != original).nonzero().flatten().tolist()
+        assert changed == ([11, 12] if host else [])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @torch.inference_mode()
@@ -556,6 +761,7 @@ def test_expert_cache_growth_accounts_for_old_and_new_storage(
 @torch.inference_mode()
 def test_expert_cache_growth_respects_spare_bytes_and_rebuilds():
     device = torch.device("cuda", torch.cuda.current_device())
+    free_bytes = 512 << 20
     weights = tuple(
         torch.full((8, 1024, 8192), value, dtype=torch.uint8, device=device)
         for value in (19, 37)
@@ -566,17 +772,22 @@ def test_expert_cache_growth_respects_spare_bytes_and_rebuilds():
     cache.observe(*weights, prompt)
     cache.observe(*weights, prompt[:1])
     old_storage = pool.buffer.data_ptr()
-    assert cache.reserve_extra_memory(0) == 0
-    assert cache.reserve_extra_memory(16 << 20) == 0
-    assert cache.reserve_extra_memory(1 << 30, capacity_limit=64 << 20) == 0
+    assert cache.reserve_extra_memory(0, free_bytes=free_bytes) == 0
+    assert cache.reserve_extra_memory(16 << 20, free_bytes=free_bytes) == 0
+    assert (
+        cache.reserve_extra_memory(
+            1 << 30, free_bytes=free_bytes, capacity_limit=64 << 20
+        )
+        == 0
+    )
     assert pool.buffer.data_ptr() == old_storage
-    assert cache.reserve_extra_memory(64 << 20) == 64 << 20
+    assert cache.reserve_extra_memory(64 << 20, free_bytes=free_bytes) == 64 << 20
     assert pool.buffer.numel() == 128 << 20
     assert not cache.ready
     entry = cache.observe(*weights, prompt[:1])
     assert entry.slots == 8
     assert entry.resident.all()
-    assert cache.reserve_extra_memory(1 << 30) == 0
+    assert cache.reserve_extra_memory(1 << 30, free_bytes=free_bytes) == 0
     assert pool.buffer[: 64 << 20].eq(19).all()
     assert pool.buffer[64 << 20 :].eq(37).all()
 

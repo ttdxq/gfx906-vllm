@@ -105,6 +105,7 @@ from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.flashinfer import warn_if_flashinfer_kernels_missing
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.gpu_sync_debug import enable_gpu_sync_check, with_gpu_sync_check
+from vllm.utils.math_utils import round_up
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import (
     MemoryProfilingResult,
@@ -1905,6 +1906,13 @@ class Worker(WorkerBase):
                 1000 * (time.perf_counter() - start),
             )
 
+    def _next_deferred_kv_chunk(self, committed_blocks: int) -> int:
+        # After trimming to the last readable block, finish that chunk first.
+        return min(
+            round_up(committed_blocks + 1, self._deferred_kv_step_blocks),
+            self._deferred_kv_blocks,
+        )
+
     def _resize_deferred_kv_cache(self, output: "SchedulerOutput") -> None:
         kv_cache = self.model_runner.extensible_kv_cache
         floor = output.kv_backed_block_floor
@@ -1928,8 +1936,9 @@ class Worker(WorkerBase):
             return
         if required > self._deferred_kv_blocks:
             raise RuntimeError("Scheduler requested a block beyond the KV capacity")
-        next_chunk = kv_cache.num_committed_blocks + self._deferred_kv_step_blocks
-        num_blocks = min(max(required, next_chunk), self._deferred_kv_blocks)
+        num_blocks = max(
+            required, self._next_deferred_kv_chunk(kv_cache.num_committed_blocks)
+        )
         keep_loan = False
         if self._gguf_decode_loan_base is not None:
             base_limit = self._gguf_decode_loan_kv_limit or kv_cache.torch_memory_limit
@@ -2012,10 +2021,7 @@ class Worker(WorkerBase):
         if self._deferred_kv_blocks:
             # Leave the next mapping increment available. Otherwise a single
             # new block can force an entire hot expert pool to be rebuilt.
-            next_chunk = min(
-                self._deferred_kv_blocks,
-                kv_cache.num_committed_blocks + self._deferred_kv_step_blocks,
-            )
+            next_chunk = self._next_deferred_kv_chunk(kv_cache.num_committed_blocks)
             next_footprint = kv_cache.physical_bytes_for(next_chunk)
             next_growth_bytes = next_footprint - kv_cache.physical_bytes_for(
                 kv_cache.num_committed_blocks

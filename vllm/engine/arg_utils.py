@@ -2960,12 +2960,29 @@ class EngineArgs:
             )
             if cpu_offload_gb > 0:
                 cpu_offload_params = {"experts"}
-                model_config.enforce_eager = True
-                logger.info(
-                    "Estimated %.2f GiB per GPU for GGUF expert offload. "
-                    "Using eager execution for the expert cache.",
-                    cpu_offload_gb,
+                from vllm.config import CompilationMode, CUDAGraphMode
+                from vllm.model_executor.layers.quantization.gguf_moe_staging import (
+                    supports_gfx906_gguf_expert_graph,
                 )
+
+                if supports_gfx906_gguf_expert_graph(
+                    model_config, parallel_config, scheduler_config, speculative_config
+                ):
+                    compilation_config.mode = CompilationMode.NONE
+                    compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+                    logger.info(
+                        "Estimated %.2f GiB per GPU for GGUF expert offload. "
+                        "Using FULL decode graphs with resident experts. Set "
+                        "VLLM_GGUF_MOE_EXPERT_GRAPH=0 to use eager execution.",
+                        cpu_offload_gb,
+                    )
+                else:
+                    model_config.enforce_eager = True
+                    logger.info(
+                        "Estimated %.2f GiB per GPU for GGUF expert offload. "
+                        "Using eager execution for the expert cache.",
+                        cpu_offload_gb,
+                    )
 
         offload_config = OffloadConfig(
             offload_backend=self.offload_backend,

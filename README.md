@@ -304,7 +304,7 @@ print(message.content or "")
 
 - 先用默认配置与 `--max-model-len auto`，查看日志中的上下文、prefill 分块、Graph 和卸载结果。
 - **显存紧张且需要长上下文时，可以启用 INT8 KV 缓存。** 使用 `--kv-cache-dtype int8_per_token_head`，在相同的显存预算下可缓存更多 token。INT8 KV 量化可能造成精度损失，建议用实际业务输入验证输出质量。
-- **专家能留在显存时保留默认 Graph；需要专家卸载时保留自动卸载路径。** 后者不要显式指定 `--cpu-offload-gb`、`--cpu-offload-params`、编译模式或 Graph 参数；纯文本且自动估算发现装不下时，程序会卸载 `experts` 并切到 eager。开启视觉时，改为手动设置卸载量，例如已测 Flash TP2 的 `--cpu-offload-gb 9 --cpu-offload-params experts --enforce-eager`，容量须按显卡调整。只跑文本则可加 `--language-model-only` 恢复自动估算。
+- **专家能留在显存时保留默认 Graph，需要专家卸载时保留自动卸载路径。** 自动卸载时省略 `--cpu-offload-gb`、`--cpu-offload-params`、编译模式和 Graph 参数。纯文本与视觉模式均支持自动估算，装不下时程序会卸载 `experts`。视觉模式会计入配套视觉权重和前端多模态显存预留，再通过启动探测分配 KV 与专家池。gfx906、FP16 GGUF 的 Qwen4Exp 模型在单请求、MTP=2、DP/PP 各为 1 且关闭微批交叠时，默认使用 FULL decode Graph 和驻留专家缓存。其他自动卸载配置使用 eager。视觉输入规模通过 `--limit-mm-per-prompt` 配置，容量以实际启动日志为准。
 
 ### Qwen4-35B-A3B
 
@@ -318,7 +318,7 @@ print(message.content or "")
 
 ### Qwen3.8-Flash-Next
 
-- UD-IQ4_XS 在双张 32 GiB 卡上通常需要专家卸载；纯文本使用默认自动预算，保留 eager，不套用 Graph 调参。
+- UD-IQ4_XS 在双张 32 GiB 卡上通常需要专家卸载。纯文本和视觉模式均可使用自动预算，设置 `--max-num-seqs 1` 和 MTP=2 后，默认启用 FULL decode Graph 与专家驻留。FP16、INT8 KV 均支持。图捕获占用计入显存预算，自动分配的专家池和 KV 容量会相应变化。设置 `VLLM_GGUF_MOE_EXPERT_GRAPH=0` 可恢复自动卸载的 eager 路径，显式 `--enforce-eager` 同样生效。
 - Swift IQ2_XS 已有专家全显存驻留的记录，可在权重量化质量、主存占用与速度之间选择。
 - prefill 分块保留自动探测，避免大工作区挤压专家缓存；使用包含专家驻留与 MTP 验证修复的新版代码。
 

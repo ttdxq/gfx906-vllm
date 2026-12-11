@@ -222,6 +222,7 @@ if TYPE_CHECKING:
     VLLM_GGUF_SHARED_ACTIVATION: bool = False
     VLLM_GGUF_Q8_0_M1_SPECIALIZE: bool = False
     VLLM_GGUF_MMQ_GRIDSWAP: bool = False
+    VLLM_GGUF_MOE_EXPERT_GRAPH: bool = True
     VLLM_GGUF_MOE_WIDE_MMQ: bool = True
     VLLM_GGUF_MOE_PREFILL_FUSED_ACT: bool = True
     VLLM_GGUF_MOE_PREFILL_REUSE: bool = True
@@ -1791,6 +1792,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GGUF_PREFILL_BLOCK_ALIGN": lambda: (
         os.environ.get("VLLM_GGUF_PREFILL_BLOCK_ALIGN", "0") == "1"
     ),
+    # Enable resident GGUF expert weights in gfx906 Qwen4Exp decode graphs.
+    "VLLM_GGUF_MOE_EXPERT_GRAPH": lambda: (
+        os.environ.get("VLLM_GGUF_MOE_EXPERT_GRAPH", "1") == "1"
+    ),
     # Reuse expert residents outside the shared prefill staging prefix.
     "VLLM_GGUF_MOE_PREFILL_REUSE": lambda: (
         os.environ.get("VLLM_GGUF_MOE_PREFILL_REUSE", "1").lower()
@@ -2704,6 +2709,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CACHE_ROOT",
         # Runtime memory-plan persistence; does not affect compiled graphs.
         "VLLM_ENABLE_STARTUP_PLAN",
+        # Only used with CompilationMode.NONE.
+        "VLLM_GGUF_MOE_EXPERT_GRAPH",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating
         # HOME or the XDG roots silently invalidates every compile cache
