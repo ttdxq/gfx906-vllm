@@ -1028,9 +1028,8 @@ def _gguf_moe_prefill_token_tile(
 
     if not on_gfx906() or routed_tokens < 24 * experts:
         return 0
-    # Padding dominates sparse groups. Q4_K keeps its faster original tile;
-    # Q8_0 also retains it until a wider shape has a measured advantage.
-    if quant_type in (8, 12):
+    # Q4_K gains from wider tiles only with full 128-row output groups.
+    if quant_type == WeightType.Q8_0 or (quant_type == WeightType.Q4_K and rows % 128):
         return 0
     # The shared Q8 value/scale load makes the 32-token IQ4_NL tile
     # faster on short projections even with fewer routes per expert.
@@ -1040,7 +1039,7 @@ def _gguf_moe_prefill_token_tile(
         and routed_tokens >= 32 * experts
     ):
         return 32
-    if quant_type in (2, 3, 10, 13, 14, 20, 23) and routed_tokens < 48 * experts:
+    if quant_type in (2, 3, 10, 12, 13, 14, 20, 23) and routed_tokens < 48 * experts:
         return 0
     # Q4/Q5 reuse packed blocks efficiently across 64 tokens. IQ/K loaders
     # expand blocks in LDS and favor 32 tokens under uneven expert routing.

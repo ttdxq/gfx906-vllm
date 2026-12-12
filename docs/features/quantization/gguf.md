@@ -181,11 +181,14 @@ Q5_0/Q5_1, Q8_0, Q2_K through Q6_K, IQ2_XS/IQ2_S, IQ3_XXS/IQ3_S,
 IQ4_NL/IQ4_XS, and Q2_0. Selection uses each projection's actual quantization
 type, including mixed-quantization models. Small groups retain the original
 tiles to limit padding. Other devices, activation dtypes, and unsupported
-formats retain their existing dispatch. Q8_0 and Q4_K retain the original
-tiles because wider tiles did not provide consistent gains in the measured
-shapes. Automatic selection requires input and output widths of at least
-256 and an average of at least 24 routes per expert (48 for Q4_0/Q4_1,
-Q2_K/Q5_K/Q6_K, and IQ4_NL/IQ4_XS). It uses 64 tokens for Q4_0/Q4_1 and
+formats retain their existing dispatch. Q8_0 keeps the original tile.
+Automatic selection requires input and output widths of at least 256 and
+an average of at least 24 routes per expert (48 for Q4_0/Q4_1,
+Q2_K/Q4_K/Q5_K/Q6_K, and IQ4_NL/IQ4_XS, or 32 for IQ4_NL with input width
+up to 512). For Q4_K and Q5_K, 32-token tiles reuse activations across
+128 output rows when the local output width is a multiple of 128. Other
+widths keep the original tile for Q4_K and use 32-row tiles for Q5_K.
+Automatic selection uses 64 tokens for Q4_0/Q4_1 and
 Q5_0/Q5_1, and 32 for other enabled formats. Set
 `VLLM_GGUF_MOE_WIDE_MMQ=0` before starting the server to disable the wider tiles.
 

@@ -512,11 +512,16 @@ def test_eager_gguf_linear_preserves_runtime_dispatch(
 
 
 @pytest.mark.parametrize(
-    "qtype", [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 17, 18, 20, 21, 22, 23, 42]
+    "qtype,rows",
+    [
+        (qtype, rows)
+        for qtype in (2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 17, 18, 20, 21, 22, 23, 42)
+        for rows in (129, 256)
+    ]
+    + [(12, 320), (13, 320)],
 )
 @pytest.mark.parametrize("block_size", [32, 64])
 @pytest.mark.parametrize("tokens,top_k", [(67, 3), (641, 1)])
-@pytest.mark.parametrize("rows", [129, 256])
 @torch.inference_mode()
 def test_grouped_moe_prefill_tiles_match_legacy(qtype, block_size, tokens, top_k, rows):
     """Wider tiles preserve quantized sums, expert routing, tails and graph replay."""
@@ -553,7 +558,23 @@ def test_grouped_moe_prefill_tiles_match_legacy(qtype, block_size, tokens, top_k
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("qtype", [6, 12, 17, 18, 21, 23])
+@pytest.mark.parametrize("qtype", [12, 13])
+@pytest.mark.parametrize("rows", [320, 384])
+def test_grouped_moe_prefill_k_tile_threshold(monkeypatch, qtype, rows):
+    """Check the density boundary and a 64-aligned shard with a partial tile."""
+    wide = False
+    if gguf_layer.current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        wide = on_gfx906() and (qtype == 13 or rows % 128 == 0)
+    monkeypatch.setenv("VLLM_GGUF_MOE_WIDE_MMQ", "1")
+    x = torch.empty(1, 512, device="cuda", dtype=torch.float16)
+    select = gguf_layer._gguf_moe_prefill_token_tile
+    assert select(x, qtype, 48 * 13 - 1, 13, rows) == 0
+    assert select(x, qtype, 48 * 13, 13, rows) == (32 if wide else 0)
+
+
+@pytest.mark.parametrize("qtype", [6, 12, 13, 17, 18, 21, 23])
 @pytest.mark.parametrize("tokens", [67, 195, 257])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 @torch.inference_mode()
