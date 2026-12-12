@@ -328,6 +328,65 @@ def test_native_gguf_moe_decode_weighted_subwarps(monkeypatch, qtype, dtype):
                 ids.copy_(ids.roll(1, 1))
 
 
+@pytest.mark.parametrize(
+    "qtype,cols,rows,tokens",
+    [
+        (7, 2048, 1024, 2),
+        (12, 2048, 1024, 3),
+        (13, 2048, 1024, 4),
+        (16, 2048, 512, 2),
+        (17, 2560, 640, 1),
+        (17, 4096, 512, 4),
+        (23, 2560, 640, 3),
+        (12, 2304, 1024, 3),  # more than two wave iterations
+        (17, 1792, 512, 3),  # partial first iteration
+        (23, 2560, 641, 3),  # partial stripe
+    ],
+)
+@torch.inference_mode()
+def test_native_gguf_moe_decode_striped_routes(qtype, cols, rows, tokens):
+    """Compare both weight layouts with one independent MMVQ per route."""
+    torch.manual_seed(7319)
+    experts, top_k = 5, 4
+    w = _packed_moe_test_weights(qtype, experts, rows, cols)
+    ptrs = torch.arange(experts, device="cuda") * w.stride(0) + w.data_ptr()
+    x = torch.randn(tokens, cols, device="cuda", dtype=torch.float16) * 0.001
+    quant = ops.ggml_quantize_row_q8_1(x)
+    ids = torch.tensor(
+        [[1, 3, 4, 2], [0, 1, 2, 3], [1, 4, 1, 0], [2, 4, 3, 0]][:tokens],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        direct = ops.ggml_moe_q8_vec(
+            quant, w, ids, top_k, qtype, rows, tokens, cols, x.dtype
+        )
+        indirect = torch.ops._C.ggml_moe_q8_vec_indirect(
+            quant, ptrs, ids, qtype, rows, tokens, cols, x.dtype
+        )
+    for _ in range(2):
+        expected = ops.ggml_moe_q8_vec(
+            quant.repeat_interleave(top_k, dim=0),
+            w,
+            ids.view(-1, 1),
+            1,
+            qtype,
+            rows,
+            tokens * top_k,
+            cols,
+            x.dtype,
+        )
+        direct.fill_(float("nan"))
+        indirect.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(direct, expected, rtol=0, atol=0)
+        torch.testing.assert_close(indirect, expected, rtol=0, atol=0)
+        ids.copy_(ids.roll(1, 1))
+        ids[:, 1] = -1
+        quant.copy_(ops.ggml_quantize_row_q8_1(-x))
+
+
 @pytest.mark.parametrize("q1", [18, 23])  # IQ3_XXS and IQ4_XS
 @pytest.mark.parametrize("indirect", [False, True])
 @torch.inference_mode()

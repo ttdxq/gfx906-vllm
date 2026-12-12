@@ -1,71 +1,5 @@
 #include "moe_subwarp.h"
-
-// copied and adapted from
-// https://github.com/ggerganov/llama.cpp/blob/b2899/ggml-cuda/mmvq.cu
-template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr,
-          vec_dot_q_cuda_t vec_dot_q_cuda, int LANES = 0, bool INDIRECT = false>
-static __global__ void moe_vec_q(const void* __restrict__ vx,
-                                 const void* __restrict__ vy,
-                                 scalar_t* __restrict__ dst,
-                                 const int* topk_ids, const int topk,
-                                 const int ncols, const int nrows,
-                                 const int token_stride,
-                                 const int64_t* expert_ptrs = nullptr) {
-  const auto row = blockIdx.x * blockDim.y + threadIdx.y;
-
-  const auto token = blockIdx.z / topk;
-  const auto expert = (topk_ids)[blockIdx.z];
-
-  if (row >= nrows) {
-    return;
-  }
-  if (expert < 0) {
-    if (threadIdx.x == 0) {
-      dst[blockIdx.z * nrows + row] = 0;
-    }
-    return;
-  }
-
-  const int blocks_per_row = ncols / qk;
-  const int row_lanes = LANES > 0 ? LANES : WARP_SIZE;
-  const int blocks_per_warp = vdr * row_lanes / qi;
-
-  // partial sum for each thread
-  float tmp = 0.0f;
-
-  const block_q_t* x;
-  if constexpr (INDIRECT) {
-    x = reinterpret_cast<const block_q_t*>(expert_ptrs[expert]);
-  } else {
-    x = ((const block_q_t*)vx) + expert * nrows * blocks_per_row;
-  }
-  const block_q8_1* y =
-      (const block_q8_1*)(((const int*)vy) + token * token_stride);
-
-  for (auto i = threadIdx.x / (qi / vdr); i < blocks_per_row;
-       i += blocks_per_warp) {
-    const int ibx = row * blocks_per_row + i;  // x block index
-
-    const int iby = i * (qk / QK8_1);  // y block index that aligns with ibx
-
-    const int iqs =
-        vdr *
-        (threadIdx.x %
-         (qi / vdr));  // x block quant index when casting the quants to int
-
-    tmp += vec_dot_q_cuda(&x[ibx], &y[iby], iqs);
-  }
-
-  // sum up partial sums and write back result
-#pragma unroll
-  for (int mask = row_lanes / 2; mask > 0; mask >>= 1) {
-    tmp += VLLM_SHFL_XOR_SYNC(tmp, mask);
-  }
-
-  if (threadIdx.x == 0) {
-    dst[blockIdx.z * nrows + row] = tmp;
-  }
-}
+#include "moe_vec_kernel.cuh"
 
 template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr,
           vec_dot_q_cuda_t vec_dot_q_cuda, bool INDIRECT = false>
@@ -80,12 +14,14 @@ static bool try_moe_vec_small_k(
   const dim3 grid((nrows + rows - 1) / rows, 1, tokens * top_k);
   const dim3 block(lanes, rows, 1);
   if (lanes == 16) {
-    moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 16, INDIRECT>
+    moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda,
+              MoeVecSchedule::Linear, 16, INDIRECT>
         <<<grid, block, 0, stream>>>(
             vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride,
             INDIRECT ? static_cast<const int64_t*>(vx) : nullptr);
   } else {
-    moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda, 32, INDIRECT>
+    moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, vec_dot_q_cuda,
+              MoeVecSchedule::Linear, 32, INDIRECT>
         <<<grid, block, 0, stream>>>(
             vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride,
             INDIRECT ? static_cast<const int64_t*>(vx) : nullptr);
@@ -107,7 +43,8 @@ static void launch_moe_vec(
           stream)) {
     return;
   }
-  moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, dot, 0, INDIRECT>
+  moe_vec_q<scalar_t, qk, qi, block_q_t, vdr, dot, MoeVecSchedule::Linear, 0,
+            INDIRECT>
       <<<dim3((nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y, 1,
                tokens * top_k), dim3(WARP_SIZE, GGML_CUDA_MMV_Y), 0, stream>>>(
           vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride,

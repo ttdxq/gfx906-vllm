@@ -3331,6 +3331,16 @@ static void launch_gguf_moe_vec(
     const void* weights, const void* quantized, scalar_t* output,
     const int* expert_ids, int top_k, int tokens, int cols, int rows,
     int quant_stride, cudaStream_t stream, int64_t type) {
+#ifdef USE_ROCM
+  if constexpr (std::is_same_v<scalar_t, c10::Half>) {
+    if (tokens >= 1 && tokens <= 4 && top_k > 1 && tokens * top_k <= 64 &&
+        try_moe_vec_striped<Indirect>(weights, quantized, output, expert_ids,
+                                      top_k, tokens, cols, rows, quant_stride,
+                                      stream, type)) {
+      return;
+    }
+  }
+#endif
   switch (type) {
     case 2:
       moe_vec_q4_0_q8_1_cuda<scalar_t, Indirect>(
