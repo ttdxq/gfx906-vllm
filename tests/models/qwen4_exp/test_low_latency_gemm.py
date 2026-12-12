@@ -309,7 +309,8 @@ def test_scalar_expert_gate_gemv_matches_fp32(tokens: int, k: int):
     x = torch.randn(tokens, k + 11, device="cuda", dtype=torch.float16)[:, :k]
     weight = torch.randn(1, k + 7, device="cuda", dtype=torch.float16)[:, :k]
     actual = _hc_gemv(x, weight)
-    expected = torch.nn.functional.linear(x.float(), weight.float()).half()
+    # One-output FP32 GEMM may select an unavailable rocBLAS GEMV on gfx906.
+    expected = torch.nn.functional.linear(x.cpu().float(), weight.cpu().float()).to(x)
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
 
 
