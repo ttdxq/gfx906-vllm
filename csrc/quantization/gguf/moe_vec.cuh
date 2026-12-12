@@ -1,3 +1,5 @@
+#include "moe_subwarp.h"
+
 // copied and adapted from
 // https://github.com/ggerganov/llama.cpp/blob/b2899/ggml-cuda/mmvq.cu
 template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr,
@@ -72,18 +74,8 @@ static bool try_moe_vec_small_k(
     int top_k, int tokens, int ncols, int nrows, int token_stride,
     cudaStream_t stream) {
 #ifdef USE_ROCM
-  const char* enabled = std::getenv("VLLM_GGUF_MOE_SMALL_K_SUBWARP");
-  const int active_lanes = (ncols / qk) * (qi / vdr);
-  if ((enabled != nullptr && enabled[0] != '1') || ncols <= 0 ||
-      ncols % qk != 0 || active_lanes > 32 ||
-      std::string(at::cuda::getCurrentDeviceProperties()->gcnArchName)
-              .find("gfx906") != 0) {
-    return false;
-  }
-  // Keep 128 threads per CTA while packing independent short rows into
-  // subwarps. Each row fits in one iteration, so the discarded lanes in
-  // the 64-lane reference contributed only zeros to its reduction.
-  const int lanes = active_lanes <= 16 ? 16 : 32;
+  const int lanes = moe_vec_subwarp_lanes<qk, qi, vdr>(ncols);
+  if (!lanes) return false;
   const int rows = 128 / lanes;
   const dim3 grid((nrows + rows - 1) / rows, 1, tokens * top_k);
   const dim3 block(lanes, rows, 1);

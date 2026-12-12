@@ -295,6 +295,39 @@ def test_native_gguf_moe_decode_preserves_expert_order_and_graph(
             torch.testing.assert_close(observed, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("qtype", sorted(gguf_layer.MOE_MMVQ_QUANT_TYPES))
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_native_gguf_moe_decode_weighted_subwarps(monkeypatch, qtype, dtype):
+    """Compare packed rows with full waves, including tail rows and new routes."""
+    torch.manual_seed(7319)
+    tokens, top_k, rows = 3, 4, 129
+    ids = torch.tensor(
+        [[1, 2, 1, 0], [0, 3, 2, -1], [3, 3, 1, 2]], device="cuda", dtype=torch.int32
+    )
+    for cols in (256, 512, 1280):
+        w = _packed_moe_test_weights(qtype, 4, rows, cols)
+        x = torch.randn(tokens * top_k, cols, device="cuda", dtype=dtype) * 0.01
+        quant = ops.ggml_quantize_row_q8_1(x)
+        for gains_dtype in dict.fromkeys((torch.float32, dtype)):
+            gains = torch.randn(tokens, top_k, device="cuda", dtype=gains_dtype)
+            args = (top_k, qtype, rows, tokens, cols)
+            monkeypatch.delenv("VLLM_GGUF_MOE_SMALL_K_SUBWARP", raising=False)
+            out = torch.empty(tokens, rows, device="cuda", dtype=dtype)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                ops.ggml_moe_q8_vec_weighted_sum_out(quant, w, ids, gains, out, *args)
+            monkeypatch.setenv("VLLM_GGUF_MOE_SMALL_K_SUBWARP", "0")
+            for _ in range(2):
+                expected = ops.ggml_moe_q8_vec_weighted_sum(
+                    quant, w, ids, gains, *args, dtype
+                )
+                out.fill_(float("nan"))
+                graph.replay()
+                torch.testing.assert_close(out, expected, atol=0, rtol=0)
+                ids.copy_(ids.roll(1, 1))
+
+
 @pytest.mark.parametrize("q1", [18, 23])  # IQ3_XXS and IQ4_XS
 @pytest.mark.parametrize("indirect", [False, True])
 @torch.inference_mode()

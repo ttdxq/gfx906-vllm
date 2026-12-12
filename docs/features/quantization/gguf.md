@@ -174,6 +174,12 @@ projections. A supported down projection can use grouped MMQ while gate/up
 keeps MMVQ, and vice versa. Token alignment is shared only when both products
 use the same tile size. Decode retains its MMVQ path.
 
+On gfx906, short MoE projections use groups of 16 or 32 lanes per output
+row, including the fused down projection and weighted sum. The local input
+width and the quantization block determine how many lanes the dot product
+needs. Longer rows use a full wave. Set `VLLM_GGUF_MOE_SMALL_K_SUBWARP=0`
+to use full waves for all rows.
+
 On gfx906, FP16 grouped MMQ prefill can select wider 32- or 64-token tiles
 according to the number of routes per expert and the projection shape.
 The kernels reuse packed weights across more tokens and cover Q4_0/Q4_1,
