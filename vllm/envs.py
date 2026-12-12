@@ -182,6 +182,7 @@ if TYPE_CHECKING:
     VLLM_WARM_LOCK_DETOKENIZER: bool = True
     VLLM_QWEN4EXP_GDN_CHUNK_PREFILL: bool = True
     VLLM_QWEN4EXP_HC_GEMV: bool = True
+    VLLM_QWEN4EXP_NATIVE_HC_MIX: str = "auto"
     VLLM_QWEN4EXP_SHARED_EXPERT_GATE_GEMV: bool = True
     VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV: bool = True
     VLLM_QWEN4EXP_SMALL_M_GEMV: bool = True
@@ -1595,6 +1596,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen4Exp HC down projections have K > 8192, beyond LLMM1's block limit.
     "VLLM_QWEN4EXP_HC_GEMV": lambda: (
         os.getenv("VLLM_QWEN4EXP_HC_GEMV", "1").lower() in ("true", "1")
+    ),
+    # This setting changes the HC ops captured by torch.compile.
+    "VLLM_QWEN4EXP_NATIVE_HC_MIX": lambda: os.getenv(
+        "VLLM_QWEN4EXP_NATIVE_HC_MIX", "auto"
     ),
     # The scalar shared-expert gate needs a dot reduction, not a tiled GEMM.
     "VLLM_QWEN4EXP_SHARED_EXPERT_GATE_GEMV": lambda: (

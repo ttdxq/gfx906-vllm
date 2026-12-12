@@ -279,6 +279,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
         self.attn_hyper_connection = GatedResidual(
             hc_config,
             prefix=maybe_prefix(prefix, "attn_hyper_connection"),
+            preserve_compiled_graph=(
+                layer_type in _QSA_LAYER_TYPES
+                and isinstance(self.self_attn, Qwen4ExpQSAAttention)
+                and not self.self_attn.use_fused_qsa_prepare
+            ),
         )
         self.mlp_hyper_connection = GatedResidual(
             hc_config,

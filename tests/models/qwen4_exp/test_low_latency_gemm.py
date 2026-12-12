@@ -58,6 +58,18 @@ def test_eager_hc_gemv_preserves_compiled_dispatch(
     )
 
 
+@pytest.mark.parametrize(
+    "hidden,rank,branches",
+    [
+        (2560, 320, 4),
+        (2048, 256, 4),
+        (1032, 136, 2),
+        (1024, 64, 1),
+        (1024, 192, 3),
+        (2048, 512, 4),
+        (4096, 256, 4),
+    ],
+)
 @pytest.mark.parametrize("tokens", [1, 2, 3, 4])
 @pytest.mark.parametrize("pending", [False, True])
 @pytest.mark.parametrize("per_branch_norm", [False, True])
@@ -67,6 +79,9 @@ def test_native_hc_decode_mix_preserves_real_layer(
     default_vllm_config,
     dist_init,
     monkeypatch,
+    hidden,
+    rank,
+    branches,
     tokens,
     pending,
     per_branch_norm,
@@ -82,9 +97,9 @@ def test_native_hc_decode_mix_preserves_real_layer(
     with torch.device("cuda"):
         layer = GatedResidual(
             HyperConnectionConfig(
-                hidden_size=2560,
-                hc_lowrank=320,
-                hc_count=4,
+                hidden_size=hidden,
+                hc_lowrank=rank,
+                hc_count=branches,
                 params_dtype=torch.float16,
                 hc_per_branch_norm=per_branch_norm,
             )
@@ -92,10 +107,15 @@ def test_native_hc_decode_mix_preserves_real_layer(
     for param in layer.parameters():
         param.normal_(std=0.01)
     enable_qwen4_exp_low_latency_gemm(layer, torch.float16)
-    residual = torch.randn(tokens, 10240, dtype=torch.float16, device="cuda") * input_scale
-    block = torch.randn(tokens, 2560, dtype=torch.float16, device="cuda") * input_scale
+    width = hidden * branches
+    rows = rank + branches + layer.pad_size
+    residual = torch.randn(tokens, width, dtype=torch.float16, device="cuda")
+    block = torch.randn(tokens, hidden, dtype=torch.float16, device="cuda")
+    residual.mul_(input_scale)
+    block.mul_(input_scale)
     # Real layers pass a column view into the padded down/injection projection.
-    injection = torch.randn(tokens, 336, dtype=torch.float16, device="cuda")[:, 320:324]
+    projection = torch.randn(tokens, rows, dtype=torch.float16, device="cuda")
+    injection = projection[:, rank : rank + branches]
 
     def run():
         return (
@@ -106,16 +126,149 @@ def test_native_hc_decode_mix_preserves_real_layer(
 
     monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "0")
     expected = run()
-    monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "1")
-    actual = run()
-    for observed, reference in zip(actual, expected):
-        torch.testing.assert_close(observed, reference, atol=2e-3, rtol=1e-3)
+    validated = (hidden, rank, branches) in ((2048, 256, 4), (2560, 320, 4))
+    monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "auto" if validated else "1")
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as profile:
+        actual = run()
+        torch.cuda.current_stream().synchronize()
+    assert actual[2].stride() == expected[2].stride() == (rows, 1)
+    if (hidden, rank, branches) == (2048, 256, 4):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
     if on_gfx906():
+        keys = {e.key for e in profile.key_averages()}
+        assert "_rocm_C::qwen4exp_hc_mix" in keys
+        for stage in ("norm", "down", "up"):
+            assert any(f"qwen4exp_hc_{stage}_" in key for key in keys), keys
+
+
+@pytest.mark.parametrize(
+    "tokens,rank,case",
+    [
+        (3, 256, "final"),
+        (5, 256, "batch"),
+        (2, 135, "tail"),
+        (3, 256, "strided"),
+        (3, 256, "offset"),
+        (3, 256, "no_gemv"),
+        (3, 256, "gguf"),
+    ],
+)
+@torch.inference_mode()
+def test_hc_decode_projection_boundaries(dist_init, monkeypatch, tokens, rank, case):
+    import gguf
+
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.quantization.gguf import GGUFConfig
+    from vllm.models.qwen4_exp.amd.hyperconnection import (
+        GatedResidual,
+        HyperConnectionConfig,
+    )
+
+    torch.manual_seed(7319)
+    quant = case == "gguf"
+    if case == "no_gemv":
+        monkeypatch.setenv("VLLM_QWEN4EXP_SMALL_M_GEMV", "0")
+    monkeypatch.setenv("VLLM_QWEN4EXP_GGUF_HC_UP_QUANT", str(int(quant)))
+    config = VllmConfig(quant_config=GGUFConfig() if quant else None)
+    with set_current_vllm_config(config), torch.device("cuda"):
+        layer = GatedResidual(
+            HyperConnectionConfig(
+                hidden_size=2048, hc_lowrank=rank, params_dtype=torch.float16
+            ),
+            use_combine=case != "final",
+        )
+        enable_qwen4_exp_low_latency_gemm(layer, torch.float16)
+        residual = torch.randn(tokens, 8192 + (case == "strided"), dtype=torch.float16)
+        if case == "offset":
+            residual = torch.randn(tokens * 8192 + 1, dtype=torch.float16)[1:]
+            residual = residual.view(tokens, 8192)
+        block = torch.randn(tokens, 2048, dtype=torch.float16)
+        injection = torch.randn(tokens, 8, dtype=torch.float16)[:, 1:5]
+    for name, param in layer.named_parameters():
+        if not name.endswith((".qweight", ".qweight_type")):
+            param.normal_(std=0.01)
+    if quant:
+        up = layer.input_mix_weight_up
+        weights = torch.randn(8192, rank) * 0.01
+        packed = gguf.quantize(weights.numpy(), WeightType.Q8_0)
+        up.weight_loader(up.qweight_type, torch.tensor(WeightType.Q8_0))
+        up.weight_loader(up.qweight, torch.from_numpy(packed))
+        up.quant_method.process_weights_after_loading(up)
+    args = (residual[:, :8192], block, injection)
+    monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "0")
+    expected = layer.combine_and_mix(*args)
+    monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "1")
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as profile:
+        actual = layer.combine_and_mix(*args)
+    native = on_gfx906() and case == "final"
+    keys = {e.key for e in profile.key_averages()}
+    assert ("_rocm_C::qwen4exp_hc_mix" in keys) == native
+    if quant:
+        assert any("ggml_mul_mat" in key for key in keys)
+    if case == "final":
+        assert actual[2] is None
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("preserve_compiled_graph", [False, True])
+@torch.inference_mode()
+def test_hc_compiled_decode_dispatches_on_runtime_rows(
+    dist_init, monkeypatch, preserve_compiled_graph
+):
+    from vllm.models.qwen4_exp.amd.hyperconnection import (
+        GatedResidual,
+        HyperConnectionConfig,
+    )
+
+    torch.manual_seed(71)
+    monkeypatch.delenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", raising=False)
+    config = HyperConnectionConfig(
+        hidden_size=2048, hc_lowrank=256, params_dtype=torch.float16
+    )
+    with torch.device("cuda"):
+        layer = GatedResidual(config, preserve_compiled_graph=preserve_compiled_graph)
+    for param in layer.parameters():
+        param.normal_(std=0.01)
+
+    def run(x):
+        state, block, logits = layer.mix(x)
+        return layer.combine_and_mix(state, block, logits)
+
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    compiled = torch.compile(run, backend=backend, dynamic=True, fullgraph=True)
+    for tokens in (3, 5, 2):
+        x = torch.randn(tokens, 8192, device="cuda", dtype=torch.float16)
+        expected = run(x)
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CPU]
         ) as profile:
-            run()
-        assert any(e.key == "_rocm_C::qwen4exp_hc_mix" for e in profile.key_averages())
+            actual = compiled(x)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0, check_stride=True)
+        calls = sum(
+            e.count
+            for e in profile.key_averages()
+            if e.key == "_rocm_C::qwen4exp_hc_mix"
+        )
+        native = on_gfx906() and tokens <= 4 and not preserve_compiled_graph
+        assert calls == (2 if native else 0)
+    assert len(graphs) == 1
+    if preserve_compiled_graph:
+        assert "qwen4_exp_hc_decode_mix" not in graphs[0].code
+        assert "qwen4_exp_hc_gate_mix" in graphs[0].code
 
 
 @pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16])

@@ -40,29 +40,34 @@ NUM_TOKENS = [1, 17, 2048]
 NORM_SIZES = [HIDDEN_SIZE, HYPER_HIDDEN_SIZE]
 
 
+@pytest.mark.parametrize("hidden,rank", [(HIDDEN_SIZE, LORA_RANK), (2048, 256)])
 @torch.inference_mode()
-def test_native_gated_residual_full_graph_replays_eager_result(dist_init) -> None:
+def test_native_gated_residual_full_graph_replays_eager_result(
+    dist_init, monkeypatch, hidden, rank
+) -> None:
     from vllm.platforms.rocm import on_gfx906
 
     if not on_gfx906() or not hasattr(torch.ops._rocm_C, "qwen4exp_hc_mix"):
         pytest.skip("native HC decode requires gfx906")
 
+    monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "1")
     set_random_seed(0)
+    width = HC * hidden
     config = HyperConnectionConfig(
         hc_count=HC,
-        hidden_size=HIDDEN_SIZE,
+        hidden_size=hidden,
         params_dtype=torch.float16,
-        hc_lowrank=LORA_RANK,
+        hc_lowrank=rank,
     )
     with torch.device("cuda"):
         module = hyperconnection.GatedResidual(config)
     down = module.input_mix_weight_down_block_inject.weight
     up = module.input_mix_weight_up.weight
-    down.normal_(std=HYPER_HIDDEN_SIZE**-0.5)
-    down[LORA_RANK + HC :].zero_()
-    up.normal_(std=LORA_RANK**-0.5)
-    residual = torch.randn(3, HYPER_HIDDEN_SIZE, device="cuda", dtype=torch.float16)
-    block = torch.randn_like(residual[:, :HIDDEN_SIZE].contiguous())
+    down.normal_(std=width**-0.5)
+    down[rank + HC :].zero_()
+    up.normal_(std=rank**-0.5)
+    residual = torch.randn(3, width, device="cuda", dtype=torch.float16)
+    block = torch.randn_like(residual[:, :hidden].contiguous())
 
     def forward():
         mixed = module.mix(residual)
