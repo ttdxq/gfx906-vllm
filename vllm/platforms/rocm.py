@@ -1163,6 +1163,22 @@ class RocmPlatform(Platform):
 
         model_config = vllm_config.model_config
         scheduler_config = vllm_config.scheduler_config
+        if (
+            on_gfx906()
+            and model_config is not None
+            and model_config.original_max_model_len is None
+            and model_config.hf_text_config.model_type
+            in ("qwen4_exp", "qwen4_exp_text")
+        ):
+            # Let the KV planner fit the context after measuring prefill workspace.
+            # Reserving the checkpoint limit first can prevent even a small probe.
+            model_config.original_max_model_len = -1
+            logger.info(
+                "Qwen4Exp context length unspecified. Fitting up to %d tokens "
+                "to available memory on gfx906.",
+                model_config.max_model_len,
+            )
+
         # Note: model_config may be None during testing
         if (
             model_config is not None
