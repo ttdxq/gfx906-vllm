@@ -369,6 +369,38 @@ def test_fixed_kv_cache_preserves_profile_and_runtime_headroom(tmp_path, budget)
         cleanup_dist_env_and_memory()
 
 
+@pytest.mark.parametrize("decoder_mib", [4, 48])
+def test_prefill_reuses_encoder_peak_and_resident_outputs(decoder_mib):
+    """Reusing a profile must charge outputs during decode, not encoder scratch."""
+    from vllm.utils.mem_constants import MiB_bytes
+    from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderProfile
+
+    baseline = MemorySnapshot()
+    device = baseline.device_
+    with memory_profiling(baseline) as first:
+        outputs = torch.empty(8 * MiB_bytes, dtype=torch.uint8, device=device)
+        scratch = torch.empty(24 * MiB_bytes, dtype=torch.uint8, device=device)
+        del scratch
+        encoder = EncoderProfile.measure(
+            device,
+            first.before_profile.torch_allocated,
+            first.before_profile.torch_memory,
+        )
+        del outputs
+
+    with memory_profiling(baseline) as probe:
+        decoder = torch.empty(decoder_mib * MiB_bytes, dtype=torch.uint8, device=device)
+        del decoder
+        reserved = torch.accelerator.max_memory_reserved(device)
+    combined = encoder.include_in(probe, reserved)
+    expected = max(32, decoder_mib + 8) * MiB_bytes
+    assert probe.torch_peak_increase == expected
+    assert probe.transient_peak_headroom == expected
+    assert probe.non_kv_cache_memory == probe.total_consumed + expected
+    assert combined >= max(reserved + 8 * MiB_bytes, encoder.reserved_bytes)
+
+
 @pytest.mark.parametrize("kv_cache_memory_bytes", [None, 1])
 def test_memory_profile_bounds_decode_logits_rows(tmp_path, kv_cache_memory_bytes):
     """ROCm decode workspace uses max_num_seqs during startup profiling."""

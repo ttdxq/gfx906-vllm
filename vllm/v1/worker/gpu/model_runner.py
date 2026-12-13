@@ -153,7 +153,7 @@ from vllm.v1.worker.gpu.lora_utils import (
     get_lora_capture_cases,
     get_num_active_loras_for_dispatch,
 )
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache, EncoderProfile
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
@@ -1102,14 +1102,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
     @torch.inference_mode()
-    def profile_run(self, randomize_inputs: bool = False) -> None:
+    def profile_run(
+        self, randomize_inputs: bool = False, *, skip_encoder: bool = False
+    ) -> EncoderProfile | None:
         if self.vllm_config.aux_output_config.enabled:
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
             )
-        if self.supports_mm_inputs and self.is_first_pp_rank:
+        encoder_profile = None
+        if self.supports_mm_inputs and self.is_first_pp_rank and not skip_encoder:
             mm_config = self.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
+                auto_prefill = self.scheduler_config.auto_prefill_chunk_size
+                if auto_prefill:
+                    allocated = torch.accelerator.memory_allocated(self.device)
+                    reserved = torch.accelerator.memory_reserved(self.device)
                 mm_budget = MultiModalBudget(
                     self.vllm_config, self.mm_registry, enable_cache=False
                 )
@@ -1117,6 +1124,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model_state.encoder_runner.profile_encoder_cache(
                     dummy_mm_inputs, mm_budget
                 )
+                if auto_prefill:
+                    encoder_profile = EncoderProfile.measure(
+                        self.device, allocated, reserved
+                    )
 
         profile_tokens = self.scheduler_config.max_num_forward_tokens
         if profile_tokens is None and self.scheduler_config.auto_prefill_chunk_size:
@@ -1141,6 +1152,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         del hidden_states, sample_hidden_states
         self.reset_encoder_cache()
         gc.collect()
+        return encoder_profile
 
     def reset_mm_cache(self) -> None:
         if self.encoder_cache is not None:

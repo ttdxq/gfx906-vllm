@@ -223,6 +223,7 @@ if TYPE_CHECKING:
         GGUFMoEExpertCache,
     )
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderProfile
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
@@ -285,6 +286,7 @@ class Worker(WorkerBase):
         self._allocator_lifetime = ExitStack()
         self._mm_ipc_reserved_bytes = 0
         self._prefill_probe_activation_peaks: dict[int, int] = {}
+        self._prefill_encoder_profile: EncoderProfile | None = None
         self._prefill_probe_fragmentation = 0
         self._prefill_probe_routes: tuple[list[list[float]], list[int]] | None = None
         self._gguf_decode_loan_cache: GGUFMoEExpertCache | None = None
@@ -1084,9 +1086,28 @@ class Worker(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
             set_current_vllm_config(self.vllm_config),
         ):
-            self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            # The encoder and cache budgets are fixed throughout a sweep.
+            # Only the decoder's scheduled or forward token count changes.
+            encoder = (
+                self._prefill_encoder_profile if prefill_tokens is not None else None
+            )
+            measured = self.model_runner.profile_run(
+                randomize_inputs=self.randomize_dummy_inputs,
+                skip_encoder=encoder is not None,
+            )
             self._reserve_dbo_workspaces()
             reserved_peak = torch.accelerator.max_memory_reserved(self.device)
+
+        if encoder is not None:
+            reserved_peak = encoder.include_in(profile_result, reserved_peak)
+        elif prefill_tokens is not None and measured is not None:
+            self._prefill_encoder_profile = measured
+            logger.info(
+                "Auto prefill will reuse the encoder profile: %s GiB peak, "
+                "%s GiB resident during decoder profiling.",
+                format_gib(measured.peak_bytes),
+                format_gib(measured.resident_bytes),
+            )
 
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
@@ -1292,6 +1313,7 @@ class Worker(WorkerBase):
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
         self._prefill_probe_routes = None
+        self._prefill_encoder_profile = None
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
