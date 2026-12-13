@@ -2957,6 +2957,12 @@ class EngineArgs:
                 cache_config,
                 scheduler_config,
                 self.engram_config,
+                num_speculative_tokens=(speculative_config.num_speculative_tokens or 0)
+                if speculative_config
+                else 0,
+                draft_tp=speculative_config.draft_tensor_parallel_size
+                if speculative_config
+                else None,
             )
             if cpu_offload_gb > 0:
                 cpu_offload_params = {"experts"}

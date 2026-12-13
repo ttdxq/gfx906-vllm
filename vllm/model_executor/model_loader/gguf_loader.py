@@ -32,6 +32,8 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.gguf_utils import reuse_gguf_metadata
+from vllm.utils.math_utils import cdiv
+from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 if TYPE_CHECKING:
@@ -41,27 +43,103 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def _gguf_placement_bytes(model: ModelConfig, host_ple: bool) -> tuple[int, int]:
+def _gguf_placement_bytes(
+    model: ModelConfig,
+    host_ple: bool,
+    tp: int = 1,
+    *,
+    shared_with: ModelConfig | None = None,
+) -> tuple[int, int, int, int]:
+    """Per-rank experts, other weights, whole-host PLE and largest expert param."""
     from vllm.transformers_utils.gguf_utils import get_gguf_shard_files, read_gguf
 
-    packed_experts = other_weights = 0
-    name_map = get_weights_adapter(model).build_name_map(model)
+    packed_experts = other_weights = ple = largest_expert_param = 0
+    adapter = get_weights_adapter(model)
+    name_map = adapter.build_name_map(model)
+    if shared_with is not None:
+        # Embedded drafts reuse the target's vocabulary tables.
+        shared = get_weights_adapter(shared_with).build_name_map(shared_with)
+        name_map = {k: v for k, v in name_map.items() if k not in shared}
     for shard in get_gguf_shard_files(model.model):
         for tensor in read_gguf(shard).tensors:
             param = name_map.get(tensor.name)
-            if param is None or (
-                host_ple and param.endswith(".ngram_embedding.weight")
-            ):
+            if param is None:
                 continue
-            if len(tensor.shape) == 3 and "experts" in param.split("."):
-                packed_experts += tensor.n_bytes
+            if host_ple and param.endswith(".ngram_embedding.weight"):
+                ple += tensor.n_bytes
+            elif len(tensor.shape) == 3 and "experts" in param.split("."):
+                size = cdiv(tensor.n_bytes, tp)
+                packed_experts += size
+                # RoutedExperts materializes gate and up as one w13 parameter.
+                if param.endswith((".gate_proj.weight", ".up_proj.weight")):
+                    size *= 2
+                largest_expert_param = max(largest_expert_param, size)
             else:
-                other_weights += tensor.n_bytes
+                other_weights += adapter.estimate_device_bytes(
+                    param, tensor, model.dtype, tp
+                )
     # Companion encoder weights are resident on each TP rank during loading.
-    mmproj = get_mmproj_file(model)
+    mmproj = get_mmproj_file(model) if shared_with is None else None
     if mmproj is not None:
         other_weights += sum(tensor.n_bytes for tensor in read_gguf(mmproj).tensors)
-    return packed_experts, other_weights
+    return packed_experts, other_weights, ple, largest_expert_param
+
+
+def _gguf_expert_offload_bytes(
+    *,
+    experts: int,
+    largest_expert_param: int,
+    other: int,
+    host_ple: int,
+    host_available: int,
+    budgets: list[int],
+    fixed_kv: int | None,
+    probe_tokens: int,
+    minimum_tokens: int,
+) -> int:
+    """Size a common per-rank UVA budget before workers measure live memory."""
+    from vllm.v1.core.sched.prefill_budget import (
+        KV_CACHE_NON_TORCH_RESERVE_BYTES,
+        PREFILL_RUNTIME_HEADROOM,
+        estimate_prefill_probe_bytes,
+    )
+
+    remaining = min(budgets) - experts - other - PREFILL_RUNTIME_HEADROOM
+    host_per_rank = max(0, host_available - host_ple) // len(budgets)
+    minimum = estimate_prefill_probe_bytes(minimum_tokens) if minimum_tokens else 0
+    # Preserve full residency whenever the smallest probe and requested KV fit.
+    needed = max(0, minimum + (fixed_kv or 0) - remaining)
+    offload = 0
+    if needed:
+        # For automatic KV, keep the driver's share of warmup headroom
+        # separate from the initial KV target.
+        target = estimate_prefill_probe_bytes(probe_tokens) + (
+            fixed_kv or (GiB_bytes + KV_CACHE_NON_TORCH_RESERVE_BYTES)
+        )
+        # Shrink optional workspace first. Live measurements can still admit
+        # larger batches or reclaim memory currently charged to the cgroup.
+        preferred = min(experts, max(needed, target - remaining))
+        # UVA tests the budget before allocating each whole parameter. Leave
+        # room for the last one, irrespective of checkpoint order.
+        host_limit = host_per_rank - largest_expert_param
+        offload = min(preferred, max(needed, host_limit))
+        if offload < preferred:
+            logger.info(
+                "Reducing optional prefill workspace: "
+                "expert offload %.2f -> %.2f GiB per GPU due to host headroom.",
+                preferred / GiB_bytes,
+                offload / GiB_bytes,
+            )
+    host_experts = min(experts, offload + largest_expert_param) if offload else 0
+    host_required = host_ple + len(budgets) * host_experts
+    if needed > experts or host_required > host_available:
+        logger.warning(
+            "GGUF placement estimated shortfall: %.2f GiB on the tightest GPU, "
+            "%.2f GiB on host. Worker profiling will verify capacity.",
+            max(0, needed - experts) / GiB_bytes,
+            max(0, host_required - host_available) / GiB_bytes,
+        )
+    return offload
 
 
 def estimate_gguf_expert_offload_gib(
@@ -71,14 +149,14 @@ def estimate_gguf_expert_offload_gib(
     cache: "CacheConfig",
     scheduler: "SchedulerConfig",
     engram: "EngramConfig | None",
+    num_speculative_tokens: int = 0,
+    draft_tp: int | None = None,
 ) -> float:
     """Estimate the initial expert offload before workers can profile live memory."""
     from vllm import envs
+    from vllm.utils.cpu_resource_utils import get_available_memory
     from vllm.utils.platform_utils import is_uva_available
-    from vllm.v1.core.sched.prefill_budget import (
-        PREFILL_RUNTIME_HEADROOM,
-        estimate_prefill_probe_bytes,
-    )
+    from vllm.v1.core.sched.prefill_budget import prefill_probe_sizes
 
     if (
         not current_platform.is_rocm()
@@ -99,49 +177,105 @@ def estimate_gguf_expert_offload_gib(
             and (draft.quantization != "gguf" or not os.path.isfile(draft.model))
         )
     ):
+        logger.info(
+            "Automatic GGUF expert placement unavailable for this model, "
+            "offloader or parallel configuration."
+        )
         return 0.0
     from vllm.platforms.rocm import get_vram_info_stateless, on_gfx906
 
     if not on_gfx906() or not is_uva_available():
+        logger.info("Automatic GGUF expert placement requires gfx906 with UVA.")
         return 0.0
 
-    host_ple = engram is None or engram.cpu_offload or engram.disk_offload
-    experts, other = _gguf_placement_bytes(model, host_ple)
-    if experts == 0:
-        return 0.0
     tp = parallel.tensor_parallel_size
-    # Expert projections are TP-sharded on this path. Other tensors can be
-    # replicated or expanded during loading, so charge their packed size in full.
-    weights = (experts + tp - 1) // tp + other
-    if draft is not None and draft.model != model.model:
-        draft_experts, draft_other = _gguf_placement_bytes(draft, host_ple)
-        weights += (draft_experts + tp - 1) // tp + draft_other
+    host_ple = engram is None or engram.cpu_offload or engram.disk_offload
+    experts, other, ple, largest_expert_param = _gguf_placement_bytes(
+        model, host_ple, tp
+    )
+    if experts == 0:
+        logger.info("No packed GGUF expert tensors eligible for automatic offload.")
+        return 0.0
+    if draft is not None and (
+        draft.model != model.model or draft.architecture == "Qwen4ExpMTP"
+    ):
+        draft_experts, draft_other, draft_ple, _ = _gguf_placement_bytes(
+            draft,
+            host_ple,
+            draft_tp or tp,
+            shared_with=model if draft.model == model.model else None,
+        )
+        other += draft_experts + draft_other
+        ple += draft_ple
     device_ids = parallel.assigned_physical_gpu_ids or [
         current_platform.device_id_to_physical_device_id(i) for i in range(tp)
     ]
     try:
         vram = get_vram_info_stateless(device_ids[:tp])
     except Exception as exc:
-        logger.debug("Cannot query free VRAM for automatic GGUF placement: %s", exc)
+        logger.warning("Cannot query free VRAM for automatic GGUF placement: %s", exc)
         return 0.0
-    utilization = cache.gpu_memory_utilization or 1.0
-    budget = min(min(free, int(total * utilization)) for free, total in vram)
-    if model.multimodal_config is not None:
-        from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
+    if len(vram) != tp:
+        logger.warning("Incomplete VRAM information for GGUF placement with TP=%d", tp)
+        return 0.0
 
-        budget = reserve_mm_ipc_gpu_memory(
-            budget,
-            model.multimodal_config,
-            getattr(parallel, "_api_process_count", 1),
+    from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
+
+    # Fixed KV is sized against free VRAM and already includes MM IPC.
+    fixed_kv = cache.kv_cache_memory_bytes
+    utilization = cache.gpu_memory_utilization or 1.0
+    if cache.enable_extensible_kv_cache is False:
+        utilization = cache.resolved_gpu_memory_utilization
+    budgets = []
+    for device, (free, total) in zip(device_ids[:tp], vram, strict=True):
+        budget = free
+        if not fixed_kv:
+            budget = reserve_mm_ipc_gpu_memory(
+                min(free, int(total * utilization)),
+                model.multimodal_config,
+                getattr(parallel, "_api_process_count", 1),
+            )
+        budgets.append(budget)
+        logger.info(
+            "GGUF GPU %d: %.2f/%.2f GiB free, %.2f GiB budget",
+            device,
+            free / GiB_bytes,
+            total / GiB_bytes,
+            budget / GiB_bytes,
         )
-    # Fully resident models with ample room retain their normal execution path.
-    if weights <= budget - PREFILL_RUNTIME_HEADROOM:
-        return 0.0
-    probe_tokens = min(scheduler.max_num_batched_tokens, model.max_model_len, 12288)
-    workspace = estimate_prefill_probe_bytes(probe_tokens) + PREFILL_RUNTIME_HEADROOM
-    kv = cache.kv_cache_memory_bytes or 2 * PREFILL_RUNTIME_HEADROOM
-    needed = max(0, weights + workspace + kv - budget)
-    return min((experts + tp - 1) // tp, needed) / (1 << 30)
+    limit = scheduler.max_num_scheduled_tokens or scheduler.max_num_batched_tokens
+    minimum = 0
+    if scheduler.auto_prefill_chunk_size:
+        minimum = prefill_probe_sizes(
+            limit, scheduler.max_num_seqs * (1 + num_speculative_tokens)
+        )[-1]
+    host_available = get_available_memory()
+    offload = _gguf_expert_offload_bytes(
+        experts=experts,
+        largest_expert_param=largest_expert_param,
+        other=other,
+        host_ple=ple,
+        host_available=host_available,
+        budgets=budgets,
+        fixed_kv=fixed_kv,
+        probe_tokens=min(limit, model.max_model_len, 12288),
+        minimum_tokens=minimum,
+    )
+    logger.info(
+        "GGUF placement estimate (GiB): limiting GPU %d, experts %.2f and "
+        "other weights %.2f per rank, host PLE %.2f, available host %.2f, "
+        "expert offload target %.2f per rank (%.2f total), "
+        "largest expert parameter %.2f per rank.",
+        device_ids[budgets.index(min(budgets))],
+        experts / GiB_bytes,
+        other / GiB_bytes,
+        ple / GiB_bytes,
+        host_available / GiB_bytes,
+        offload / GiB_bytes,
+        offload * tp / GiB_bytes,
+        largest_expert_param / GiB_bytes,
+    )
+    return offload / GiB_bytes
 
 
 class GGUFModelLoader(BaseModelLoader):

@@ -30,7 +30,10 @@ from vllm.utils.vmm_driver import (
     MEM_HANDLE_TYPE_FABRIC,
     MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
 )
-from vllm.v1.core.sched.prefill_budget import PREFILL_RUNTIME_HEADROOM
+from vllm.v1.core.sched.prefill_budget import (
+    KV_CACHE_NON_TORCH_RESERVE_BYTES,
+    PREFILL_RUNTIME_HEADROOM,
+)
 from vllm.v1.hisparse.binding import rebind_hisparse_device_caches
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -69,12 +72,6 @@ KV_CACHE_MARGIN_FRACTION = 0.75
 # The live sizing step measures allocator growth from an emptied cache.
 # Keep an additional fraction for workspace shapes that step cannot reproduce.
 KV_CACHE_MEASURED_MARGIN_FRACTION = 0.45
-# Part of the margin kept for allocations outside torch's caching allocator
-# (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
-# allocator is capped to leave it free. The rest absorbs torch's fragmentation,
-# which scales with the transient where these do not: serving grew them by at
-# most 0.17 GiB on MI355 and not at all on GB200.
-KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 29
 # Share of the headroom warmup leaves uncommitted, on top of the profiled
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1

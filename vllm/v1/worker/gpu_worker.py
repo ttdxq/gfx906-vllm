@@ -126,6 +126,7 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.core.sched.prefill_budget import (
+    KV_CACHE_NON_TORCH_RESERVE_BYTES,
     PREFILL_RUNTIME_HEADROOM,
     prefill_probe_sizes,
 )
@@ -137,7 +138,6 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.extensible_kv_cache import (
-    KV_CACHE_NON_TORCH_RESERVE_BYTES,
     extend_kv_cache,
     kv_cache_export_handle_types,
     kv_cache_lent_for_weight_update,

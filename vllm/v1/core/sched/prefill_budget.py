@@ -5,6 +5,7 @@ from collections.abc import Callable
 from statistics import median
 
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.mem_constants import MiB_bytes
 
 logger = init_logger(__name__)
@@ -12,6 +13,10 @@ logger = init_logger(__name__)
 # The dummy forward skips paged attention. Leave room for its long-context
 # logits and the temporary buffers used by QSA and GDN with a live cache.
 PREFILL_RUNTIME_HEADROOM = 512 * MiB_bytes
+
+# Upper bound for driver scratch, collectives and lazily loaded code objects.
+# Use the same allowance before loading weights and after worker warmup.
+KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 29
 
 # A conservative admission check for the dummy forward, before KV is allocated.
 # The measured peak of each admitted forward is used to size the cache.

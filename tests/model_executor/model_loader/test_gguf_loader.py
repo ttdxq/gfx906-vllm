@@ -31,6 +31,86 @@ from vllm.transformers_utils.gguf_utils import (
     qwen35_gguf_config_dict,
 )
 from vllm.transformers_utils.utils import is_remote_gguf
+from vllm.utils.mem_constants import GiB_bytes
+
+
+@pytest.mark.parametrize(
+    ("free", "host", "kv", "expected"),
+    [
+        ([32, 32], 64, None, 0),  # Fully resident even with a large probe target.
+        ([32, 25], 64, 4, 7),  # Only the second rank needs room for fixed KV.
+        ([27, 32], 10, 4, 2.5),  # PLE is sharded, leave room for the last parameter.
+        ([26, 32], 10, None, 0),  # Minimum probe fits without offload.
+        ([25, 32], 10, None, 2.5),  # 1 GiB cannot hold the probe and headroom.
+        ([25, 32], 4, 4, 4.125),  # Even minimum workspace exceeds host headroom.
+        ([4, 32], 64, 4, 20),  # Non-experts and fixed KV alone exceed VRAM.
+        ([32, 27, 32], 13, 4, 2.5),
+    ],
+)
+def test_gguf_expert_budget(free, host, kv, expected):
+    """Only the optional probe workspace may yield to host pressure."""
+    offload = gguf_loader._gguf_expert_offload_bytes(
+        experts=20 * GiB_bytes,
+        largest_expert_param=GiB_bytes // 2,
+        other=4 * GiB_bytes,
+        host_ple=4 * GiB_bytes,
+        host_available=host * GiB_bytes,
+        budgets=[n * GiB_bytes for n in free],
+        fixed_kv=kv * GiB_bytes if kv else None,
+        probe_tokens=6144,
+        minimum_tokens=256,
+    )
+    assert offload == expected * GiB_bytes
+
+
+def test_gguf_auto_kv_keeps_worker_headroom_when_offloading():
+    """Driver and communication allocations must not displace the KV target."""
+    from vllm.v1.core.sched.prefill_budget import KV_CACHE_NON_TORCH_RESERVE_BYTES
+
+    offload = gguf_loader._gguf_expert_offload_bytes(
+        experts=28 * GiB_bytes,
+        largest_expert_param=GiB_bytes // 2,
+        other=4 * GiB_bytes,
+        host_ple=24 * GiB_bytes,
+        host_available=64 * GiB_bytes,
+        budgets=[32 * GiB_bytes] * 2,
+        fixed_kv=None,
+        probe_tokens=12288,
+        minimum_tokens=256,
+    )
+    assert offload == 8 * GiB_bytes + KV_CACHE_NON_TORCH_RESERVE_BYTES
+
+
+def test_gguf_replicated_hc_budget_uses_unpacked_size(tmp_path):
+    from vllm.config import ModelConfig
+
+    path = tmp_path / "hc.gguf"
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    matrix = np.zeros((32, 32), dtype=np.float32)
+    packed = gguf.quants.quantize(matrix, qtype)
+    experts = np.stack([packed, packed])
+    _write_qwen4_exp_gguf(
+        path,
+        {
+            "blk.0.ffn_gate_exps.weight": experts,
+            "blk.0.ffn_up_exps.weight": experts,
+            "blk.0.ffn_down_exps.weight": experts,
+            "blk.0.hc_ffn_down_inject.weight": packed,
+            "blk.0.attn_qkv_gate.weight": packed,
+            "blk.1.attn_q.weight": packed,
+        },
+        _qwen4_exp_gguf_metadata(),
+        qtype,
+    )
+    target = ModelConfig(
+        model=str(path), tokenizer=str(tmp_path), dtype="half", skip_tokenizer_init=True
+    )
+    assert gguf_loader._gguf_placement_bytes(target, host_ple=True, tp=2) == (
+        3 * packed.nbytes,
+        matrix.size * torch.float16.itemsize + packed.nbytes,
+        0,
+        experts.nbytes,
+    )
 
 
 def test_q2_0_dependency_is_checked_when_loading(tmp_path):
@@ -363,10 +443,14 @@ def test_qwen4_exp_gguf_vision_config_and_patch_layout(qwen4_exp_vision_gguf):
     assert gguf_loader._gguf_placement_bytes(config, host_ple=True) == (
         0,
         text_bytes + vision_bytes,
+        0,
+        0,
     )
     assert gguf_loader._gguf_placement_bytes(text_config, host_ple=True) == (
         0,
         text_bytes,
+        0,
+        0,
     )
 
 
@@ -450,7 +534,7 @@ def _qwen4_exp_gguf_metadata(**overrides):
 
 
 def test_qwen4_exp_gguf_metadata_reads_ple_and_mtp_across_shards(tmp_path):
-    from vllm.config import SpeculativeConfig
+    from vllm.config import ModelConfig, SpeculativeConfig
     from vllm.transformers_utils.config import get_config
 
     model = tmp_path / "model-00001-of-00002.gguf"
@@ -495,6 +579,37 @@ def test_qwen4_exp_gguf_metadata_reads_ple_and_mtp_across_shards(tmp_path):
     assert text.ple_head_offsets == [0]
     assert text.ple_layer_multipliers == [3, 5]
     assert (text.ple_eos_token_id, text.eos_token_id) == (2, 3)
+    target = ModelConfig(
+        model=str(model),
+        tokenizer=str(tmp_path),
+        dtype="half",
+        skip_tokenizer_init=True,
+    )
+    _, device, host, _ = gguf_loader._gguf_placement_bytes(target, host_ple=True)
+    assert host == 16 * 32 * np.dtype(np.float16).itemsize
+    assert gguf_loader._gguf_placement_bytes(target, host_ple=False) == (
+        0,
+        device + host,
+        0,
+        0,
+    )
+    assert gguf_loader._gguf_placement_bytes(target, host_ple=True, tp=2) == (
+        0,
+        device // 2,
+        host,
+        0,
+    )
+    draft = ModelConfig(
+        model=str(model),
+        tokenizer=str(tmp_path),
+        runner="draft",
+        hf_overrides=SpeculativeConfig.hf_config_override,
+        dtype="half",
+        skip_tokenizer_init=True,
+    )
+    assert gguf_loader._gguf_placement_bytes(
+        draft, host_ple=True, shared_with=target
+    ) == (0, 2 * matrix.nbytes, 0, 0)
     assert SpeculativeConfig.hf_config_override(config).n_predict == 1
 
     second.rename(tmp_path / "other.gguf")
