@@ -276,6 +276,20 @@ def test_prefill_reprofiles_winner_after_larger_probe_fails_memory_check():
     assert sampled == [8192, 8192]
 
 
+def test_prefill_does_not_trade_excessive_throughput_for_coverage():
+    def profile(tokens):
+        return [GiB_bytes], [0]
+
+    def sample(tokens, memory):
+        seconds = 1.0 if tokens == 4096 else 0.8
+        return [PrefillSample(GiB_bytes, seconds, float(tokens == 2048), seconds)]
+
+    selected, _, _ = tune_prefill_probe(
+        4096, [4096, 2048], [GiB_bytes], [0], profile, sample, score_expert_cache=True
+    )
+    assert selected == 4096
+
+
 def test_prefill_compares_smaller_probe_for_expert_coverage_at_token_limit():
     memory = [12 * GiB_bytes, 12 * GiB_bytes]
     margins = [4 * GiB_bytes, 4 * GiB_bytes]

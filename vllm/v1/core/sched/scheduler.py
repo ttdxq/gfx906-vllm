@@ -821,6 +821,21 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        # Mixed steps share a single prefill quota across running and new
+        # requests. Keep explicit chunk limits and unsplittable media intact.
+        mixed_budget = None
+        if (
+            self.scheduler_config.auto_prefill_chunk_size
+            and self.scheduler_config.enable_chunked_prefill
+            and not long_prefill_token_threshold
+            and num_eligible_reqs > 1
+            and any(not req.is_prefill_chunk for req in self.running)
+        ):
+            forward_limit = self.scheduler_config.max_num_forward_tokens or input_budget
+            mixed_budget = min(forward_limit, max(1, token_budget // 2))
+            if self.need_mamba_block_aligned_split:
+                mixed_budget = max(1, mixed_budget // self.block_size) * self.block_size
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -869,6 +884,13 @@ class Scheduler(SchedulerInterface):
                 input_budget - draft_slots,
                 self._request_prefill_budget(request),
             )
+
+            if (
+                mixed_budget is not None
+                and request.is_prefill_chunk
+                and not request.has_encoder_inputs
+            ):
+                num_new_tokens = min(num_new_tokens, mixed_budget)
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -988,6 +1010,11 @@ class Scheduler(SchedulerInterface):
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
+                            if (
+                                mixed_budget is not None
+                                and preempted_req.is_prefill_chunk
+                            ):
+                                mixed_budget += restored
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
@@ -1038,6 +1065,8 @@ class Scheduler(SchedulerInterface):
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
+            if mixed_budget is not None and request.is_prefill_chunk:
+                mixed_budget = max(0, mixed_budget - num_new_tokens)
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
@@ -1424,6 +1453,15 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
 
+                    if (
+                        mixed_budget is not None
+                        and num_new_tokens > 1
+                        and not pad_spec_decode
+                        and not request.has_encoder_inputs
+                    ):
+                        if not mixed_budget:
+                            break
+                        request_token_budget = min(request_token_budget, mixed_budget)
                     if not pad_spec_decode and (
                         0 < long_prefill_token_threshold < num_new_tokens
                     ):
@@ -1675,6 +1713,8 @@ class Scheduler(SchedulerInterface):
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
+                if mixed_budget is not None and not pad_spec_decode:
+                    mixed_budget = max(0, mixed_budget - num_new_tokens)
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens

@@ -117,6 +117,7 @@ def tune_prefill_probe(
         return tokens, available, margins
 
     scores: dict[int, float] = {}
+    rates: dict[int, float] = {}
     context_measurements: dict[int, tuple[float, float]] = {}
 
     def record_measurement(
@@ -157,6 +158,7 @@ def tune_prefill_probe(
                 100 * coverage,
                 weighted_rate,
             )
+        rates[tokens] = rate
         scores[tokens] = weighted_rate
         if full_context_bytes is not None:
             capacity = min(
@@ -212,7 +214,13 @@ def tune_prefill_probe(
         available, margins = profile(tokens)
         if min(margins) >= 0:
             record_measurement(tokens, sample(tokens, available), available)
-    best_tokens = select_prefill_probe(scores)
+    if score_expert_cache:
+        # Limit the prefill penalty from a high estimated expert hit rate.
+        floor = 0.75 * max(rates.values())
+        eligible = {n: score for n, score in scores.items() if rates[n] >= floor}
+        best_tokens = select_prefill_probe(eligible)
+    else:
+        best_tokens = select_prefill_probe(scores)
     if context_measurements and all(
         capacity < 1 for _, capacity in context_measurements.values()
     ):

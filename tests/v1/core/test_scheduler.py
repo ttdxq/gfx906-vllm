@@ -2191,6 +2191,30 @@ def test_schedule_concurrent_partial_requests(enable_prefix_caching: bool):
     assert output2.num_scheduled_tokens[requests[2].request_id] == 800 - 224 - 224
 
 
+def test_auto_prefill_shares_one_mixed_budget():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024, enable_chunked_prefill=True
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    (decode,) = create_requests(num_requests=1, num_tokens=4, req_ids=["decode"])
+    scheduler.add_request(decode)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=["decode"],
+            sampled_token_ids=[[1]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    for req in create_requests(num_requests=3, num_tokens=384):
+        scheduler.add_request(req)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["decode"] == 1
+    assert sorted(output.num_scheduled_tokens.values()) == [1, 128, 384]
+
+
 def test_long_prefill_threshold_ignored_when_alone():
     """A lone long prefill is not capped by the threshold: it has no other
     request to starve."""
