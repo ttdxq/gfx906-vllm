@@ -77,6 +77,7 @@ def test_expert_graph_default_respects_execution_overrides(
         SpeculativeConfig,
     )
     from vllm.model_executor.layers.quantization.gguf_moe_staging import (
+        gfx906_gguf_expert_graph_fallback,
         supports_gfx906_gguf_expert_graph,
     )
 
@@ -117,6 +118,9 @@ def test_expert_graph_default_respects_execution_overrides(
     assert supports_gfx906_gguf_expert_graph(model, parallel, scheduler, spec) == (
         variant == "default" and supported
     )
+    if supported and variant == "default":
+        reason = gfx906_gguf_expert_graph_fallback(model, parallel, scheduler, None)
+        assert reason is not None and "MTP" in reason
 
 
 @pytest.mark.parametrize("top_k", [2, 10])

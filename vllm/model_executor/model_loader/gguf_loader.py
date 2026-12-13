@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+from collections import Counter
 from collections.abc import Generator
 from contextlib import nullcontext
 from copy import copy
@@ -418,6 +419,12 @@ class GGUFModelLoader(BaseModelLoader):
         weight_type_map = self._get_gguf_weight_type(
             model_config, local_model_path, gguf_weights_map
         )
+        logger.info_once(
+            "GGUF mapped tensor encodings for %s: %s",
+            model_config.architecture,
+            str(dict(Counter(weight_type_map.values()))),
+        )
+        logger.debug("GGUF checkpoint encoding by parameter: %s", weight_type_map)
         # filter out unquantized modules to skip
         unquant_names = [
             name.removesuffix(".weight")

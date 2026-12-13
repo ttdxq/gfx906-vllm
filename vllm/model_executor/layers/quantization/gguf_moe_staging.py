@@ -52,30 +52,39 @@ def _stage_resident_experts(
             tl.store(destination + expert * EXPERT_ELEMENTS + offsets, values, valid)
 
 
-def supports_gfx906_gguf_expert_graph(model, parallel, scheduler, spec) -> bool:
-    """Single-request Qwen4Exp MTP can refresh resident experts before replay."""
+def gfx906_gguf_expert_graph_fallback(model, parallel, scheduler, spec) -> str | None:
+    """Explain why resident experts cannot be refreshed before graph replay."""
     from vllm.platforms import current_platform
 
     if not current_platform.is_rocm():
-        return False
+        return "requires ROCm"
     from vllm.platforms.rocm import on_gfx906
 
-    return (
-        envs.VLLM_GGUF_MOE_EXPERT_GRAPH
-        and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE", "1") == "1"
-        and model is not None
-        and model.quantization == "gguf"
-        and model.dtype == torch.float16
-        and not model.enforce_eager
-        and model.hf_text_config.model_type in ("qwen4_exp", "qwen4_exp_text")
-        and scheduler.max_num_seqs == 1
-        and spec is not None
-        and spec.method == "mtp"
-        and spec.num_speculative_tokens == 2
-        and parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
-        and not parallel.use_ubatching
-        and on_gfx906()
-    )
+    if not on_gfx906():
+        return "requires gfx906"
+    if not envs.VLLM_GGUF_MOE_EXPERT_GRAPH:
+        return "expert graphs disabled"
+    if os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE", "1") != "1":
+        return "expert cache disabled"
+    if model is None or model.quantization != "gguf" or model.dtype != torch.float16:
+        return "requires GGUF with FP16 computation"
+    if model.enforce_eager:
+        return "eager execution requested"
+    if model.hf_text_config.model_type not in ("qwen4_exp", "qwen4_exp_text"):
+        return "requires Qwen4Exp"
+    if scheduler.max_num_seqs != 1:
+        return "requires max_num_seqs=1"
+    if spec is None or spec.method != "mtp" or spec.num_speculative_tokens != 2:
+        return "requires two MTP draft tokens"
+    if parallel.data_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+        return "requires DP=PP=1"
+    if parallel.use_ubatching:
+        return "microbatching enabled"
+    return None
+
+
+def supports_gfx906_gguf_expert_graph(model, parallel, scheduler, spec) -> bool:
+    return gfx906_gguf_expert_graph_fallback(model, parallel, scheduler, spec) is None
 
 
 def use_gfx906_gguf_expert_graph(config) -> bool:

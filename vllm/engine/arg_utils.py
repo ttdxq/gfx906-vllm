@@ -2701,6 +2701,34 @@ class EngineArgs:
         auto_prefill_chunk_size = (
             speculative_config is None or speculative_config.method == "mtp"
         ) and self._supports_auto_prefill_chunk_size(model_config, parallel_config)
+        # Capture optional inputs before the scheduler fills them in-place.
+        log_startup = False
+        if current_platform.is_rocm() and getattr(
+            model_config.hf_text_config, "model_type", None
+        ) in ("qwen4_exp", "qwen4_exp_text"):
+            from vllm.platforms.rocm import on_gfx906
+
+            log_startup = on_gfx906()
+        if log_startup:
+            logger.info(
+                "Qwen4Exp inputs (%s, None uses engine defaults): "
+                "max_model_len=%s, max_num_seqs=%s, max_num_batched_tokens=%s, "
+                "max_num_scheduled_tokens=%s, kv_cache_memory_bytes=%s, "
+                "kv_cache_dtype=%s, gpu_memory_utilization=%s, cpu_offload_gb=%s, "
+                "enforce_eager=%s, graph=%s, ple_cpu_offload=%s",
+                usage_context.value if usage_context else "engine",
+                self.max_model_len,
+                self.max_num_seqs,
+                self.max_num_batched_tokens,
+                self.max_num_scheduled_tokens,
+                self.kv_cache_memory_bytes,
+                self.kv_cache_dtype,
+                self.gpu_memory_utilization,
+                self.cpu_offload_gb,
+                self.enforce_eager,
+                self.compilation_config.cudagraph_mode,
+                self.engram_config.cpu_offload if self.engram_config else None,
+            )
         self._set_default_max_num_seqs_and_batched_tokens_args(
             usage_context,
             model_config,
@@ -2968,12 +2996,13 @@ class EngineArgs:
                 cpu_offload_params = {"experts"}
                 from vllm.config import CompilationMode, CUDAGraphMode
                 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
-                    supports_gfx906_gguf_expert_graph,
+                    gfx906_gguf_expert_graph_fallback,
                 )
 
-                if supports_gfx906_gguf_expert_graph(
+                fallback = gfx906_gguf_expert_graph_fallback(
                     model_config, parallel_config, scheduler_config, speculative_config
-                ):
+                )
+                if fallback is None:
                     compilation_config.mode = CompilationMode.NONE
                     compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
                     logger.info(
@@ -2986,8 +3015,9 @@ class EngineArgs:
                     model_config.enforce_eager = True
                     logger.info(
                         "Estimated %.2f GiB per GPU for GGUF expert offload. "
-                        "Using eager execution for the expert cache.",
+                        "Using eager execution (resident expert graph: %s).",
                         cpu_offload_gb,
+                        fallback,
                     )
 
         offload_config = OffloadConfig(
@@ -3058,6 +3088,34 @@ class EngineArgs:
             shutdown_timeout=self.shutdown_timeout,
         )
 
+        if log_startup:
+            logger.info(
+                "Qwen4Exp before profiling: TP=%d PP=%d DP=%d, dtype=%s, "
+                "quantization=%s, context_limit=%d, auto_fit=%s, "
+                "max_num_seqs=%d, max_num_batched_tokens=%d, auto_prefill=%s, "
+                "KV=%s, kv_cache_memory_bytes=%s, gpu_memory_utilization=%s, "
+                "ple_cpu_offload=%s, cpu_offload_gb=%.3f, eager=%s, graph=%s, "
+                "draft=%s, draft_tokens=%d",
+                parallel_config.tensor_parallel_size,
+                parallel_config.pipeline_parallel_size,
+                parallel_config.data_parallel_size,
+                model_config.dtype,
+                model_config.quantization,
+                model_config.max_model_len,
+                model_config.original_max_model_len == -1,
+                scheduler_config.max_num_seqs,
+                scheduler_config.max_num_batched_tokens,
+                scheduler_config.auto_prefill_chunk_size,
+                cache_config.cache_dtype,
+                cache_config.kv_cache_memory_bytes,
+                cache_config.resolved_gpu_memory_utilization,
+                config.engram_config.cpu_offload if config.engram_config else None,
+                offload_config.uva.cpu_offload_gb,
+                model_config.enforce_eager,
+                compilation_config.cudagraph_mode,
+                speculative_config.method if speculative_config else None,
+                config.num_speculative_tokens,
+            )
         return config
 
     def _check_feature_supported(self):
