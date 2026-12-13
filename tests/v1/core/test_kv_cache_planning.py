@@ -107,7 +107,7 @@ def test_split_prefill_probe_stops_at_the_smallest_saturated_forward():
 
     def sample(tokens: int, _: list[int] | None) -> list[PrefillSample]:
         rate = 400 if tokens == 384 else 800
-        return [(GiB_bytes, tokens / rate, None)]
+        return [PrefillSample(GiB_bytes, tokens / rate, None)]
 
     assert tune_prefill_probe(
         sizes[-1],
@@ -144,7 +144,7 @@ def test_split_prefill_balances_near_peak_throughput_and_available_context(
         return [kv_mib[tokens] * MiB_bytes, GiB_bytes, 0], [GiB_bytes] * 3
 
     def sample(tokens: int, _: list[int] | None) -> list[PrefillSample]:
-        return [(GiB_bytes, tokens / rates[tokens], None)] * 3
+        return [PrefillSample(GiB_bytes, tokens / rates[tokens], None)] * 3
 
     start_size = sizes[-1]
     memory, margins = profile(start_size)
@@ -166,6 +166,30 @@ def test_prefill_slow_trial_triggers_a_third_measurement():
     assert not prefill_trials_disagree([8.7, 8.8])
 
 
+def test_prefill_uses_matching_profile_only_to_validate_warmed_rate():
+    """Cold profiles and noisy timings must not penalize the faster batch."""
+    trials = {4096: iter([1.0]), 8192: iter([4.0, 1.8, 1.8])}
+    sampled = []
+
+    def profile(tokens: int) -> tuple[list[int], list[int]]:
+        return [10, 10], [5, 5]
+
+    def sample(tokens: int, _: list[int] | None) -> list[PrefillSample]:
+        sampled.append(tokens)
+        warmed = next(trials[tokens])
+        # The second rank sets the pace. Compilation stalls its larger probe.
+        return [
+            PrefillSample(1, 0.8, None, 0.8),
+            PrefillSample(1, warmed, None, 1.02 if tokens == 4096 else 15.0),
+        ]
+
+    selected, _, _ = tune_prefill_probe(
+        4096, [8192, 4096], *profile(4096), profile, sample, score_expert_cache=False
+    )
+    assert selected == 8192
+    assert sampled == [4096, 8192, 8192, 8192]
+
+
 @pytest.mark.parametrize(("larger_rate", "expect_largest"), [(105, False), (125, True)])
 def test_auto_context_stops_when_a_larger_probe_displaces_too_much_kv(
     larger_rate, expect_largest
@@ -180,7 +204,7 @@ def test_auto_context_stops_when_a_larger_probe_displaces_too_much_kv(
 
     def sample(tokens, available):
         sampled.add(tokens)
-        return [(1, tokens / rates[tokens], None)]
+        return [PrefillSample(1, tokens / rates[tokens], None)]
 
     selected, _, _ = tune_prefill_probe(
         sizes[-1],
@@ -207,7 +231,7 @@ def test_prefill_skips_ranking_when_only_one_probe_can_fit(tokens, expected_samp
 
     def sample(tokens: int, memory: list[int] | None) -> list[PrefillSample]:
         sampled.append(tokens)
-        return [(4 * GiB_bytes, 1.0, None)] * 2
+        return [PrefillSample(4 * GiB_bytes, 1.0, None)] * 2
 
     assert tune_prefill_probe(
         tokens,
@@ -237,7 +261,7 @@ def test_prefill_reprofiles_winner_after_larger_probe_fails_memory_check():
 
     def sample(tokens: int, memory: list[int] | None) -> list[PrefillSample]:
         sampled.append(tokens)
-        return [(4 * GiB_bytes, 1.0, None)] * 2
+        return [PrefillSample(4 * GiB_bytes, 1.0, None)] * 2
 
     assert tune_prefill_probe(
         8192,
@@ -267,7 +291,10 @@ def test_prefill_compares_smaller_probe_for_expert_coverage_at_token_limit():
         sampled.append((tokens, memory is not None))
         seconds = next(max_size_seconds) if tokens == 16384 else 2.0
         coverage = (0.0 if tokens == 16384 else 0.5) if memory is not None else None
-        return [(4 * GiB_bytes, seconds, None), (4 * GiB_bytes, seconds, coverage)]
+        return [
+            PrefillSample(4 * GiB_bytes, seconds, None),
+            PrefillSample(4 * GiB_bytes, seconds, coverage),
+        ]
 
     assert tune_prefill_probe(
         16384,

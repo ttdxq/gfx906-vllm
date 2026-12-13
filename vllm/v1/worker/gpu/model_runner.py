@@ -248,6 +248,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.max_model_len = self.model_config.max_model_len
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
+        self.prefill_profile_time: tuple[int, float] | None = None
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
 
@@ -1109,11 +1110,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
             )
+        auto_prefill = self.scheduler_config.auto_prefill_chunk_size
         encoder_profile = None
         if self.supports_mm_inputs and self.is_first_pp_rank and not skip_encoder:
             mm_config = self.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
-                auto_prefill = self.scheduler_config.auto_prefill_chunk_size
                 if auto_prefill:
                     allocated = torch.accelerator.memory_allocated(self.device)
                     reserved = torch.accelerator.memory_reserved(self.device)
@@ -1130,15 +1131,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
 
         profile_tokens = self.scheduler_config.max_num_forward_tokens
-        if profile_tokens is None and self.scheduler_config.auto_prefill_chunk_size:
+        if profile_tokens is None and auto_prefill:
             profile_tokens = self.scheduler_config.max_num_scheduled_tokens
         profile_tokens = profile_tokens or self.max_num_tokens
+        if auto_prefill:
+            torch.accelerator.synchronize()
+            start = time.perf_counter()
         hidden_states, sample_hidden_states = self._dummy_run(
             profile_tokens,
             skip_attn=True,
             is_profile=True,
             randomize_inputs=randomize_inputs,
         )
+        if auto_prefill:
+            torch.accelerator.synchronize()
+            self.prefill_profile_time = (profile_tokens, time.perf_counter() - start)
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
         if self.is_last_pp_rank:

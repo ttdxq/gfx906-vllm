@@ -128,6 +128,7 @@ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.core.sched.prefill_budget import (
     KV_CACHE_NON_TORCH_RESERVE_BYTES,
     PREFILL_RUNTIME_HEADROOM,
+    PrefillSample,
     prefill_probe_sizes,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
@@ -931,7 +932,7 @@ class Worker(WorkerBase):
     @torch.inference_mode()
     def sample_prefill_profile(
         self, tokens: int, expert_margins: list[int] | None
-    ) -> tuple[int, float, float | None]:
+    ) -> PrefillSample:
         """Time a warmed forward at the same shape used for the memory probe."""
         torch.accelerator.synchronize()
         start = time.perf_counter()
@@ -967,7 +968,12 @@ class Worker(WorkerBase):
                 current, current + cache.extra_memory_demand(), spare, current + spare
             )
             coverage = estimate_saved_read_fraction(rates, pair_bytes, capacity)
-        return self._prefill_probe_workspace, seconds, coverage
+        profile = self.model_runner.prefill_profile_time
+        self.model_runner.prefill_profile_time = None
+        profile_seconds = profile[1] if profile and profile[0] == tokens else None
+        return PrefillSample(
+            self._prefill_probe_workspace, seconds, coverage, profile_seconds
+        )
 
     def _reserve_mm_ipc_memory(self, budget: int) -> int:
         available = reserve_mm_ipc_gpu_memory(
