@@ -308,6 +308,23 @@ def _qsa_mqa_paged_rows_kernel(
 
 
 @triton.jit
+def _qsa_score_tile(scores_row, stride_column, ids, length, cutoff):
+    scores = tl.load(
+        scores_row + ids * stride_column, ids < length, other=-float("inf")
+    )
+    scores = tl.where(scores == scores, scores, -float("inf"))
+    return (ids < length) & (scores > cutoff), (ids < length) & (scores == cutoff)
+
+
+@triton.jit
+def _qsa_write_groups(output, ids, above, equal, written, ties, K: tl.constexpr):
+    keep = above | (equal & (tl.cumsum(equal.to(tl.int32)) <= ties))
+    dest = written + tl.cumsum(keep.to(tl.int32)) - 1
+    tl.store(output + dest, ids, keep & (dest < K))
+    return tl.sum(keep.to(tl.int32), 0), tl.sum(equal.to(tl.int32), 0)
+
+
+@triton.jit
 def _qsa_select_ordered_groups(
     logits_ptr,
     lengths_ptr,
@@ -320,6 +337,7 @@ def _qsa_select_ordered_groups(
     K_TILE: tl.constexpr,
     TILE: tl.constexpr,
     HAVE_TOPK: tl.constexpr,
+    cutoff_ptr=None,
 ):
     """Resolve cutoff ties by group index and emit groups in position order."""
     row = tl.program_id(0)
@@ -350,22 +368,65 @@ def _qsa_select_ordered_groups(
             best = tl.topk(scores, K_TILE)
         best = tl.where(best == best, best, -float("inf"))
         cutoff = tl.min(tl.where(ranks < K, best, float("inf")), 0)
+        if cutoff_ptr is not None:
+            tl.store(cutoff_ptr + row, cutoff)
+            return
         ties = K - tl.sum(((ranks < K) & (best > cutoff)).to(tl.int32), 0)
         written = 0
         for start in range(0, length, TILE):
             ids = start + offsets
-            scores = tl.load(
-                scores_row + ids * stride_column, ids < length, other=-float("inf")
+            above, equal = _qsa_score_tile(
+                scores_row, stride_column, ids, length, cutoff
             )
-            scores = tl.where(scores == scores, scores, -float("inf"))
-            equal = (ids < length) & (scores == cutoff)
-            keep = (ids < length) & (
-                (scores > cutoff) | (equal & (tl.cumsum(equal.to(tl.int32)) <= ties))
+            count, tied = _qsa_write_groups(
+                blocks_ptr + row * stride_output, ids, above, equal, written, ties, K
             )
-            dest = written + tl.cumsum(keep.to(tl.int32)) - 1
-            tl.store(blocks_ptr + row * stride_output + dest, ids, keep & (dest < K))
-            written += tl.sum(keep.to(tl.int32), 0)
-            ties -= tl.sum(equal.to(tl.int32), 0)
+            written += count
+            ties -= tied
+
+
+@triton.jit
+def _qsa_ordered_tiles(
+    logits_ptr,
+    lengths_ptr,
+    blocks_ptr,
+    cutoff_ptr,
+    counts_ptr,
+    stride_row,
+    columns,
+    K: tl.constexpr,
+    TILE: tl.constexpr,
+    PREFIX_TILE: tl.constexpr,
+    COUNT: tl.constexpr,
+):
+    """Count above-cutoff and tied groups per tile, then scatter in causal order."""
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    tiles = tl.num_programs(1)
+    length = tl.minimum(tl.load(lengths_ptr + row), columns)
+    if length <= K:
+        return
+    ids = tile * TILE + tl.arange(0, TILE)
+    cutoff = tl.load(cutoff_ptr + row)
+    above, equal = _qsa_score_tile(
+        logits_ptr + row * stride_row, 1, ids, length, cutoff
+    )
+    counts = counts_ptr + row * 2 * tiles
+    if COUNT:
+        tl.store(counts + tile, tl.sum(above.to(tl.int32), 0))
+        tl.store(counts + tiles + tile, tl.sum(equal.to(tl.int32), 0))
+    else:
+        offsets = tl.arange(0, PREFIX_TILE)
+        higher = tl.load(counts + offsets, offsets < tiles, other=0)
+        tied = tl.load(counts + tiles + offsets, offsets < tile, other=0)
+        # Earlier tiles take the first available cutoff ties.
+        budget = K - tl.sum(higher, 0)
+        previous = tl.sum(tied, 0)
+        written = tl.sum(tl.where(offsets < tile, higher, 0), 0)
+        written += tl.minimum(previous, budget)
+        _qsa_write_groups(
+            blocks_ptr + row * K, ids, above, equal, written, budget - previous, K
+        )
 
 
 @triton.jit
@@ -1527,6 +1588,13 @@ def qsa_select_paged_tokens(
                     logits.stride(1),
                     block_topk,
                 )
+            tile = 1024 if have_topk else max(k_tile, triton.next_power_of_2(columns))
+            tiles = triton.cdiv(columns, tile)
+            cutoff = None
+            if 8 <= tiles <= 256 and blocks.shape[0] <= 32 and on_gfx906():
+                cutoff = torch.empty(
+                    blocks.shape[0], dtype=logits.dtype, device=q.device
+                )
             launch_qsa(
                 _qsa_select_ordered_groups,
                 (blocks.shape[0],),
@@ -1539,11 +1607,30 @@ def qsa_select_paged_tokens(
                 columns,
                 K=block_topk,
                 K_TILE=k_tile,
-                TILE=1024
-                if have_topk
-                else max(k_tile, triton.next_power_of_2(columns)),
+                TILE=tile,
                 HAVE_TOPK=have_topk,
+                cutoff_ptr=cutoff,
             )
+            if cutoff is not None:
+                counts = torch.empty(
+                    (blocks.shape[0], 2 * tiles), dtype=torch.int32, device=q.device
+                )
+                for count in (True, False):
+                    launch_qsa(
+                        _qsa_ordered_tiles,
+                        (blocks.shape[0], tiles),
+                        logits,
+                        visible_blocks,
+                        blocks,
+                        cutoff,
+                        counts,
+                        logits.stride(0),
+                        columns,
+                        K=block_topk,
+                        TILE=tile,
+                        PREFIX_TILE=triton.next_power_of_2(tiles),
+                        COUNT=count,
+                    )
         else:
             qsa_topk(
                 ops.top_k_per_row_decode,

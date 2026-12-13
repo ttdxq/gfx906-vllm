@@ -742,6 +742,43 @@ def test_ordered_qsa_groups(k: int, have_topk: bool):
     torch.testing.assert_close(result.cpu(), expected)
 
 
+@requires_qsa_kernels
+def test_long_qsa_group_selection_is_stable_and_causal():
+    ratio, budget, columns = 4, 2048, 32781
+    # Cutoff ties span tiles. A high-scoring final group becomes visible only
+    # when its last token arrives, and the next token starts a new tail.
+    scores = torch.zeros((columns + 31) // 32 * 32)
+    scores[::37] = 1
+    scores[::257] = 2
+    scores[columns - 1] = 3
+    keys = scores.view(-1, 32, 1, 1).expand(-1, -1, 1, 32)
+    keys = keys.to(device="cuda", dtype=torch.float16).contiguous()
+    pages = torch.arange(len(keys), device="cuda", dtype=torch.int32)[None]
+    end = columns * ratio
+    positions = [62, end - 2, end - 1, end]
+    rows = len(positions)
+    actual = qsa_ops.qsa_select_paged_tokens(
+        torch.ones((rows, 2, 32), device="cuda", dtype=torch.float16),
+        keys,
+        pages,
+        torch.zeros(rows, device="cuda", dtype=torch.int32),
+        torch.tensor(positions, device="cuda"),
+        torch.tensor([end + 1], device="cuda", dtype=torch.int32),
+        budget,
+        ratio,
+        max_seq_len=end + 1,
+    )
+    expected = torch.full_like(actual, -1, device="cpu")
+    for row, pos in enumerate(positions):
+        visible = (pos + 1) // ratio
+        ranked = scores[:visible].argsort(descending=True, stable=True)
+        groups = ranked[: budget // ratio].sort().values
+        tokens = (groups[:, None] * ratio + torch.arange(ratio)).flatten()
+        tail = torch.arange(visible * ratio, pos + 1)
+        expected[row, : len(tokens) + len(tail)] = torch.cat((tokens, tail))
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
 def test_qsa_selection_uses_portable_topk_on_rocm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
