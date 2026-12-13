@@ -60,11 +60,23 @@ def test_flash_gguf_default_policy_uses_text_config(tmp_path, variant):
 
         supported = on_gfx906()
     assert use_gfx906_qwen4exp_decode_defaults(config) == (
-        variant == "supported" and supported
+        variant in ("supported", "batch") and supported
     )
 
 
-@pytest.mark.parametrize("variant", ["default", "disabled", "eager", "batch", "mtp1"])
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "default",
+        "disabled",
+        "eager",
+        "batch",
+        "batch5",
+        "mtp1",
+        "no_mtp",
+        "no_mtp_batch",
+    ],
+)
 def test_expert_graph_default_respects_execution_overrides(
     tmp_path, monkeypatch, variant
 ):
@@ -98,15 +110,19 @@ def test_expert_graph_default_respects_execution_overrides(
     )
     parallel = ParallelConfig()
     scheduler = SchedulerConfig(
-        max_num_seqs=2 if variant == "batch" else 1,
+        max_num_seqs={"batch": 2, "batch5": 5, "no_mtp_batch": 256}.get(variant, 1),
         max_model_len=4096,
         is_encoder_decoder=False,
     )
-    spec = SpeculativeConfig(
-        method="mtp",
-        num_speculative_tokens=1 if variant == "mtp1" else 2,
-        target_model_config=model,
-        target_parallel_config=parallel,
+    spec = (
+        None
+        if variant in ("no_mtp", "no_mtp_batch")
+        else SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=1 if variant == "mtp1" else 2,
+            target_model_config=model,
+            target_parallel_config=parallel,
+        )
     )
     if variant == "disabled":
         monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_GRAPH", "0")
@@ -115,12 +131,13 @@ def test_expert_graph_default_respects_execution_overrides(
         from vllm.platforms.rocm import on_gfx906
 
         supported = on_gfx906()
-    assert supports_gfx906_gguf_expert_graph(model, parallel, scheduler, spec) == (
-        variant == "default" and supported
+    expected = variant in ("default", "no_mtp", "no_mtp_batch") and supported
+    assert (
+        supports_gfx906_gguf_expert_graph(model, parallel, scheduler, spec) == expected
     )
-    if supported and variant == "default":
+    if supported and variant in ("default", "no_mtp", "no_mtp_batch"):
         reason = gfx906_gguf_expert_graph_fallback(model, parallel, scheduler, None)
-        assert reason is not None and "MTP" in reason
+        assert reason is None
 
 
 @pytest.mark.parametrize("top_k", [2, 10])
@@ -287,8 +304,11 @@ def test_expert_cache_retains_refreshes_and_rebuilds(
         cache.observe(layers[0].w1, layers[0].w2, routes)
 
 
+@pytest.mark.parametrize("batch_size", [1, 2, 3, 4])
 @torch.inference_mode()
-def test_expert_graph_replays_after_staging_reuses_resident_memory(monkeypatch):
+def test_expert_graph_replays_after_staging_reuses_resident_memory(
+    monkeypatch, batch_size
+):
     """Captured MMVQ must read the refreshed addresses after prefill reuse."""
     from vllm.model_executor.layers.quantization import gguf as gg
     from vllm.model_executor.layers.quantization import gguf_moe_expert_cache as ec
@@ -316,9 +336,9 @@ def test_expert_graph_replays_after_staging_reuses_resident_memory(monkeypatch):
     cache = GGUFMoEExpertCache(device, pool)
     monkeypatch.setitem(gs._STAGING, device, pool)
     monkeypatch.setitem(ec._CACHES, device, cache)
-    routes = torch.tensor([[2, 3]] * 3, device=device, dtype=torch.int32)
-    x = torch.randn(3, 256, device=device, dtype=torch.float16)
-    gains = torch.full((3, 2), 0.5, device=device)
+    routes = torch.tensor([[2, 3]] * batch_size, device=device, dtype=torch.int32)
+    x = torch.randn(batch_size, 256, device=device, dtype=torch.float16)
+    gains = torch.full((batch_size, 2), 0.5, device=device)
 
     def forward():
         return gg._fused_moe_gguf(
@@ -329,7 +349,7 @@ def test_expert_graph_replays_after_staging_reuses_resident_memory(monkeypatch):
         expected = torch.ops._C.ggml_moe_decode_silu(
             x, layer.w1, layer.w2, routes, gains, 8, 8, None, None
         )
-        cache.prepare_graph_replay(3)
+        cache.prepare_graph_replay(batch_size)
         graph.replay()
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
@@ -347,7 +367,10 @@ def test_expert_graph_replays_after_staging_reuses_resident_memory(monkeypatch):
     addresses = tuple(p.data_ptr() for p in entry.pointers)
     replay_and_check()
     assert entry.resident[2] and entry.resident[3]
-    routes.copy_(torch.tensor([[1, 5], [1, 5], [-1, 5]], device=device))
+    updated = [[1, 5]] * batch_size
+    if batch_size > 1:
+        updated[-1] = [-1, 5]
+    routes.copy_(torch.tensor(updated, device=device))
     cache.observe(layer.w1, layer.w2, routes, offloaded=(True, True), is_decode=False)
     with pool.lease():
         assert pool.buffer is not None

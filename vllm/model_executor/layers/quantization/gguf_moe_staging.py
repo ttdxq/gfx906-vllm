@@ -72,10 +72,11 @@ def gfx906_gguf_expert_graph_fallback(model, parallel, scheduler, spec) -> str |
         return "eager execution requested"
     if model.hf_text_config.model_type not in ("qwen4_exp", "qwen4_exp_text"):
         return "requires Qwen4Exp"
-    if scheduler.max_num_seqs != 1:
-        return "requires max_num_seqs=1"
-    if spec is None or spec.method != "mtp" or spec.num_speculative_tokens != 2:
-        return "requires two MTP draft tokens"
+    if spec is not None:
+        if spec.method != "mtp" or spec.num_speculative_tokens != 2:
+            return "requires two MTP draft tokens"
+        if scheduler.max_num_seqs != 1:
+            return "MTP requires max_num_seqs=1"
     if parallel.data_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
         return "requires DP=PP=1"
     if parallel.use_ubatching:
@@ -128,11 +129,11 @@ def use_gfx906_gguf_expert_cache(config) -> bool:
 
 
 def use_gfx906_qwen4exp_decode_defaults(config) -> bool:
-    return (
-        use_gfx906_gguf_expert_cache(config)
-        and config.scheduler_config.max_num_seqs == 1
-        and config.model_config.hf_text_config.model_type
-        in ("qwen4_exp", "qwen4_exp_text")
+    return use_gfx906_gguf_expert_cache(
+        config
+    ) and config.model_config.hf_text_config.model_type in (
+        "qwen4_exp",
+        "qwen4_exp_text",
     )
 
 

@@ -3005,6 +3005,14 @@ class EngineArgs:
                 if fallback is None:
                     compilation_config.mode = CompilationMode.NONE
                     compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+                    if speculative_config is None:
+                        max_graph_requests = min(4, scheduler_config.max_num_seqs)
+                        compilation_config.decode_cudagraph_capture_request_sizes = (
+                            list(range(1, max_graph_requests + 1))
+                        )
+                        compilation_config.max_decode_cudagraph_capture_requests = (
+                            max_graph_requests
+                        )
                     logger.info(
                         "Estimated %.2f GiB per GPU for GGUF expert offload. "
                         "Using FULL decode graphs with resident experts. Set "
