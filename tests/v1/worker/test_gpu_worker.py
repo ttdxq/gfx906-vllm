@@ -787,8 +787,8 @@ def test_execute_model_waits_previous_pp_send_before_forward(
     assert worker._pp_send_work == [tensor_handle]
 
 
-@pytest.mark.parametrize("new_prefill", [False, True])
-def test_gguf_workspace_is_restored_before_prefill(new_prefill):
+@pytest.mark.parametrize("reason", ["new", "resumed", "encoder"])
+def test_gguf_workspace_is_restored_before_prefill(reason):
     req_id = "decode-request"
     buffer = object()
     cache = Mock()
@@ -806,13 +806,14 @@ def test_gguf_workspace_is_restored_before_prefill(new_prefill):
     worker._gguf_decode_loan_pool = object()
     worker._gguf_decode_probe_reserved = None
     output = SimpleNamespace(
-        total_num_scheduled_tokens=2 if new_prefill else 1,
-        scheduled_new_reqs=[object()] if new_prefill else [],
+        total_num_scheduled_tokens=2 if reason == "new" else 1,
+        scheduled_new_reqs=[object()] if reason == "new" else [],
+        scheduled_encoder_inputs={req_id: [0]} if reason == "encoder" else {},
         scheduled_cached_reqs=SimpleNamespace(
             num_reqs=1,
             req_ids=[req_id],
             num_output_tokens=[1],
-            num_computed_tokens=[8 if new_prefill else 7],
+            num_computed_tokens=[7 if reason == "resumed" else 8],
         ),
         num_scheduled_tokens={req_id: 1},
     )
@@ -852,6 +853,7 @@ def test_gguf_decode_workspace_measures_stable_batch_and_bounds_loan(monkeypatch
     output = SimpleNamespace(
         total_num_scheduled_tokens=3,
         scheduled_new_reqs=[],
+        scheduled_encoder_inputs={},
         scheduled_cached_reqs=SimpleNamespace(
             num_reqs=1,
             req_ids=["r0"],

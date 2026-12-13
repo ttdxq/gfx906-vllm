@@ -292,6 +292,7 @@ class Worker(WorkerBase):
         self._prefill_probe_routes: tuple[list[list[float]], list[int]] | None = None
         self._gguf_decode_loan_cache: GGUFMoEExpertCache | None = None
         self._gguf_decode_loan_kv_limit: int | None = None
+        self._allow_deferred_kv = False
         self._deferred_kv_blocks = 0
         self._deferred_kv_step_blocks = 0
         self._gguf_decode_loan_base: tuple[torch.Tensor, int] | None = None
@@ -1430,7 +1431,7 @@ class Worker(WorkerBase):
         """Finalize KV capacity and report whether backing is deferred."""
         initial_blocks = None
         can_defer = (
-            self._gguf_decode_loan_cache is not None
+            self._allow_deferred_kv
             and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_DEFER_KV", "1") == "1"
             and self.model_runner.adaptive_verification is None
             and not self.vllm_config.aux_output_config.enabled
@@ -1865,17 +1866,18 @@ class Worker(WorkerBase):
             )
             if (
                 expert_cache is not None
-                and kv_cache.torch_reserve_growth_bytes > 0
                 and self.vllm_config.kv_transfer_config is None
                 and self.weight_transfer_engine is None
                 and not self.model_config.enable_sleep_mode
-                and self.model_config.multimodal_config is None
                 and self.parallel_config.pipeline_parallel_size == 1
                 and self.parallel_config.data_parallel_size == 1
-                and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_WORKSPACE", "1") == "1"
-                and torch.cuda.get_allocator_backend() == "native"
             ):
-                self._gguf_decode_loan_cache = expert_cache
+                self._allow_deferred_kv = True
+                if (
+                    os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_WORKSPACE", "1") == "1"
+                    and torch.cuda.get_allocator_backend() == "native"
+                ):
+                    self._gguf_decode_loan_cache = expert_cache
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
@@ -2016,6 +2018,7 @@ class Worker(WorkerBase):
         if (
             cached.num_reqs == 1
             and not output.scheduled_new_reqs
+            and not output.scheduled_encoder_inputs
             and 0 < tokens <= self.vllm_config.uniform_decode_query_len
             and cached.num_output_tokens[0] > 0
             and cached.req_ids[0] in output.num_scheduled_tokens
@@ -2034,7 +2037,7 @@ class Worker(WorkerBase):
             self._gguf_decode_probe_started = False
             self._return_gguf_decode_workspace()
             return
-        if shape is None:
+        if shape is None or self._gguf_decode_loan_base is not None:
             return
 
         kv_cache = self.model_runner.extensible_kv_cache
