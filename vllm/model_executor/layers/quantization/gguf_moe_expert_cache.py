@@ -3,7 +3,7 @@
 """Packed expert residency using the idle prefill staging allocation.
 
 Enabled by default for eager FP16 GGUF MoE on gfx906 without microbatching,
-and single-request Qwen4Exp MTP=2 FULL decode graphs.
+and small Qwen4Exp FULL decode graphs.
 Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. An explicit
 VLLM_GGUF_MOE_PREFILL_STAGING_MB caps residency capacity; otherwise eligible
 workers can grow the shared allocation within profiled memory headroom.
@@ -354,7 +354,11 @@ class GGUFMoEExpertCache:
         self.graph_decode_widths: set[int] = set()
         self._graph_capture_stream: torch.cuda.Stream | None = None
         self.next_refresh = 1
-        self._pending_refresh: deque[tuple[ExpertCacheEntry, int, int]] = deque()
+        self._pending_refresh: deque[
+            tuple[ExpertCacheEntry, int, int, torch.Tensor | None]
+        ] = deque()
+        self._refresh_budget = _REFRESH_BYTES_PER_STEP
+        self._copy_sample: tuple[torch.cuda.Event, torch.cuda.Event, int] | None = None
         self._decay_on_refresh = True
         self.staging_prefix = 0
         self.staging_sources: dict[int, tuple[torch.Tensor, int]] = {}
@@ -459,7 +463,7 @@ class GGUFMoEExpertCache:
             and not self._pending_refresh
             and len(self.entries) > 1
         ):
-            counts = torch.cat([entry.counts for entry in self.entries.values()])
+            counts = self._snapshot_routes()
             host = torch.empty_like(counts, device="cpu", pin_memory=True)
             host.copy_(counts, non_blocking=True)
             done = torch.cuda.Event()
@@ -757,6 +761,11 @@ class GGUFMoEExpertCache:
             self.ready = False
             self._pending_refresh.clear()
 
+    def _snapshot_routes(self) -> torch.Tensor:
+        # Include residency in the same transfer, including partial invalidations.
+        entries = list(self.entries.values())
+        return torch.cat([e.counts for e in entries] + [e.resident for e in entries])
+
     def sample_routes(
         self, counts: torch.Tensor | None = None
     ) -> tuple[list[list[float]], list[int]]:
@@ -813,8 +822,13 @@ class GGUFMoEExpertCache:
                     min(entry.counts.numel(), budget // entry.pair_bytes)
                     for entry in entries
                 ]
+            selections: list[torch.Tensor | None] = [None] * len(entries)
+            incoming = capacities.copy()
             if len(entries) > 1:
-                rates, pair_bytes = self.sample_routes(route_counts)
+                if route_counts is None:
+                    route_counts = self._snapshot_routes().cpu()
+                counts, resident = route_counts.chunk(2)
+                rates, pair_bytes = self.sample_routes(counts)
                 capacities = _allocate_slots(
                     rates,
                     pair_bytes,
@@ -822,11 +836,30 @@ class GGUFMoEExpertCache:
                     capacities,
                     refresh_after,
                 )
+                # Freeze the selection used for accounting until the queued
+                # layer is published. Routes continue accumulating meanwhile.
+                selected_ids = []
+                live = resident.tolist()
+                start = 0
+                for i, (values, slots) in enumerate(zip(rates, capacities)):
+                    ranked = sorted(
+                        range(len(values)), key=values.__getitem__, reverse=True
+                    )
+                    chosen = ranked[:slots]
+                    incoming[i] = sum(not live[start + j] for j in chosen)
+                    selected_ids.extend(chosen)
+                    start += len(values)
+                ids = torch.tensor(selected_ids, dtype=torch.int64, pin_memory=True)
+                selections = list(
+                    ids.to(self.device, non_blocking=True).split(capacities)
+                )
             self._pending_refresh.clear()
             self._decay_on_refresh = not first_decode
             offset = 0
             new_generation = self.generation != self.pool.generation
-            for entry, slots in zip(entries, capacities, strict=True):
+            for entry, slots, missing, selected in zip(
+                entries, capacities, incoming, selections, strict=True
+            ):
                 if (
                     entry.layout != (storage.data_ptr() + offset, slots)
                     or new_generation
@@ -837,12 +870,15 @@ class GGUFMoEExpertCache:
                     entry.expert_slots.fill_(-1)
                     self._reset_pointers(entry)
                     entry.layout = None if slots else (storage.data_ptr() + offset, 0)
+                    missing = slots
                 entry.slots = slots
                 if first_decode:
                     # Downweight long prompts before observing decode routes.
                     entry.counts.div_(entry.counts.max().clamp_min(1))
-                if slots:
-                    self._pending_refresh.append((entry, offset, slots))
+                if missing:
+                    self._pending_refresh.append(
+                        (entry, offset, missing * entry.pair_bytes, selected)
+                    )
                 elif not first_decode:
                     entry.counts.mul_(0.25)
                 offset += slots * entry.pair_bytes
@@ -869,19 +905,47 @@ class GGUFMoEExpertCache:
                 )
 
     def _refresh_layers(self) -> None:
-        budget = _REFRESH_BYTES_PER_STEP
+        if self._copy_sample is not None:
+            start, end, size = self._copy_sample
+            if end.query():
+                elapsed = start.elapsed_time(end)
+                if elapsed > 0:
+                    # Target 8 ms of local transfers. Smooth throughput changes
+                    # independently on each rank without a collective.
+                    target = min(
+                        _REFRESH_BYTES_PER_STEP, max(16 << 20, int(size * 8 / elapsed))
+                    )
+                    self._refresh_budget = (self._refresh_budget + target) // 2
+                self._copy_sample = None
+        sampled = (
+            self._copy_sample is None
+            and len(self.entries) > 1
+            and self._pending_refresh
+            and self._pending_refresh[0][2] >= 1 << 20
+        )
+        if sampled:
+            start = torch.cuda.Event(enable_timing=True)
+            start.record()
+        copied = 0
         while self._pending_refresh:
-            entry, offset, slots = self._pending_refresh[0]
-            size = slots * entry.pair_bytes
-            if size > budget and budget != _REFRESH_BYTES_PER_STEP:
+            entry, offset, size, selected = self._pending_refresh[0]
+            # A layer publishes atomically. Always make progress on the first.
+            if copied and copied + size > self._refresh_budget:
                 break
             self._pending_refresh.popleft()
-            self._refresh_layer(entry, offset, slots)
+            self._refresh_layer(entry, offset, selected)
             if self._decay_on_refresh:
                 entry.counts.mul_(0.25)
-            budget -= size
+            copied += size
+        if sampled:
+            end = torch.cuda.Event(enable_timing=True)
+            end.record()
+            self._copy_sample = start, end, copied
 
-    def _refresh_layer(self, entry: ExpertCacheEntry, offset: int, slots: int) -> None:
+    def _refresh_layer(
+        self, entry: ExpertCacheEntry, offset: int, selected: torch.Tensor | None
+    ) -> None:
+        slots = entry.slots
         storage = self.pool.buffer
         assert storage is not None
         layout = (storage.data_ptr() + offset, slots)
@@ -894,7 +958,8 @@ class GGUFMoEExpertCache:
                 2 * slots + 1, device=storage.device, dtype=torch.int32
             )
         assert entry.slot_experts is not None and entry.pending is not None
-        selected = torch.topk(entry.counts, slots, sorted=False).indices
+        if selected is None:
+            selected = torch.topk(entry.counts, slots, sorted=False).indices
         entry.resident.zero_()
         entry.resident.scatter_(0, selected, True)
         new_slots = torch.full_like(entry.expert_slots, -1)

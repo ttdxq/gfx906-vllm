@@ -721,6 +721,33 @@ def test_expert_cache_spreads_refresh_and_invalidates_pending_pointers():
             pool.buffer.fill_(255)
 
 
+@torch.inference_mode()
+def test_expert_refresh_budgets_only_incoming_pairs():
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    weights = [
+        tuple(
+            torch.zeros(4, 32, 16, dtype=torch.uint8, device=device) for _ in range(2)
+        )
+        for _ in range(3)
+    ]
+    pair = sum(w[0].nbytes for w in weights[0])
+    cache = GGUFMoEExpertCache(device, GGUFMoEStaging(device, 6 * pair))
+    prompt = torch.tensor([[0, 1]] * 32, device=device, dtype=torch.int32)
+    for layer in weights:
+        cache.observe(*layer, prompt)
+    stream = torch.cuda.current_stream()
+    cache._fill(stream)
+    cache._refresh_budget = 2 * pair
+    entries = list(cache.entries.values())
+    for entry in entries[1:]:
+        entry.counts.zero_()
+        entry.counts[1:3] = 4
+    cache._fill(stream)
+    assert not cache._pending_refresh
+    assert [e.stats[3].item() for e in entries] == [2 * pair, 3 * pair, 3 * pair]
+    assert all(e.resident[2] for e in entries[1:])
+
+
 @pytest.mark.parametrize("interval,expected_slots", [(1, [4, 2]), (256, [6, 1])])
 @torch.inference_mode()
 def test_expert_cache_allocates_bytes_to_hot_layers(
