@@ -611,8 +611,24 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
     ):
         num_tokens = hidden_states.size(0)
         if hasattr(self, "in_proj_qkv"):
-            mixed_qkv, _ = self.in_proj_qkv(hidden_states)
-            z, _ = self.in_proj_z(hidden_states)
+            grouped_qkvz = None
+            if (
+                getattr(self.in_proj_qkv, "qweight", None) is not None
+                and getattr(self.in_proj_z, "qweight", None) is not None
+            ):
+                from vllm.model_executor.layers.quantization.gguf import (
+                    try_grouped_gguf_linear_mmvq,
+                )
+
+                grouped_qkvz = try_grouped_gguf_linear_mmvq(
+                    hidden_states,
+                    [self.in_proj_qkv, self.in_proj_z],
+                )
+            if grouped_qkvz is None:
+                mixed_qkv, _ = self.in_proj_qkv(hidden_states)
+                z, _ = self.in_proj_z(hidden_states)
+            else:
+                mixed_qkv, z = grouped_qkvz
             if hasattr(self, "in_proj_ba"):
                 ba, _ = self.in_proj_ba(hidden_states)
             else:

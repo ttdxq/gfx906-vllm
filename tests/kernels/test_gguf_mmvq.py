@@ -2234,6 +2234,28 @@ def test_compiled_full_shards_keep_one_runtime_dispatch(monkeypatch, qtype):
         lib._destroy()
 
 
+@pytest.mark.parametrize("name", ["Q4_K", "Q5_K", "Q6_K"])
+@torch.inference_mode()
+def test_grouped_mmvq_shares_qkvz_activation(name):
+    qtype = gguf.GGMLQuantizationType[name]
+    layers = []
+    for rows in (192, 64):
+        layer = torch.nn.Module()
+        layer.qweight = torch.from_numpy(_quantized_test_rows(qtype, rows, 1024)).cuda()
+        layer.qweight_type = SimpleNamespace(weight_type=qtype)
+        layers.append(layer)
+    x = torch.rand((3, 1024), dtype=torch.float16, device="cuda")
+    layers[1].bias = torch.nn.Parameter(torch.zeros(1))
+    assert gguf_layer.try_grouped_gguf_linear_mmvq(x, layers) is None
+    layers[1].bias = None
+    output = gguf_layer.try_grouped_gguf_linear_mmvq(x, layers)
+    assert output is not None
+    for layer, result in zip(layers, output, strict=True):
+        weight = layer.qweight
+        expected = ops.ggml_mul_mat_vec_a8(weight, x, qtype, weight.shape[0])
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("grouped", [False, True])
 def test_compiled_shared_activation_keeps_runtime_batch_selection(monkeypatch, grouped):
     """Prefill tracing must keep sharing available for mixed decode shards."""
