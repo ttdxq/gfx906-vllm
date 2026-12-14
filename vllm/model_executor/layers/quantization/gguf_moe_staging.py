@@ -77,8 +77,8 @@ def gfx906_gguf_expert_graph_fallback(model, parallel, scheduler, spec) -> str |
             return "requires two MTP draft tokens"
         if scheduler.max_num_seqs != 1:
             return "MTP requires max_num_seqs=1"
-    if parallel.data_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
-        return "requires DP=PP=1"
+    if parallel.enable_elastic_ep:
+        return "changing expert placement invalidates captured pointers"
     if parallel.use_ubatching:
         return "microbatching enabled"
     return None

@@ -244,6 +244,15 @@ def test_gguf_replicated_hc_budget_uses_unpacked_size(tmp_path):
         0,
         experts.nbytes,
     )
+    stages = [
+        gguf_loader._gguf_placement_bytes(
+            target, host_ple=True, tp=2, pp=2, stage=stage, ep=True, rank=1
+        )
+        for stage in range(2)
+    ]
+    assert stages[0][0] == 3 * packed.nbytes
+    assert stages[1][0] == 0
+    assert sum(stage[1] for stage in stages) == matrix.size * 2 + packed.nbytes
 
 
 def test_q2_0_dependency_is_checked_when_loading(tmp_path):

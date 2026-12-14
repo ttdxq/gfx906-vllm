@@ -51,8 +51,20 @@ def _gguf_placement_bytes(
     tp: int = 1,
     *,
     shared_with: ModelConfig | None = None,
+    rank: int = 0,
+    pp: int = 1,
+    stage: int = 0,
+    dp: int = 1,
+    ep: bool = False,
 ) -> tuple[int, int, int, int]:
     """Per-rank experts, other weights, whole-host PLE and largest expert param."""
+    import gguf
+
+    from vllm.distributed.utils import get_pp_indices
+    from vllm.model_executor.layers.quantization.gguf_sharding import (
+        expert_shard,
+        gguf_layer_index,
+    )
     from vllm.transformers_utils.gguf_utils import get_gguf_shard_files, read_gguf
 
     packed_experts = other_weights = ple = largest_expert_param = 0
@@ -62,24 +74,64 @@ def _gguf_placement_bytes(
         # Embedded drafts reuse the target's vocabulary tables.
         shared = get_weights_adapter(shared_with).build_name_map(shared_with)
         name_map = {k: v for k, v in name_map.items() if k not in shared}
-    for shard in get_gguf_shard_files(model.model):
-        for tensor in read_gguf(shard).tensors:
-            param = name_map.get(tensor.name)
-            if param is None:
+    text = model.hf_text_config
+    start, end = get_pp_indices(text.num_hidden_layers, stage, pp)
+    tensors = {
+        name_map[t.name]: t
+        for shard in get_gguf_shard_files(model.model)
+        for t in read_gguf(shard).tensors
+        if t.name in name_map
+    }
+    for param, tensor in tensors.items():
+        index = gguf_layer_index(param)
+        if pp > 1:
+            if ".layers." in param:
+                if not start <= index < end:
+                    continue
+            elif param.endswith(".embed_tokens.weight"):
+                if stage and not (stage == pp - 1 and text.tie_word_embeddings):
+                    continue
+            elif stage != pp - 1:
                 continue
-            if host_ple and param.endswith(".ngram_embedding.weight"):
-                ple += tensor.n_bytes
-            elif len(tensor.shape) == 3 and "experts" in param.split("."):
-                size = cdiv(tensor.n_bytes, tp)
-                packed_experts += size
-                # RoutedExperts materializes gate and up as one w13 parameter.
-                if param.endswith((".gate_proj.weight", ".up_proj.weight")):
-                    size *= 2
-                largest_expert_param = max(largest_expert_param, size)
-            else:
-                other_weights += adapter.estimate_device_bytes(
-                    param, tensor, model.dtype, tp
+        if host_ple and param.endswith(".ngram_embedding.weight"):
+            ple += tensor.n_bytes
+        elif len(tensor.shape) == 3 and "experts" in param.split("."):
+            down = tensors.get(param.rsplit(".", 2)[0] + ".down_proj.weight")
+            size = cdiv(tensor.n_bytes, tp * dp)
+            if down is not None:
+                width, _, count = map(int, down.shape)
+                plan = expert_shard(
+                    width, count, down.tensor_type, tp * dp, rank, index, ep=ep
                 )
+                size = (
+                    tensor.n_bytes
+                    * plan.local_experts
+                    * plan.local_width
+                    // (count * width)
+                )
+            packed_experts += size
+            if param.endswith((".gate_proj.weight", ".up_proj.weight")):
+                size *= 2
+            largest_expert_param = max(largest_expert_param, size)
+        elif ".shared_expert." in param:
+            down = tensors.get(param.rsplit(".", 2)[0] + ".down_proj.weight")
+            divisor = 1
+            if down is not None:
+                block, _ = gguf.GGML_QUANT_SIZES[down.tensor_type]
+                if int(down.shape[0]) % (tp * block) == 0:
+                    divisor = tp
+            other_weights += cdiv(tensor.n_bytes, divisor)
+        elif param.endswith((".self_attn.k_proj.weight", ".self_attn.v_proj.weight")):
+            other_weights += cdiv(tensor.n_bytes, min(tp, text.num_key_value_heads))
+        elif param.endswith(".linear_attn.out_proj.weight") and getattr(
+            text, "linear_num_value_heads", 0
+        ) > getattr(text, "linear_num_key_heads", 0):
+            assert isinstance(model.dtype, torch.dtype)
+            other_weights += cdiv(tensor.n_elements * model.dtype.itemsize, tp)
+        else:
+            other_weights += adapter.estimate_device_bytes(
+                param, tensor, model.dtype, tp
+            )
     # Companion encoder weights are resident on each TP rank during loading.
     mmproj = get_mmproj_file(model) if shared_with is None else None
     if mmproj is not None:
@@ -191,6 +243,7 @@ def _gguf_expert_offload_bytes(
     return offload
 
 
+@reuse_gguf_metadata()
 def estimate_gguf_expert_offload_gib(
     model: ModelConfig,
     draft: ModelConfig | None,
@@ -214,9 +267,13 @@ def estimate_gguf_expert_offload_gib(
         or model.dtype != torch.float16
         or model.enable_sleep_mode
         or parallel.nnodes != 1
-        or parallel.pipeline_parallel_size != 1
-        or parallel.data_parallel_size != 1
-        or parallel.enable_expert_parallel
+        or parallel.data_parallel_size != parallel.data_parallel_size_local
+        or parallel.enable_elastic_ep
+        or parallel.prefill_context_parallel_size != 1
+        or (
+            parallel.pipeline_parallel_size > 1
+            and model.hf_text_config.model_type not in ("qwen4_exp", "qwen4_exp_text")
+        )
         or parallel.use_ubatching
         or parallel.distributed_executor_backend not in (None, "mp", "uni")
         or envs.VLLM_WEIGHT_OFFLOADING_DISABLE_UVA
@@ -238,33 +295,56 @@ def estimate_gguf_expert_offload_gib(
         return 0.0
 
     tp = parallel.tensor_parallel_size
+    pp = parallel.pipeline_parallel_size
+    dp = parallel.data_parallel_size
+    ranks = tp * pp * dp
     host_ple = engram is None or engram.cpu_offload or engram.disk_offload
-    experts, other, ple, largest_expert_param = _gguf_placement_bytes(
-        model, host_ple, tp
-    )
+    placements = [
+        _gguf_placement_bytes(
+            model,
+            host_ple,
+            tp,
+            rank=replica * tp + local,
+            pp=pp,
+            stage=stage,
+            dp=dp,
+            ep=parallel.enable_expert_parallel,
+        )
+        for replica in range(dp)
+        for stage in range(pp)
+        for local in range(tp)
+    ]
+    experts = max(p[0] for p in placements)
+    largest_expert_param = max(p[3] for p in placements)
+    ple = sum(p[2] for p in placements[::tp])
+    draft_budget = 0
     if experts == 0:
         logger.info("No packed GGUF expert tensors eligible for automatic offload.")
         return 0.0
     if draft is not None and (
         draft.model != model.model or draft.architecture == "Qwen4ExpMTP"
     ):
-        draft_experts, draft_other, draft_ple, _ = _gguf_placement_bytes(
-            draft,
-            host_ple,
-            draft_tp or tp,
-            shared_with=model if draft.model == model.model else None,
-        )
-        other += draft_experts + draft_other
-        ple += draft_ple
+        draft_placements = [
+            _gguf_placement_bytes(
+                draft,
+                host_ple,
+                draft_tp or tp,
+                rank=i,
+                shared_with=model if draft.model == model.model else None,
+            )
+            for i in range(draft_tp or tp)
+        ]
+        draft_budget = max(p[0] + p[1] for p in draft_placements)
+        ple += draft_placements[0][2] * dp
     device_ids = parallel.assigned_physical_gpu_ids or [
-        current_platform.device_id_to_physical_device_id(i) for i in range(tp)
+        current_platform.device_id_to_physical_device_id(i) for i in range(ranks)
     ]
     try:
-        vram = get_vram_info_stateless(device_ids[:tp])
+        vram = get_vram_info_stateless(device_ids[:ranks])
     except Exception as exc:
         logger.warning("Cannot query free VRAM for automatic GGUF placement: %s", exc)
         return 0.0
-    if len(vram) != tp:
+    if len(vram) != ranks:
         logger.warning("Incomplete VRAM information for GGUF placement with TP=%d", tp)
         return 0.0
 
@@ -275,8 +355,10 @@ def estimate_gguf_expert_offload_gib(
     utilization = cache.gpu_memory_utilization or 1.0
     if cache.enable_extensible_kv_cache is False:
         utilization = cache.resolved_gpu_memory_utilization
-    budgets = []
-    for device, (free, total) in zip(device_ids[:tp], vram, strict=True):
+    budgets: list[int] = []
+    for device, (free, total), placement in zip(
+        device_ids[:ranks], vram, placements, strict=True
+    ):
         budget = free
         if not fixed_kv:
             budget = reserve_mm_ipc_gpu_memory(
@@ -284,13 +366,19 @@ def estimate_gguf_expert_offload_gib(
                 model.multimodal_config,
                 getattr(parallel, "_api_process_count", 1),
             )
-        budgets.append(budget)
+        # Express each rank's true remaining bytes against one common expert
+        # offload limit. Only the last pipeline stage runs the draft.
+        draft_bytes = draft_budget if len(budgets) // tp % pp == pp - 1 else 0
+        budgets.append(budget - placement[0] - placement[1] - draft_bytes + experts)
         logger.info(
-            "GGUF GPU %d: %.2f/%.2f GiB free, %.2f GiB budget",
+            "GGUF GPU %d: %.2f/%.2f GiB free, %.2f GiB budget, "
+            "%.2f GiB experts and %.2f GiB other weights",
             device,
             free / GiB_bytes,
             total / GiB_bytes,
             budget / GiB_bytes,
+            placement[0] / GiB_bytes,
+            (placement[1] + draft_bytes) / GiB_bytes,
         )
     limit = scheduler.max_num_scheduled_tokens or scheduler.max_num_batched_tokens
     minimum = 0
@@ -307,7 +395,7 @@ def estimate_gguf_expert_offload_gib(
         preferred = _gguf_expert_offload_bytes(
             experts=experts,
             largest_expert_param=largest_expert_param,
-            other=other,
+            other=0,
             host_ple=0,
             host_available=host_available,
             budgets=budgets,
@@ -319,13 +407,15 @@ def estimate_gguf_expert_offload_gib(
             min(experts, preferred + largest_expert_param) if preferred else 0
         )
         if host_experts:
-            resolve_gguf_ple_disk_offload(model, engram, host_experts * tp)
+            resolve_gguf_ple_disk_offload(
+                model, engram, host_experts * ranks + ple // dp * (dp - 1)
+            )
         if engram.disk_offload:
             ple = 0
     offload = _gguf_expert_offload_bytes(
         experts=experts,
         largest_expert_param=largest_expert_param,
-        other=other,
+        other=0,
         host_ple=ple,
         host_available=host_available,
         budgets=budgets,
@@ -334,17 +424,16 @@ def estimate_gguf_expert_offload_gib(
         minimum_tokens=minimum,
     )
     logger.info(
-        "GGUF placement estimate (GiB): limiting GPU %d, experts %.2f and "
-        "other weights %.2f per rank, host PLE %.2f, available host %.2f, "
+        "GGUF placement estimate (GiB): limiting GPU %d, peak experts %.2f, "
+        "host PLE %.2f, available host %.2f, "
         "expert offload target %.2f per rank (%.2f total), "
         "largest expert parameter %.2f per rank.",
         device_ids[budgets.index(min(budgets))],
         experts / GiB_bytes,
-        other / GiB_bytes,
         ple / GiB_bytes,
         host_available / GiB_bytes,
         offload / GiB_bytes,
-        offload * tp / GiB_bytes,
+        offload * ranks / GiB_bytes,
         largest_expert_param / GiB_bytes,
     )
     return offload / GiB_bytes

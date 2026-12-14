@@ -2963,7 +2963,6 @@ class EngineArgs:
             gfx906_qwen4_exp
             and model_config.quantization == "gguf"
             and getattr(model_config.hf_text_config, "ple_layer_ids", None)
-            and parallel_config.data_parallel_size == 1
             and not parallel_config.enable_elastic_ep
         ):
             from vllm.model_executor.model_loader.gguf_loader import (
@@ -2979,6 +2978,8 @@ class EngineArgs:
                     (cpu_offload_gb or 0)
                     * GiB_bytes
                     * parallel_config.tensor_parallel_size
+                    * parallel_config.pipeline_parallel_size
+                    * parallel_config.data_parallel_size_local
                 ),
             )
         if (
