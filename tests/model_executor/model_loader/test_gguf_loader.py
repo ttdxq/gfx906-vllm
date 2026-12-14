@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.quantization.gguf import (
     GGUFConfig,
     GGUFUninitializedParameter,
@@ -32,6 +33,32 @@ from vllm.transformers_utils.gguf_utils import (
 )
 from vllm.transformers_utils.utils import is_remote_gguf
 from vllm.utils.mem_constants import GiB_bytes
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@pytest.mark.parametrize("fused", [True, False])
+def test_gguf_qkv_whole_kv_heads(monkeypatch, tp, fused):
+    for rank in range(tp):
+        monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: tp)
+        monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda r=rank: r)
+        layer = linear.QKVParallelLinear(
+            32, 8, 16, 2, v_head_size=4, bias=False, quant_config=GGUFConfig()
+        )
+        widths = [128, 16, 8]
+        weights = torch.arange(sum(widths) * 34).view(-1, 34).byte()
+        parts = weights.split(widths)
+        if fused:
+            layer.weight_loader(layer.qweight_type, torch.tensor(8))
+            layer.weight_loader(layer.qweight, weights)
+        else:
+            for i, key in enumerate(layer.shard_ids):
+                layer.weight_loader(layer.qweight_type, torch.tensor(8), key)
+                layer.weight_loader(layer.qweight, parts[i], key)
+        assert layer.qweight_type.tolist() == [8, 8, 8]
+        for i, part in enumerate(parts):
+            groups = tp if i == 0 else min(tp, 2)
+            expected = part.chunk(groups)[rank * groups // tp]
+            assert torch.equal(layer.qweight.data_container[i], expected)
 
 
 @pytest.mark.parametrize(
