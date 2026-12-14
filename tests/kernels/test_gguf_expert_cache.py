@@ -273,6 +273,7 @@ def test_expert_cache_retains_refreshes_and_rebuilds(
     for layer in layers:
         assert cache.observe(layer.w1, layer.w2, new_prompt) is None
         with pool.lease():
+            assert pool.buffer is not None
             pool.buffer.fill_(255)
     for layer in layers:
         entry = check(layer, new_prompt[:1])
@@ -282,6 +283,7 @@ def test_expert_cache_retains_refreshes_and_rebuilds(
     assert cache.refreshes == refreshes + (2 if interval == 1 else 1)
     # Another staging user can invalidate the allocation without observing routes.
     with pool.lease():
+        assert pool.buffer is not None
         pool.buffer.fill_(255)
     refreshes = cache.refreshes
     check(layers[0], new_prompt[:1])
@@ -467,6 +469,8 @@ def test_decode_stages_unique_misses_with_padding(
     staged = cache.stage_decode_misses(entry, ids)
     actual = torch.ops._C.ggml_moe_decode_silu(*args, *staged)
 
+    assert cache.decode_miss_count is not None
+    assert cache.decode_misses is not None
     assert cache.decode_miss_count.item() == 2
     assert cache.decode_misses[:2].tolist() == [11, 12]
     for pointers, original, host in zip(staged, entry.pointers, offloaded, strict=True):
@@ -487,6 +491,7 @@ def test_expert_cache_adapts_after_long_prefill(monkeypatch):
     decode = torch.tensor([[6, 7]], device=device, dtype=torch.int32)
     for _ in range(17):
         entry = cache.observe(w1, w2, decode)
+    assert entry is not None
     assert entry.resident[6] and entry.resident[7]
     assert not entry.resident[0] and not entry.resident[1]
 
@@ -507,27 +512,30 @@ def test_expert_cache_tracks_changing_early_decode_routes(monkeypatch, interval)
     prompt = torch.tensor([[0, 1]] * 16384, device=device, dtype=torch.int32)
     initial = torch.tensor([[6, 7]], device=device, dtype=torch.int32)
     changed = torch.tensor([[2, 3]], device=device, dtype=torch.int32)
-    cache.observe(*weights, prompt)
+    cache.observe(weights[0], weights[1], prompt)
     for _ in range(17):
-        entry = cache.observe(*weights, initial)
+        entry = cache.observe(weights[0], weights[1], initial)
+    assert entry is not None
     assert entry.resident[6] and entry.resident[7]
     for _ in range(32):
-        entry = cache.observe(*weights, changed)
+        entry = cache.observe(weights[0], weights[1], changed)
+    assert entry is not None
     assert entry.resident[2] and entry.resident[3]
     # Exactly three pairs of experts were copied; steady refreshes retain them.
     copied = 6 * pair_bytes
     assert entry.stats[3].item() == copied
     for _ in range(1024 - 49):
-        cache.observe(*weights, changed)
+        cache.observe(weights[0], weights[1], changed)
     assert cache.refreshes <= (1024 + interval - 1) // interval + 4
     assert cache.next_refresh - cache.steps <= interval
     assert entry.stats[3].item() == copied
     assert entry.stats[0].item() - entry.stats[1].item() <= 2 * (16 + 32)
     # A new prompt resets the adaptation window and staging invalidation.
-    cache.observe(*weights, prompt)
+    cache.observe(weights[0], weights[1], prompt)
     with pool.lease():
+        assert pool.buffer is not None
         pool.buffer.zero_()
-    cache.observe(*weights, initial)
+    cache.observe(weights[0], weights[1], initial)
     assert cache.steps == 1
     assert cache.next_refresh == 17
     assert entry.stats[3].item() == 2 * pair_bytes
@@ -603,6 +611,7 @@ def test_prefill_reuses_uncovered_residents_and_refills_overwritten_slots(
                 )
     # An unprotected writer must invalidate even surviving pointers.
     with pool.lease():
+        assert pool.buffer is not None
         pool.buffer.fill_(255)
     with pool.lease(cache=cache, scratch_bytes=scratch):
         assert pool.generation > generation
@@ -624,9 +633,13 @@ def test_only_host_projection_uses_expert_pool(host_index):
     cache = GGUFMoEExpertCache(device, GGUFMoEStaging(device, 32))
     ids = torch.tensor([[0, 3]], dtype=torch.int32, device=device)
     flags = (host_index == 0, host_index == 1)
-    assert cache.observe(*weights, ids, offloaded=flags, is_decode=False) is None
+    assert (
+        cache.observe(weights[0], weights[1], ids, offloaded=flags, is_decode=False)
+        is None
+    )
     assert cache.steps == 0
-    entry = cache.observe(*weights, ids, offloaded=flags, is_decode=True)
+    entry = cache.observe(weights[0], weights[1], ids, offloaded=flags, is_decode=True)
+    assert entry is not None
     assert entry.pair_bytes == 16 and entry.slots == 2
     resident = weights[1 - host_index]
     expected = torch.arange(4, device=device) * 16 + resident.data_ptr()
@@ -701,18 +714,20 @@ def test_expert_cache_spreads_refresh_and_invalidates_pending_pointers():
     prompt = torch.tensor([[0, 1]] * 32, dtype=torch.int32, device=device)
     routes = prompt[:1]
     for weights in layers:
-        cache.observe(*weights, prompt)
+        cache.observe(weights[0], weights[1], prompt)
 
     for expected_copied in (0, layer_bytes):
-        first, second = [cache.observe(*weights, routes) for weights in layers]
+        first, second = [
+            cache.observe(weights[0], weights[1], routes) for weights in layers
+        ]
         assert first is not None and second is not None
         assert first.resident.all() and not second.resident.any()
         assert second.stats[3].item() == expected_copied
         for pointers, weight in zip(second.pointers, second.weights, strict=True):
             expected = torch.arange(2, device=device) * weight[0].nbytes
             torch.testing.assert_close(pointers, expected + weight.data_ptr())
-        cache.observe(*layers[0], routes)
-        cache.observe(*layers[1], routes)
+        cache.observe(layers[0][0], layers[0][1], routes)
+        cache.observe(layers[1][0], layers[1][1], routes)
         assert second.resident.all()
         assert second.stats[3].item() == expected_copied + layer_bytes
         assert pool.buffer is not None
@@ -769,13 +784,14 @@ def test_expert_cache_allocates_bytes_to_hot_layers(
         torch.zeros((256, 2), device=device, dtype=torch.int32),
     ]
     for pair, prompt in zip(weights, prompts):
-        cache.observe(*pair, prompt)
+        cache.observe(pair[0], pair[1], prompt)
     for pair, prompt in zip(weights, prompts):
-        cache.observe(*pair, prompt[:1])
+        cache.observe(pair[0], pair[1], prompt[:1])
     entries = list(cache.entries.values())
     # With only one step to repay it, moving the partition costs more than
     # its expected saved reads; the existing capacity must be retained.
     assert [e.slots for e in entries] == expected_slots
+    assert pool.buffer is not None
     assert sum(e.slots * e.pair_bytes for e in entries) <= pool.buffer.numel()
 
 
@@ -823,8 +839,9 @@ def test_expert_cache_growth_respects_spare_bytes_and_rebuilds():
     pool = GGUFMoEStaging(device, 64 << 20)
     cache = GGUFMoEExpertCache(device, pool)
     prompt = torch.arange(8, device=device, dtype=torch.int32).view(4, 2)
-    cache.observe(*weights, prompt)
-    cache.observe(*weights, prompt[:1])
+    cache.observe(weights[0], weights[1], prompt)
+    cache.observe(weights[0], weights[1], prompt[:1])
+    assert pool.buffer is not None
     old_storage = pool.buffer.data_ptr()
     assert cache.reserve_extra_memory(0, free_bytes=free_bytes) == 0
     assert cache.reserve_extra_memory(16 << 20, free_bytes=free_bytes) == 0
@@ -834,14 +851,18 @@ def test_expert_cache_growth_respects_spare_bytes_and_rebuilds():
         )
         == 0
     )
+    assert pool.buffer is not None
     assert pool.buffer.data_ptr() == old_storage
     assert cache.reserve_extra_memory(64 << 20, free_bytes=free_bytes) == 64 << 20
+    assert pool.buffer is not None
     assert pool.buffer.numel() == 128 << 20
     assert not cache.ready
-    entry = cache.observe(*weights, prompt[:1])
+    entry = cache.observe(weights[0], weights[1], prompt[:1])
+    assert entry is not None
     assert entry.slots == 8
     assert entry.resident.all()
     assert cache.reserve_extra_memory(1 << 30, free_bytes=free_bytes) == 0
+    assert pool.buffer is not None
     assert pool.buffer[: 64 << 20].eq(19).all()
     assert pool.buffer[64 << 20 :].eq(37).all()
 
@@ -876,7 +897,7 @@ def test_expert_cache_refresh_copies_only_incoming_experts(monkeypatch, slots):
         )
         for weight, q in zip(layer.parameters(), quant_types)
     ]
-    previous = set()
+    previous: set[int] = set()
     pointers = None
     copied = 0
     changes = 0
@@ -884,10 +905,12 @@ def test_expert_cache_refresh_copies_only_incoming_experts(monkeypatch, slots):
         if step == 6:
             # Invalidation must restore even experts that remain selected.
             with pool.lease():
+                assert pool.buffer is not None
                 pool.buffer.fill_(255)
             previous = set()
         ids = torch.tensor([[expert, expert]], device=device, dtype=torch.int32)
         entry = cache.observe(layer.w1, layer.w2, ids)
+        assert entry is not None
         selected = set(entry.resident.nonzero().flatten().tolist())
         assert len(selected) == slots
         incoming = selected - previous
@@ -897,6 +920,7 @@ def test_expert_cache_refresh_copies_only_incoming_experts(monkeypatch, slots):
         retained = sorted(selected & previous)
         for i, (actual_ptrs, quant) in enumerate(zip(entry.pointers, quant_types)):
             if retained:
+                assert pointers is not None
                 torch.testing.assert_close(
                     actual_ptrs[retained], pointers[i][retained], rtol=0, atol=0
                 )

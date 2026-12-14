@@ -2331,7 +2331,7 @@ def test_planar_merged_weights_have_no_original_layout_shard_views():
         pytest.skip("gfx906 planar routing")
     sample_dir = Path(snapshot_download("Isotr0py/test-gguf-sample"))
     method = GGUFLinearMethod(SimpleNamespace())
-    keepalive = []
+    keepalive: list[object] = []
     for qtype in (
         gguf.GGMLQuantizationType.Q4_K,
         gguf.GGMLQuantizationType.Q5_K,
@@ -2354,7 +2354,9 @@ def test_planar_merged_weights_have_no_original_layout_shard_views():
         method._cache_gguf_shards(layer)
         method._cache_gguf_shard_metadata(layer)
         keepalive.append(layer)
-        weights, types = gguf_layer._collect_gguf_linear_shards(layer)
+        shards = gguf_layer._collect_gguf_linear_shards(layer)
+        assert shards is not None
+        weights, types = shards
         assert weights == [layer.qweight]
         assert types == [int(qtype)]
         assert layer.qweight.shard_id == []
@@ -2374,7 +2376,7 @@ def test_planar_k45_matches_explicit_quantized_dot_product(monkeypatch):
         pytest.skip("gfx906 planar routing")
     monkeypatch.setenv("VLLM_GGUF_K45_WIDE", "1")
     sample_dir = Path(snapshot_download("Isotr0py/test-gguf-sample"))
-    keepalive = []
+    keepalive: list[object] = []
     torch.manual_seed(27)
     for qtype in (gguf.GGMLQuantizationType.Q4_K, gguf.GGMLQuantizationType.Q5_K):
         sample = gguf.GGUFReader(sample_dir / f"Quant_{qtype.name}_1024.gguf")
@@ -2429,7 +2431,7 @@ def test_planar_k45_overwrites_poisoned_output_on_graph_replay(
     sample_dir = Path(snapshot_download("Isotr0py/test-gguf-sample"))
     sample = gguf.GGUFReader(sample_dir / f"Quant_{quant_type.name}_1024.gguf")
     block, size = gguf.GGML_QUANT_SIZES[quant_type]
-    keepalive = []
+    keepalive: list[object] = []
     for rows, cols in ((1, 256), (3, 768), (65, 17408)):
         width = cols // block * size
         source = sample.tensors[0].data[:rows]

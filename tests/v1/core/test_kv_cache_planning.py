@@ -206,10 +206,12 @@ def test_auto_context_stops_when_a_larger_probe_displaces_too_much_kv(
         sampled.add(tokens)
         return [PrefillSample(1, tokens / rates[tokens], None)]
 
+    available, margins = profile(sizes[-1])
     selected, _, _ = tune_prefill_probe(
         sizes[-1],
         sizes,
-        *profile(sizes[-1]),
+        available,
+        margins,
         profile,
         sample,
         score_expert_cache=False,
@@ -227,7 +229,7 @@ def test_prefill_skips_ranking_when_only_one_probe_can_fit(tokens, expected_samp
     sampled = []
 
     def profile(tokens: int) -> tuple[list[int], list[int]]:
-        pytest.fail(f"Unexpected probe of {tokens} tokens")
+        raise AssertionError(f"Unexpected probe of {tokens} tokens")
 
     def sample(tokens: int, memory: list[int] | None) -> list[PrefillSample]:
         sampled.append(tokens)

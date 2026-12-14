@@ -151,8 +151,11 @@ def fi_chunk_gated_delta_rule(
 class ChunkGatedDeltaRule(CustomOp):
     def __init__(self) -> None:
         super().__init__()
-        backend_cfg = get_current_vllm_config().additional_config.get(
-            "gdn_prefill_backend", "auto"
+        additional_config = get_current_vllm_config().additional_config
+        backend_cfg = (
+            additional_config.get("gdn_prefill_backend", "auto")
+            if isinstance(additional_config, dict)
+            else "auto"
         )
         backend = str(backend_cfg).strip().lower()
 
@@ -903,6 +906,8 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
             mixed_qkv_non_spec = mixed_qkv
 
         if spec_sequence_masks is not None:
+            assert spec_state_indices_tensor is not None
+            assert spec_query_start_loc is not None
             mixed_qkv_spec = causal_conv1d_update(
                 mixed_qkv_spec,
                 conv_state,
@@ -933,6 +938,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
             del mixed_qkv_non_spec_T
         elif attn_metadata.num_decodes > 0:
             assert mixed_qkv_non_spec is not None
+            assert non_spec_state_indices_tensor is not None
             mixed_qkv_non_spec = causal_conv1d_update(
                 mixed_qkv_non_spec,
                 conv_state,
@@ -1013,6 +1019,11 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                 output_g_exp=False,
             )
             del mixed_qkv_prefill, mixed_qkv_non_spec
+            assert query_non_spec is not None
+            assert key_non_spec is not None
+            assert value_non_spec is not None
+            assert g_non_spec is not None
+            assert beta_non_spec is not None
             query_non_spec = query_non_spec.unsqueeze(0)
             key_non_spec = key_non_spec.unsqueeze(0)
             value_non_spec = value_non_spec.unsqueeze(0)
@@ -1023,6 +1034,8 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
             beta_non_spec = beta_non_spec.unsqueeze(0)
 
         if spec_sequence_masks is not None:
+            assert spec_query_start_loc is not None
+            assert spec_state_indices_tensor is not None
             # The gfx906 MTP update kernel has no use_transposed_state
             # flag: the layout is defined by the tensor passed in. Quantized
             # split-projection models keep the persistent ssm cache in KxV
@@ -1058,6 +1071,8 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
             assert query_decode is not None
             assert key_decode is not None
             assert value_decode is not None
+            assert non_spec_query_start_loc is not None
+            assert non_spec_state_indices_tensor is not None
             core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
                 A_log=self.A_log,
                 a=a[:num_decode_tokens],
@@ -1104,7 +1119,11 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                     ssm_state.dtype
                 )
             elif _is_gfx906_rocm():
+                assert query_non_spec is not None
+                assert key_non_spec is not None
+                assert value_non_spec is not None
                 if spec_sequence_masks is not None:
+                    assert non_spec_token_indx is not None
                     a_non_spec = a.index_select(0, non_spec_token_indx)
                     b_non_spec = b.index_select(0, non_spec_token_indx)
                 elif split_non_spec:
@@ -1113,6 +1132,8 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                 else:
                     a_non_spec = a
                     b_non_spec = b
+                assert a_non_spec is not None
+                assert b_non_spec is not None
                 initial_state = ssm_state[prefill_state_indices]
                 if self._uses_transposed_temporal_state():
                     initial_state = initial_state.transpose(-1, -2)
@@ -1146,6 +1167,9 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
             else:
                 assert g_non_spec is not None
                 assert beta_non_spec is not None
+                assert query_non_spec is not None
+                assert key_non_spec is not None
+                assert value_non_spec is not None
                 initial_state = ssm_state[prefill_state_indices].contiguous()
                 initial_state[~prefill_has_initial_state, ...] = 0
                 if _gdn_runtime_debug_enabled():
@@ -1175,6 +1199,11 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
                     (core_attn_out_decode, core_attn_out_non_spec), dim=1
                 )
         elif attn_metadata.num_decodes > 0:
+            assert query_non_spec is not None
+            assert key_non_spec is not None
+            assert value_non_spec is not None
+            assert non_spec_query_start_loc is not None
+            assert non_spec_state_indices_tensor is not None
             if _is_gfx906_rocm():
                 core_attn_out_non_spec, last_recurrent_state = fused_sigmoid_gating_delta_rule_update(
                     A_log=self.A_log,
@@ -1231,6 +1260,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         attn_metadata: GDNAttentionMetadata,
     ):
         non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor
+        assert non_spec_state_indices_tensor is not None
         forward_context = get_forward_context()
         self_kv_cache = self.kv_cache
         if isinstance(self_kv_cache, list):

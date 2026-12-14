@@ -3,7 +3,7 @@
 
 import gc
 import json
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -57,7 +57,7 @@ def test_scoped_weight_allocator_pinned_rounding(
     monkeypatch.setattr(
         torch._C, "_accelerator_getAllocatorSettings", lambda: original, raising=False
     )
-    applied = []
+    applied: list[str] = []
     monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", applied.append)
     worker = object.__new__(gpu_worker.Worker)
     expected = original + ",max_split_size_mb:128"
@@ -914,7 +914,8 @@ def test_keep_decode_workspace_during_kv_growth(
     worker._gguf_decode_loan_kv_limit = 1000
     worker._deferred_kv_blocks = 40
     worker._deferred_kv_step_blocks = 10
-    monkeypatch.setattr(worker, "_return_gguf_decode_workspace", Mock())
+    return_workspace = Mock()
+    monkeypatch.setattr(worker, "_return_gguf_decode_workspace", return_workspace)
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: 1190)
     monkeypatch.setattr(
         torch.accelerator,
@@ -933,7 +934,7 @@ def test_keep_decode_workspace_during_kv_growth(
         kv_cache_block_copies=None,
     )
     worker._resize_deferred_kv_cache(output)
-    assert worker._return_gguf_decode_workspace.called is expected_return
+    assert return_workspace.called is expected_return
     if not expected_return:
         cache.set_torch_memory_limit.assert_called_once_with(1200)
     assert cache.commit.call_count == (2 if allocation_fails else 1)
@@ -1443,6 +1444,7 @@ def test_shutdown_frees_a_model_whose_loader_references_it():
     model = nn.Module()
     bind_model_loader(model, SimpleNamespace(model=model))
     worker = object.__new__(Worker)
+    worker._allocator_lifetime = ExitStack()
     worker.profiler = None
     worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: None)
     worker.model_runner = SimpleNamespace(

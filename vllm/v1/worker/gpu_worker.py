@@ -1929,6 +1929,7 @@ class Worker(WorkerBase):
             self._gguf_decode_loan_pool = None
             if self._gguf_decode_loan_kv_limit is not None:
                 kv_cache = self.model_runner.extensible_kv_cache
+                assert kv_cache is not None
                 kv_cache.set_torch_memory_limit(self._gguf_decode_loan_kv_limit)
                 self._gguf_decode_loan_kv_limit = None
             logger.debug(
@@ -1945,6 +1946,7 @@ class Worker(WorkerBase):
 
     def _resize_deferred_kv_cache(self, output: "SchedulerOutput") -> None:
         kv_cache = self.model_runner.extensible_kv_cache
+        assert kv_cache is not None
         floor = output.kv_backed_block_floor
         if not output.total_num_scheduled_tokens and floor is None:
             return
@@ -1971,10 +1973,12 @@ class Worker(WorkerBase):
         )
         keep_loan = False
         if self._gguf_decode_loan_base is not None:
-            base_limit = self._gguf_decode_loan_kv_limit or kv_cache.torch_memory_limit
+            torch_memory_limit = kv_cache.torch_memory_limit
+            assert torch_memory_limit is not None
+            base_limit = self._gguf_decode_loan_kv_limit or torch_memory_limit
             footprint = kv_cache.physical_bytes_for(num_blocks)
             unused = kv_cache.physical_bytes_for(self._deferred_kv_blocks) - footprint
-            limit = min(kv_cache.torch_memory_limit, base_limit + unused)
+            limit = min(torch_memory_limit, base_limit + unused)
             growth = footprint - kv_cache.physical_bytes_for(
                 kv_cache.num_committed_blocks
             )
@@ -1983,7 +1987,7 @@ class Worker(WorkerBase):
                 free >= growth + KV_CACHE_NON_TORCH_RESERVE_BYTES
                 and torch.accelerator.memory_reserved(self.device) <= limit
             )
-            if keep_loan and limit < kv_cache.torch_memory_limit:
+            if keep_loan and limit < torch_memory_limit:
                 kv_cache.set_torch_memory_limit(limit)
         if not keep_loan:
             self._return_gguf_decode_workspace()
