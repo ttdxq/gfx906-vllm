@@ -734,7 +734,7 @@ def test_expert_refresh_budgets_only_incoming_pairs():
     cache = GGUFMoEExpertCache(device, GGUFMoEStaging(device, 6 * pair))
     prompt = torch.tensor([[0, 1]] * 32, device=device, dtype=torch.int32)
     for layer in weights:
-        cache.observe(*layer, prompt)
+        cache.observe(layer[0], layer[1], prompt, is_decode=False)
     stream = torch.cuda.current_stream()
     cache._fill(stream)
     cache._refresh_budget = 2 * pair
