@@ -55,6 +55,23 @@ def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
     return need_sampled_mask if need_sampled_mask.any() else None
 
 
+def _warmup_pp_communicators(
+    device: torch.device, broadcast_group: torch.distributed.ProcessGroup
+) -> None:
+    """Materialize adjacent RCCL pairs before the first sampled-token broadcast."""
+    pp = get_pp_group()
+    rank = pp.rank_in_group
+    token = torch.zeros(1, device=device, dtype=torch.int32)
+    for parity in (0, 1):
+        if rank % 2 == parity and rank + 1 < pp.world_size:
+            torch.distributed.send(token, dst=pp.next_rank, group=pp.device_group)
+        elif rank % 2 != parity and rank > 0:
+            torch.distributed.recv(token, src=pp.prev_rank, group=pp.device_group)
+        pp.barrier()
+    torch.distributed.broadcast(token, src=pp.last_rank, group=broadcast_group)
+    torch.cuda.current_stream(device).synchronize()
+
+
 class PPHandler:
     """Runs the PP sampled-token broadcast/recv on a side stream so the
     default stream isn't gated by the matching peer call. Step T's recv is
@@ -106,6 +123,8 @@ class PPHandler:
                 "drafts": (torch.int64, n * num_speculative_steps)
             }
         group = get_pp_group().make_sibling_device_group(group_desc="pp_broadcast")
+        if current_platform.is_rocm():
+            _warmup_pp_communicators(device, group)
         self.broadcasts: dict[str, PPBroadcast] = {
             name: NcclBroadcast(group, self.last_rank, specs, device)
             for name, specs in self.broadcast_specs.items()
