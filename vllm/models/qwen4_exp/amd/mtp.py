@@ -144,6 +144,10 @@ def _make_draft_vllm_config(
         draft_quant_config.unquantized_modules = _remap_gguf_unquantized_modules(
             draft_quant_config.unquantized_modules, mtp_start_layer_idx
         )
+        draft_quant_config.shared_expert_blocks = {
+            mtp_start_layer_idx + index: block
+            for index, block in draft_quant_config.shared_expert_blocks.items()
+        }
     else:
         draft_quant_config = get_draft_quant_config(vllm_config)
 

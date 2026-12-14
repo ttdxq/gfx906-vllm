@@ -529,6 +529,20 @@ class GGUFModelLoader(BaseModelLoader):
         quant_config = vllm_config.quant_config
         assert isinstance(quant_config, GGUFConfig)
         quant_config.unquantized_modules.extend(unquant_names)
+        if vllm_config.parallel_config.tensor_parallel_size > 1:
+            import gguf
+
+            from vllm.model_executor.layers.quantization.gguf_sharding import (
+                gguf_layer_index,
+            )
+
+            quant_config.shared_expert_blocks = {
+                gguf_layer_index(name): gguf.GGML_QUANT_SIZES[
+                    gguf.GGMLQuantizationType[kind]
+                ][0]
+                for name, kind in weight_type_map.items()
+                if name.endswith(".shared_expert.down_proj.weight")
+            }
 
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):

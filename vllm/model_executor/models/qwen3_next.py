@@ -243,6 +243,16 @@ class Qwen3NextSparseMoeBlock(nn.Module):
 
         if self.is_fused_shared_expert_enabled:
             self.replicate_shared_expert = False
+        elif quant_config is not None and quant_config.get_name() == "gguf":
+            from vllm.model_executor.layers.quantization.gguf_sharding import (
+                gguf_layer_index,
+            )
+
+            blocks = getattr(quant_config, "shared_expert_blocks", {})
+            block = blocks.get(gguf_layer_index(prefix), 1)
+            self.replicate_shared_expert = (
+                config.shared_expert_intermediate_size % (self.tp_size * block) != 0
+            )
         else:
             shared_expert_group_size = get_quark_ocp_mx_group_size(
                 quant_config,

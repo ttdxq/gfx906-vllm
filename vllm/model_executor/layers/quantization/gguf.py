@@ -844,6 +844,7 @@ class GGUFConfig(QuantizationConfig):
     def __init__(self, unquantized_modules: list[str] | None = None) -> None:
         super().__init__()
         self.unquantized_modules = unquantized_modules or []
+        self.shared_expert_blocks: dict[int, int] = {}
 
     def __repr__(self) -> str:
         return "GGUFConfig()"
@@ -3368,6 +3369,30 @@ class GGUFLinearMethod(LinearMethodBase):
         if bias is not None:
             out.add_(bias)
         return out
+
+
+def load_gguf_row_shard(layer: LinearBase, weight: torch.Tensor) -> torch.Tensor:
+    """Decode the enclosing blocks once if a TP boundary cuts a packed row."""
+    kind = layer.qweight_type.weight_type
+    width = layer.input_size // layer.tp_size
+    block, stride = gguf.GGML_QUANT_SIZES[kind]
+    if kind in UNQUANTIZED_TYPES or width % block == 0:
+        return weight
+    start = layer.tp_rank * width
+    first = start // block
+    end = (start + width + block - 1) // block
+    packed = weight[:, first * stride : end * stride].contiguous()
+    dense = _dequantize_gguf_weight(
+        packed.to(layer.qweight.device), kind, layer.params_dtype
+    )
+    dense_type = {
+        torch.float16: WeightType.F16,
+        torch.bfloat16: WeightType.BF16,
+        torch.float32: WeightType.F32,
+    }[layer.params_dtype]
+    layer.qweight_type.weight_type = int(dense_type)
+    layer.qweight_type.data.fill_(dense_type)
+    return dense.narrow(1, start % block, width).contiguous()
 
 
 def load_gguf_expert_weight(

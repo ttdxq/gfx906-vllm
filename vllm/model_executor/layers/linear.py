@@ -1919,9 +1919,20 @@ class RowParallelLinear(LinearBase):
             param.weight_type = loaded_weight.item()
 
         # Materialize GGUF UninitializedParameter
+        if (
+            is_gguf_weight
+            and self.tp_size > 1
+            and input_dim == 1
+            and not is_sharded_weight
+        ):
+            from vllm.model_executor.layers.quantization.gguf import load_gguf_row_shard
+
+            shard = load_gguf_row_shard(self, loaded_weight)
+            is_sharded_weight = shard is not loaded_weight
+            loaded_weight = shard
         if is_gguf_weight and isinstance(param, UninitializedParameter):
             weight_shape = list(loaded_weight.shape)
-            if input_dim:
+            if input_dim is not None and not is_sharded_weight:
                 weight_shape[input_dim] = weight_shape[input_dim] // self.tp_size
             param.materialize(tuple(weight_shape), dtype=loaded_weight.dtype)
 
