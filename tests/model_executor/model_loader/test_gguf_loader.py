@@ -11,6 +11,14 @@ import pytest
 import torch
 
 from vllm.model_executor.layers import linear
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    RoutingMethodType,
+)
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.gguf import (
     GGUFConfig,
     GGUFUninitializedParameter,
@@ -59,6 +67,79 @@ def test_gguf_qkv_whole_kv_heads(monkeypatch, tp, fused):
             groups = tp if i == 0 else min(tp, 2)
             expected = part.chunk(groups)[rank * groups // tp]
             assert torch.equal(layer.qweight.data_container[i], expected)
+
+
+def _gguf_experts(rank, size, width, ep=False):
+    parallel = FusedMoEParallelConfig.make_no_parallel()
+    if ep:
+        parallel.use_ep = True
+        parallel.ep_size, parallel.ep_rank = size, rank
+    else:
+        parallel.tp_size, parallel.tp_rank = size, rank
+    manager = ExpertMapManager(64, 2, 9, 0, None, parallel, "linear", False)
+    config = FusedMoEConfig(
+        num_experts=9,
+        num_logical_experts=9,
+        num_local_experts=manager.local_num_experts,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=width,
+        activation=MoEActivation.SILU,
+        device="cpu",
+        routing_method=RoutingMethodType.Default,
+        moe_parallel_config=parallel,
+        in_dtype=torch.float16,
+    )
+    return RoutedExperts(
+        "model.layers.0.mlp.experts", torch.float16, config, GGUFConfig(), manager
+    )
+
+
+@pytest.mark.parametrize(
+    "tp, width, encoding, ep",
+    [
+        (2, 640, "Q8_0", False),
+        (8, 640, "IQ4_NL", False),
+        (4, 512, "Q6_K", False),
+        (2, 512, "Q5_K", True),
+    ],
+)
+def test_gguf_expert_shards(default_vllm_config, tp, width, encoding, ep):
+    kind = gguf.GGMLQuantizationType[encoding]
+    block, nbytes = gguf.GGML_QUANT_SIZES[kind]
+    gate = torch.arange(9 * width * 272).reshape(9, width, 272).byte()
+    down = torch.arange(9 * 256 * (width // block * nbytes)).reshape(9, 256, -1).byte()
+    gates, ups, downs = [], [], []
+    for rank in range(tp):
+        layer = _gguf_experts(rank, tp, width, ep)
+        projections = [
+            ("w1", "w13", gate, 8),
+            ("w3", "w13", gate + 1, 8),
+            ("w2", "w2", down, kind),
+        ]
+        for shard, proj, _, qtype in projections:
+            name = proj + "_qweight"
+            layer.weight_loader(
+                getattr(layer, name + "_type"),
+                torch.tensor(qtype),
+                name + "_type",
+                shard,
+                0,
+                False,
+            )
+        for shard, proj, source, _ in projections:
+            name = proj + "_qweight"
+            layer.weight_loader(getattr(layer, name), source, name, shard, 0, False)
+        left, right = layer.w13_qweight.chunk(2, dim=1)
+        assert left.size(1) % block == 0
+        assert layer.w2_qweight.size(2) == left.size(1) // block * nbytes
+        gates.append(left)
+        ups.append(right)
+        downs.append(layer.w2_qweight)
+    whole = ep or width // block < tp
+    assert torch.equal(torch.cat(gates, 0 if whole else 1), gate)
+    assert torch.equal(torch.cat(ups, 0 if whole else 1), gate + 1)
+    assert torch.equal(torch.cat(downs, 0 if whole else 2), down)
 
 
 @pytest.mark.parametrize(

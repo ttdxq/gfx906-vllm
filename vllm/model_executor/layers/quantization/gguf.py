@@ -3370,6 +3370,64 @@ class GGUFLinearMethod(LinearMethodBase):
         return out
 
 
+def load_gguf_expert_weight(
+    layer: RoutedExperts, param: Parameter, weight: torch.Tensor, shard_id: str
+) -> None:
+    from .gguf_sharding import expert_shard, gguf_layer_index
+
+    config = layer.moe_config
+    parallel = config.moe_parallel_config
+    width = config.intermediate_size
+    down_type = layer.w2_qweight_type.weight_type
+    if shard_id not in ("w1", "w2", "w3") or weight.ndim != 3:
+        raise ValueError(f"Invalid GGUF expert stack {shard_id}: {weight.shape}")
+    if weight.shape[0] != config.num_experts or not down_type:
+        raise ValueError(
+            f"Missing GGUF experts or down encoding for {layer.layer_name}"
+        )
+    plan = expert_shard(
+        width,
+        config.num_experts,
+        down_type,
+        parallel.ep_size if parallel.use_ep else parallel.tp_size,
+        parallel.ep_rank if parallel.use_ep else parallel.tp_rank,
+        gguf_layer_index(layer.layer_name),
+        ep=parallel.use_ep,
+        round_robin=parallel.use_ep
+        and layer.expert_placement_strategy == "round_robin",
+    )
+    if shard_id == "w2":
+        block, stride = gguf.GGML_QUANT_SIZES[down_type]
+        if weight.size(2) != width // block * stride:
+            raise ValueError(f"Invalid packed down width for {layer.layer_name}")
+        source = weight[plan.experts, :, plan.down_bytes]
+    else:
+        if weight.size(1) != width:
+            raise ValueError(f"Invalid {shard_id} width for {layer.layer_name}")
+        source = weight[plan.experts, plan.rows, :]
+    if isinstance(param, UninitializedParameter):
+        shape = list(source.shape)
+        if shard_id != "w2":
+            shape[1] *= 2
+        param.materialize(shape, dtype=source.dtype)
+        layer.intermediate_size_per_partition = plan.local_width
+        config.intermediate_size_per_partition = plan.local_width
+        if plan.whole_experts and not parallel.use_ep and shard_id == "w2":
+            mapping = torch.full(
+                (config.num_experts,), -1, dtype=torch.int32, device=param.device
+            )
+            mapping[plan.experts] = torch.arange(
+                plan.local_experts, device=param.device, dtype=mapping.dtype
+            )
+            layer.register_buffer("gguf_expert_map", mapping, persistent=False)
+    destination = param.data
+    if shard_id != "w2":
+        destination = destination.chunk(2, dim=1)[int(shard_id == "w3")]
+    if destination.shape != source.shape:
+        raise ValueError(f"Inconsistent GGUF {shard_id} shape for {layer.layer_name}")
+    copy_weight_(destination, source)
+
+
 class GGUFMoEMethod(FusedMoEMethodBase):
     """MoE method for GGUF.
 
@@ -3493,6 +3551,15 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         assert activation is not None, (
             f"Unsupported MoE activation: {self.moe.activation}"
         )
+        if layer.w2_qweight.size(0) == 0:
+            return torch.zeros_like(x)
+        mapping = getattr(layer, "gguf_expert_map", layer.expert_map)
+        if mapping is not None:
+            # Keep a static graph shape. Remote routes have zero contribution
+            # and a valid local index for kernels that dereference every ID.
+            local = mapping[topk_ids.clamp_min(0).long()]
+            topk_weights = topk_weights.masked_fill((local < 0) | (topk_ids < 0), 0)
+            topk_ids = local.clamp_min(0)
         execute = fused_moe_gguf if torch.compiler.is_compiling() else _fused_moe_gguf
         return execute(
             x,
