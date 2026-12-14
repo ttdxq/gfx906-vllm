@@ -24,11 +24,18 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 
+from ..nvidia.ngram_embedding import (
+    Qwen4ExpPLEHostStagedEmbedding,
+    stage_host_rows,
+)
+from .ple_layer import Qwen4ExpNGramEmbedding
 from .qsa import Qwen4ExpQSAAttention
 
 
 class Qwen4ExpModelState(MambaHybridModelState):
     """Add rollback-safe PLE n-gram context to the model inputs."""
+
+    _gguf_graph_cache: GGUFMoEExpertCache | None
 
     def supports_prefill_forward_split(self) -> bool:
         return self._supports_mamba_prefill_forward_split()
@@ -77,7 +84,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
         device: torch.device,
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
-        self._gguf_graph_cache: GGUFMoEExpertCache | None = None
+        self._gguf_graph_cache = None
         config = self.model_config.hf_text_config
         self.uses_ngram_embedding = bool(config.ple_layer_ids)
         if not self.uses_ngram_embedding:
@@ -110,6 +117,12 @@ class Qwen4ExpModelState(MambaHybridModelState):
             dtype=torch.int32,
             device=self.device,
         )
+        self.host_staged_modules = [
+            (module, module.ngram_embedding)
+            for module in model.modules()
+            if isinstance(module, Qwen4ExpNGramEmbedding)
+            and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
+        ]
 
     def _prepare_ngram_context(
         self,
@@ -155,9 +168,17 @@ class Qwen4ExpModelState(MambaHybridModelState):
         # Unused capacity must be zero-length requests; the replay searches the
         # whole buffer at the request count it was captured with.
         buffer[num_reqs_padded + 1 :].fill_(input_batch.num_tokens)
+        ngram_context = self._prepare_ngram_context(input_batch, req_states)
+        if self.host_staged_modules:
+            stage_host_rows(
+                self.host_staged_modules,
+                input_batch.input_ids,
+                query_start_loc,
+                ngram_context,
+            )
         model_inputs.update(
             query_start_loc=query_start_loc,
-            ngram_context=self._prepare_ngram_context(input_batch, req_states),
+            ngram_context=ngram_context,
         )
         return model_inputs
 

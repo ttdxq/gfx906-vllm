@@ -6,11 +6,11 @@ from collections.abc import Generator
 from contextlib import nullcontext
 from copy import copy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-from huggingface_hub import hf_hub_download
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
@@ -33,6 +33,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.gguf_utils import reuse_gguf_metadata
+from vllm.transformers_utils.repo_utils import hf_api
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -84,6 +85,53 @@ def _gguf_placement_bytes(
     if mmproj is not None:
         other_weights += sum(tensor.n_bytes for tensor in read_gguf(mmproj).tensors)
     return packed_experts, other_weights, ple, largest_expert_param
+
+
+def resolve_gguf_ple_disk_offload(
+    model: ModelConfig, engram: "EngramConfig", host_experts: int
+) -> None:
+    """Choose PLE storage after reserving the host share of expert weights."""
+    if (
+        (
+            not engram.disk_offload
+            and (not engram.cpu_offload or not engram.auto_disk_offload)
+        )
+        or engram.peer_group_size
+        or not os.path.isfile(model.model)
+    ):
+        return
+
+    from vllm.transformers_utils.gguf_utils import get_gguf_shard_files, read_gguf
+    from vllm.utils.cpu_resource_utils import get_available_memory
+
+    table = next(
+        (
+            tensor
+            for shard in get_gguf_shard_files(model.model)
+            for tensor in read_gguf(shard).tensors
+            if tensor.name == "per_layer_token_embd.weight"
+        ),
+        None,
+    )
+    if table is None or table.tensor_type.name in ("F32", "F16", "BF16"):
+        logger.warning("PLE disk offload requires packed GGUF rows. Using RAM.")
+        engram.disk_offload = False
+        engram.cpu_offload = True
+        return
+    ple = table.n_bytes
+    reserve = int(engram.disk_offload_host_reserve_gib * GiB_bytes)
+    available = get_available_memory()
+    if ple > max(0, available - reserve - host_experts):
+        engram.disk_offload = True
+    logger.info(
+        "GGUF PLE storage=%s, table %.2f GiB, available RAM %.2f GiB, "
+        "expert weights %.2f GiB, host reserve %.2f GiB.",
+        "disk" if engram.disk_offload else "RAM",
+        ple / GiB_bytes,
+        available / GiB_bytes,
+        host_experts / GiB_bytes,
+        reserve / GiB_bytes,
+    )
 
 
 def _gguf_expert_offload_bytes(
@@ -251,6 +299,29 @@ def estimate_gguf_expert_offload_gib(
             limit, scheduler.max_num_seqs * (1 + num_speculative_tokens)
         )[-1]
     host_available = get_available_memory()
+    if engram and engram.disk_offload:
+        ple = 0
+    elif engram and engram.auto_disk_offload and ple and not parallel.enable_elastic_ep:
+        # Size expert offload for the requested KV and probe before deciding
+        # whether the remaining host memory can hold a resident PLE table.
+        preferred = _gguf_expert_offload_bytes(
+            experts=experts,
+            largest_expert_param=largest_expert_param,
+            other=other,
+            host_ple=0,
+            host_available=host_available,
+            budgets=budgets,
+            fixed_kv=fixed_kv,
+            probe_tokens=min(limit, model.max_model_len, 12288),
+            minimum_tokens=minimum,
+        )
+        host_experts = (
+            min(experts, preferred + largest_expert_param) if preferred else 0
+        )
+        if host_experts:
+            resolve_gguf_ple_disk_offload(model, engram, host_experts * tp)
+        if engram.disk_offload:
+            ple = 0
     offload = _gguf_expert_offload_bytes(
         experts=experts,
         largest_expert_param=largest_expert_param,
@@ -287,6 +358,7 @@ class GGUFModelLoader(BaseModelLoader):
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
+        self._download_dir: TemporaryDirectory | None = None
         if load_config.model_loader_extra_config:
             raise ValueError(
                 f"Model loader extra config is not supported for "
@@ -307,11 +379,22 @@ class GGUFModelLoader(BaseModelLoader):
         if model_name_or_path.startswith(
             ("http://", "https://")
         ) and model_name_or_path.endswith(".gguf"):
-            return hf_hub_download(url=model_name_or_path)
+            from vllm.connections import global_http_connection
+
+            if self._download_dir is None:
+                self._download_dir = TemporaryDirectory(
+                    dir=self.load_config.download_dir
+                )
+            path = Path(self._download_dir.name) / "model.gguf"
+            if not path.exists():
+                global_http_connection.download_file(
+                    model_name_or_path, path, chunk_size=1024 * 1024
+                )
+            return str(path)
         # repo id/filename.gguf
         if "/" in model_name_or_path and model_name_or_path.endswith(".gguf"):
             repo_id, filename = model_name_or_path.rsplit("/", 1)
-            return hf_hub_download(repo_id=repo_id, filename=filename)
+            return hf_api().hf_hub_download(repo_id=repo_id, filename=filename)
         # repo_id:quant_type
         elif "/" in model_name_or_path and ":" in model_name_or_path:
             repo_id, quant_type = model_name_or_path.rsplit(":", 1)
@@ -352,7 +435,7 @@ class GGUFModelLoader(BaseModelLoader):
         if mmproj_file is not None:
             logger.info("Loading extra mm_proj weights from %s...", mmproj_file)
             mm_proj_weight_type_map = get_gguf_weight_type_map(
-                mmproj_file, gguf_to_hf_name_map
+                str(mmproj_file), gguf_to_hf_name_map
             )
             weight_type_map.update(mm_proj_weight_type_map)
         return get_weights_adapter(model_config).transform_weight_types(weight_type_map)
@@ -373,7 +456,7 @@ class GGUFModelLoader(BaseModelLoader):
         if mmproj_file is not None:
             # Load mm_proj (mm_encoder + projector) for multimodal weights
             mmproj_weights = gguf_quant_weights_iterator(
-                mmproj_file, gguf_to_hf_name_map
+                str(mmproj_file), gguf_to_hf_name_map
             )
             yield from adapter.transform_mmproj_weights(
                 mmproj_weights, model_config, gguf_to_hf_name_map, mmproj_file

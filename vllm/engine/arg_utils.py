@@ -2702,14 +2702,14 @@ class EngineArgs:
             speculative_config is None or speculative_config.method == "mtp"
         ) and self._supports_auto_prefill_chunk_size(model_config, parallel_config)
         # Capture optional inputs before the scheduler fills them in-place.
-        log_startup = False
+        gfx906_qwen4_exp = False
         if current_platform.is_rocm() and getattr(
             model_config.hf_text_config, "model_type", None
         ) in ("qwen4_exp", "qwen4_exp_text"):
             from vllm.platforms.rocm import on_gfx906
 
-            log_startup = on_gfx906()
-        if log_startup:
+            gfx906_qwen4_exp = on_gfx906()
+        if gfx906_qwen4_exp:
             logger.info(
                 "Qwen4Exp inputs (%s, None uses engine defaults): "
                 "max_model_len=%s, max_num_seqs=%s, max_num_batched_tokens=%s, "
@@ -2958,6 +2958,29 @@ class EngineArgs:
 
         cpu_offload_gb = self.cpu_offload_gb
         cpu_offload_params = self.cpu_offload_params
+        engram_config = copy.copy(self.engram_config)
+        if (
+            gfx906_qwen4_exp
+            and model_config.quantization == "gguf"
+            and getattr(model_config.hf_text_config, "ple_layer_ids", None)
+            and parallel_config.data_parallel_size == 1
+            and not parallel_config.enable_elastic_ep
+        ):
+            from vllm.model_executor.model_loader.gguf_loader import (
+                resolve_gguf_ple_disk_offload,
+            )
+            from vllm.utils.mem_constants import GiB_bytes
+
+            engram_config = engram_config or EngramConfig()
+            resolve_gguf_ple_disk_offload(
+                model_config,
+                engram_config,
+                int(
+                    (cpu_offload_gb or 0)
+                    * GiB_bytes
+                    * parallel_config.tensor_parallel_size
+                ),
+            )
         if (
             cpu_offload_gb is None
             and not cpu_offload_params
@@ -2984,7 +3007,7 @@ class EngineArgs:
                 parallel_config,
                 cache_config,
                 scheduler_config,
-                self.engram_config,
+                engram_config,
                 num_speculative_tokens=(speculative_config.num_speculative_tokens or 0)
                 if speculative_config
                 else 0,
@@ -3070,7 +3093,7 @@ class EngineArgs:
             offload_config=offload_config,
             attention_config=attention_config,
             aux_output_config=self.aux_output_config,
-            engram_config=self.engram_config,
+            engram_config=engram_config,
             mamba_config=mamba_config,
             kernel_config=kernel_config,
             lora_config=lora_config,
@@ -3096,13 +3119,14 @@ class EngineArgs:
             shutdown_timeout=self.shutdown_timeout,
         )
 
-        if log_startup:
+        if gfx906_qwen4_exp:
             logger.info(
                 "Qwen4Exp before profiling: TP=%d PP=%d DP=%d, dtype=%s, "
                 "quantization=%s, context_limit=%d, auto_fit=%s, "
                 "max_num_seqs=%d, max_num_batched_tokens=%d, auto_prefill=%s, "
                 "KV=%s, kv_cache_memory_bytes=%s, gpu_memory_utilization=%s, "
-                "ple_cpu_offload=%s, cpu_offload_gb=%.3f, eager=%s, graph=%s, "
+                "ple_cpu_offload=%s, ple_disk_offload=%s, cpu_offload_gb=%.3f, "
+                "eager=%s, graph=%s, "
                 "draft=%s, draft_tokens=%d",
                 parallel_config.tensor_parallel_size,
                 parallel_config.pipeline_parallel_size,
@@ -3118,6 +3142,7 @@ class EngineArgs:
                 cache_config.kv_cache_memory_bytes,
                 cache_config.resolved_gpu_memory_utilization,
                 config.engram_config.cpu_offload if config.engram_config else None,
+                config.engram_config.disk_offload if config.engram_config else None,
                 offload_config.uva.cpu_offload_gb,
                 model_config.enforce_eager,
                 compilation_config.cudagraph_mode,

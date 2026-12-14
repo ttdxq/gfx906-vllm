@@ -51,7 +51,14 @@ class EngramConfig:
     disk_offload: bool = False
     """Keep Qwen4Exp PLE tables in the checkpoint files and read each step's
     rows on the host instead of allocating the table. Takes precedence over
-    cpu_offload."""
+    cpu_offload. On gfx906 this requires a local GGUF checkpoint."""
+
+    auto_disk_offload: bool = True
+    """Use checkpoint-backed Qwen4Exp PLE when host memory cannot fit its table
+    while preserving `disk_offload_host_reserve_gib` for other host allocations."""
+
+    disk_offload_host_reserve_gib: float = Field(default=8.0, ge=0, allow_inf_nan=False)
+    """Host memory reserved before choosing automatic Qwen4Exp PLE disk reads."""
 
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.
@@ -166,8 +173,21 @@ class EngramConfig:
         if self.disk_offload:
             from vllm.platforms import current_platform
 
-            if field != "ple_layer_ids" or not current_platform.is_cuda():
-                raise ValueError("disk_offload requires a Qwen4Exp model on CUDA")
+            if field != "ple_layer_ids" or not current_platform.is_cuda_alike():
+                raise ValueError("disk_offload requires Qwen4Exp on CUDA or ROCm")
+            if current_platform.is_rocm():
+                import os
+
+                from vllm.platforms.rocm import on_gfx906
+
+                if (
+                    not on_gfx906()
+                    or model_config.quantization != "gguf"
+                    or not os.path.isfile(model_config.model)
+                ):
+                    raise ValueError(
+                        "ROCm PLE disk_offload requires a local GGUF on gfx906"
+                    )
         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
             raise ValueError(
                 "peer_group_size requires a model with Engram pool support"

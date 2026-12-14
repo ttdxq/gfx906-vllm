@@ -63,6 +63,31 @@ def test_gguf_expert_budget(free, host, kv, expected):
     assert offload == expected * GiB_bytes
 
 
+def test_gguf_ple_budget_reserves_experts_and_host_memory(tmp_path, monkeypatch):
+    from vllm.config import EngramConfig
+    from vllm.utils import cpu_resource_utils
+
+    model = SimpleNamespace(model=str(tmp_path / "ple.gguf"))
+    qtype = gguf.GGMLQuantizationType.Q4_0
+    packed = gguf.quantize(np.zeros((16, 32), dtype=np.float32), qtype)
+    _write_qwen4_exp_gguf(
+        model.model, {"per_layer_token_embd.weight": packed}, qtype=qtype
+    )
+    available = 9 * GiB_bytes + packed.nbytes
+    monkeypatch.setattr(cpu_resource_utils, "get_available_memory", lambda: available)
+    engram = EngramConfig()
+    gguf_loader.resolve_gguf_ple_disk_offload(model, engram, GiB_bytes)
+    assert not engram.disk_offload
+    gguf_loader.resolve_gguf_ple_disk_offload(model, engram, GiB_bytes + 1)
+    assert engram.disk_offload
+    for engram in (
+        EngramConfig(cpu_offload=False),
+        EngramConfig(auto_disk_offload=False),
+    ):
+        gguf_loader.resolve_gguf_ple_disk_offload(model, engram, 2 * GiB_bytes)
+        assert not engram.disk_offload
+
+
 def test_gguf_auto_kv_keeps_worker_headroom_when_offloading():
     """Driver and communication allocations must not displace the KV target."""
     from vllm.v1.core.sched.prefill_budget import KV_CACHE_NON_TORCH_RESERVE_BYTES
@@ -223,8 +248,8 @@ def _encoder_weight_fixture():
     model.visual = torch.nn.Linear(4, 2)
     model.visual.weight = _DeviceWeight(model.visual.weight.detach(), False)
     model.visual.quant_method = UnquantizedLinearMethod()
-    model.visual.quant_method._gemm_impl = (
-        lambda layer, x, weight, bias: torch.nn.functional.linear(x, weight, bias)
+    model.visual.quant_method._gemm_impl = lambda layer, x, weight, bias: (
+        torch.nn.functional.linear(x, weight, bias)
     )
     return model
 
@@ -313,7 +338,7 @@ def test_host_staging_handles_insufficient_host_memory(monkeypatch, host_bytes):
 def qwen4_exp_vision_gguf(tmp_path):
     """A local checkpoint with an intentionally non-default vision width."""
     from tokenizers import Tokenizer, models
-    from transformers import PreTrainedTokenizerFast, Qwen4ExpConfig
+    from transformers import Qwen4ExpConfig, TokenizersBackend
 
     repo = tmp_path / "tokenizer"
     vocab = {
@@ -324,7 +349,7 @@ def qwen4_exp_vision_gguf(tmp_path):
         "<|vision_end|>": 4,
         "test": 5,
     }
-    PreTrainedTokenizerFast(
+    TokenizersBackend(
         tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="<unk>")),
         unk_token="<unk>",
         additional_special_tokens=list(vocab)[1:5],
