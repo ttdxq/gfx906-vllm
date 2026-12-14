@@ -86,6 +86,22 @@ def _group_can_attempt_mnnvl(
     return _all_ranks_true(group, local_support)
 
 
+def _rocm_can_access_peers(device: torch.device, peers: list[int]) -> bool:
+    # Peers are physical ordinals. A PP subgroup can be noncontiguous and
+    # HIP_VISIBLE_DEVICES can be ordered differently in each worker.
+    try:
+        visible = {
+            current_platform.visible_device_id_to_physical_device_id(i): i
+            for i in range(torch.accelerator.device_count())
+        }
+        return all(
+            peer in visible and torch.cuda.can_device_access_peer(device, visible[peer])
+            for peer in peers
+        )
+    except (RuntimeError, ValueError, IndexError):
+        return False
+
+
 def _can_p2p(rank: int, world_size: int) -> bool:
     for i in range(world_size):
         if i == rank:
@@ -275,7 +291,15 @@ class CustomAllreduce:
             dist.all_gather(gather_list, tensor, group=self.group)
             physical_device_ids = [t.item() for t in gather_list]
             assert current_platform.is_cuda_alike()
+            if current_platform.is_rocm():
+                peers = physical_device_ids[:rank] + physical_device_ids[rank + 1 :]
+                accessible = _rocm_can_access_peers(device, peers)
+                if not _all_ranks_true(self.group, accessible):
+                    logger.warning("Disabling custom collectives: incomplete ROCm P2P")
+                    return
             fully_connected = current_platform.is_fully_connected(physical_device_ids)
+            if current_platform.is_rocm() and world_size > 2:
+                fully_connected = _all_ranks_true(self.group, fully_connected)
         if same_node and world_size > 2 and not fully_connected:
             logger.warning(
                 "Custom allreduce is disabled because it's not supported on"
@@ -286,7 +310,6 @@ class CustomAllreduce:
         # test P2P capability, this checks software/cudaruntime support
         # this is expensive to compute at the first time
         # then we cache the result
-        # On AMD GPU, p2p is always enabled between XGMI connected GPUs
         if (
             same_node
             and not current_platform.is_rocm()
