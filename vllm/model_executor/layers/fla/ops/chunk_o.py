@@ -22,6 +22,7 @@ from .utils import (
     FLA_GDN_FIX_BT,
     GFX906_GDN_TRITON_PREFILL_ENABLED,
     check_shared_mem,
+    gdn_autotune,
     is_nvidia_hopper,
 )
 
@@ -49,7 +50,7 @@ def _chunk_fwd_o_eager(
     cu_seqlens: torch.LongTensor | None,
     chunk_size: int,
 ) -> torch.Tensor:
-    B, T, Hg, _, _ = *q.shape, v.shape[-1]
+    B, T, Hg, _ = q.shape
     H = v.shape[-2]
     BT = chunk_size
     head_ratio = H // Hg
@@ -64,11 +65,10 @@ def _chunk_fwd_o_eager(
         ]
 
     chunk_offset = 0
-    for batch_idx, seq_idx, seq_start, seq_end in seq_ranges:
+    for batch_idx, _seq_idx, seq_start, seq_end in seq_ranges:
         local_chunk_offset = chunk_offset
         for chunk_start in range(seq_start, seq_end, BT):
             chunk_end = min(chunk_start + BT, seq_end)
-            chunk_len = chunk_end - chunk_start
 
             for head_idx in range(H):
                 key_head_idx = head_idx // head_ratio
@@ -102,7 +102,8 @@ def _chunk_fwd_o_eager(
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({"BK": 64, "BV": 64}, num_warps=4, num_stages=3),
     configs=[
         triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
         for BK in BKV_LIST
@@ -216,13 +217,14 @@ def chunk_fwd_o(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
 ) -> torch.Tensor:
-    B, T, Hg, K, V = *q.shape, v.shape[-1]
+    B, T, Hg, K = q.shape
+    V = v.shape[-1]
     H = v.shape[-2]
     BT = 64 if FLA_GDN_FIX_BT else min(chunk_size, max(16, triton.next_power_of_2(T)))
     chunk_indices = (
         prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     )
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    NT = triton.cdiv(T, BT) if chunk_indices is None else len(chunk_indices)
     if scale is None:
         scale = k.shape[-1] ** -0.5
 

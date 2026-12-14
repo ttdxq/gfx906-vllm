@@ -16,7 +16,7 @@ from vllm.triton_utils import tl, triton
 from vllm.triton_utils.tile import tile_pointers
 
 from .index import prepare_chunk_indices
-from .utils import GFX906_GDN_TRITON_PREFILL_ENABLED
+from .utils import GFX906_GDN_TRITON_PREFILL_ENABLED, gdn_autotune
 
 
 def _is_gfx906_rocm() -> bool:
@@ -37,7 +37,7 @@ def _recompute_w_u_fwd_eager(
     A: torch.Tensor,
     cu_seqlens: torch.LongTensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    B, T, Hg, K, V = *k.shape, v.shape[-1]
+    B, T, Hg, K = k.shape
     H = v.shape[-2]
     BT = A.shape[-1]
     head_ratio = H // Hg
@@ -83,7 +83,8 @@ def _recompute_w_u_fwd_eager(
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({}, num_warps=4, num_stages=2),
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4, 8]
@@ -174,14 +175,15 @@ def recompute_w_u_fwd(
     A: torch.Tensor,
     cu_seqlens: torch.LongTensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    B, T, Hg, K, V = *k.shape, v.shape[-1]
+    B, T, Hg, K = k.shape
+    V = v.shape[-1]
     H = v.shape[-2]
     BT = A.shape[-1]
 
     chunk_indices = (
         prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     )
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    NT = triton.cdiv(T, BT) if chunk_indices is None else len(chunk_indices)
     BK = 64
     BV = 64
 

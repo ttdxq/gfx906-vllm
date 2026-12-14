@@ -16,7 +16,7 @@ from vllm.triton_utils.tile import tile_pointers
 
 from .index import prepare_chunk_indices
 from .op import exp
-from .utils import GFX906_GDN_TRITON_PREFILL_ENABLED
+from .utils import GFX906_GDN_TRITON_PREFILL_ENABLED, gdn_autotune
 
 
 def _is_gfx906_rocm() -> bool:
@@ -79,7 +79,8 @@ def _chunk_scaled_dot_kkt_fwd_eager(
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({"BK": 32}, num_warps=8, num_stages=2),
     configs=[
         triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64, 128]
@@ -162,8 +163,7 @@ def chunk_scaled_dot_kkt_fwd(
     chunk_size: int = 64,
     output_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    r"""
-    Compute beta * K * K^T.
+    r"""Compute beta * K * K^T.
 
     Args:
         k (torch.Tensor):
@@ -182,16 +182,18 @@ def chunk_scaled_dot_kkt_fwd(
 
     Returns:
         beta * K * K^T of shape `[B, T, H, BT]` where `BT` is the chunk size.
+
     """
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
     B, T, Hg, K = k.shape
+    assert beta is not None
     H = beta.shape[-1]
     BT = chunk_size
     chunk_indices = (
         prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     )
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    NT = triton.cdiv(T, BT) if chunk_indices is None else len(chunk_indices)
 
     if _is_gfx906_rocm() and not GFX906_GDN_TRITON_PREFILL_ENABLED:
         return _chunk_scaled_dot_kkt_fwd_eager(

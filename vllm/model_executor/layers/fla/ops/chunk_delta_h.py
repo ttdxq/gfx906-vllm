@@ -16,7 +16,7 @@ from vllm.triton_utils.tile import tile_pointers
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp
-from .utils import GFX906_GDN_TRITON_PREFILL_ENABLED, use_cuda_graph
+from .utils import GFX906_GDN_TRITON_PREFILL_ENABLED, gdn_autotune, use_cuda_graph
 
 NUM_WARPS = [2, 4, 8, 16]
 
@@ -60,7 +60,8 @@ def _chunk_gated_delta_rule_fwd_h_eager(
     save_new_value: bool,
     cu_seqlens: torch.LongTensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    B, T, Hg, K, V = *k.shape, u.shape[-1]
+    B, T, Hg, K = k.shape
+    V = u.shape[-1]
     H = u.shape[-2]
     BT = chunk_size
     head_ratio = H // Hg
@@ -96,7 +97,6 @@ def _chunk_gated_delta_rule_fwd_h_eager(
             local_chunk_offset = chunk_offset
             for chunk_start in range(seq_start, seq_end, BT):
                 chunk_end = min(chunk_start + BT, seq_end)
-                chunk_len = chunk_end - chunk_start
 
                 h[batch_idx, local_chunk_offset, head_idx] = state.to(h.dtype)
 
@@ -146,7 +146,8 @@ def _chunk_gated_delta_rule_fwd_h_eager(
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({"BV": 32}, num_warps=4, num_stages=2),
     configs=[
         triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4]
@@ -403,10 +404,11 @@ def chunk_gated_delta_rule_fwd_h(
     chunk_size: int = 64,  # SY: remove this argument and force chunk size 64?
     save_new_value: bool = True,
     cu_seqlens: torch.LongTensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
-    B, T, Hg, K, V = *k.shape, u.shape[-1]
+    B, T, Hg, K = k.shape
+    V = u.shape[-1]
     H = u.shape[-2]
     BT = chunk_size
 
@@ -419,6 +421,7 @@ def chunk_gated_delta_rule_fwd_h(
     if cu_seqlens is None:
         N, NT, chunk_offsets = B, triton.cdiv(T, BT), None
     else:
+        assert chunk_indices is not None
         N, NT, chunk_offsets = (
             len(cu_seqlens) - 1,
             len(chunk_indices),

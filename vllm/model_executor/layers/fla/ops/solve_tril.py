@@ -20,6 +20,7 @@ from .index import prepare_chunk_indices
 from .op import make_tensor_descriptor
 from .utils import (
     GFX906_GDN_TRITON_PREFILL_ENABLED,
+    gdn_autotune,
     input_guard,
     is_amd,
     is_tma_supported,
@@ -80,7 +81,8 @@ def _solve_tril_eager(
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({}, num_warps=4, num_stages=2),
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [1, 2, 4, 8]
@@ -155,7 +157,8 @@ def solve_tril_16x16_kernel(
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({}, num_warps=4, num_stages=2),
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [1, 2, 4, 8]
@@ -280,7 +283,8 @@ def merge_16x16_to_32x32_inverse_kernel(
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({}, num_warps=4, num_stages=2),
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4, 8]
@@ -563,8 +567,7 @@ def solve_tril(
     cu_seqlens: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.float,
 ) -> torch.Tensor:
-    """
-    Compute the inverse of the matrix I + A
+    """Compute the inverse of the matrix I + A
     A should be strictly lower triangular, i.e., A.triu() == 0.
 
     Args:
@@ -578,6 +581,7 @@ def solve_tril(
 
     Returns:
         (I + A)^-1 with the same shape as A
+
     """
     assert A.shape[-1] in [16, 32, 64]
     output_dtype = A.dtype if output_dtype is None else output_dtype
@@ -586,7 +590,7 @@ def solve_tril(
     chunk_indices = (
         prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     )
-    NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
+    NT = len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, BT)
 
     if _is_gfx906_rocm() and not GFX906_GDN_TRITON_PREFILL_ENABLED:
         return _solve_tril_eager(A=A, cu_seqlens=cu_seqlens, output_dtype=output_dtype)

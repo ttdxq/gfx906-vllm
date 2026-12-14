@@ -13,7 +13,7 @@ import logging
 import os
 from collections.abc import Callable
 from enum import Enum
-from typing import Any, Literal
+from typing import Any
 
 import torch
 
@@ -36,9 +36,20 @@ GFX906_GDN_TRITON_PREFILL_ENABLED = os.getenv(
 ).lower() in {"1", "true", "yes", "on"}
 
 
+def gdn_autotune(
+    *, gfx906_config: triton.Config, configs: list[triton.Config], **kwargs
+):
+    """Avoid compiling the full GDN tuning grid for each local head count."""
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        if on_gfx906():
+            configs = [gfx906_config]
+    return triton.autotune(configs=configs, **kwargs)
+
+
 def tensor_cache(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
-    """
-    A decorator that caches the most recent results of a function with tensor inputs.
+    """A decorator that caches the most recent results of a function with tensor inputs.
 
     This decorator will store the output of the decorated function for the most recent set of input tensors.
     The cache is limited to a fixed size (default is 4). When the cache is full, the oldest entry will be removed.
@@ -50,9 +61,9 @@ def tensor_cache(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]
     Returns:
         Callable[..., torch.Tensor]:
             A wrapped version of the input function with single-entry caching.
-    """
 
-    cache_entries: tuple[tuple | None, dict | None, Any] = []
+    """
+    cache_entries: list[tuple[tuple, dict, Any]] = []
     cache_size = 8
 
     @functools.wraps(fn)
@@ -86,9 +97,7 @@ def tensor_cache(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]
 
 
 def input_guard(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
-    """
-    A decorator to make sure all input tensors are contiguous and set the device based on input tensors.
-    """
+    """A decorator to make sure all input tensors are contiguous and set the device based on input tensors."""
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -112,7 +121,7 @@ def input_guard(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
                     break
 
         if tensor is not None:
-            ctx = torch.cuda.device(tensor.device.index)
+            ctx = torch.accelerator.device_index(tensor.device.index)
         else:
             ctx = contextlib.nullcontext()
 
@@ -131,7 +140,7 @@ def get_available_device() -> str:
 
 
 @functools.cache
-def _check_platform() -> Literal["nvidia", "amd", "intel", "musa"]:
+def _check_platform() -> str:
     device = get_available_device()
     mapping = {
         "cuda": "nvidia",
@@ -171,6 +180,8 @@ is_tma_supported = (is_nvidia and torch.cuda.get_device_capability(0)[0] >= 9) a
 
 
 def get_all_max_shared_mem():
+    if device_torch_lib is None:
+        return [-1]
     try:
         return [
             triton.runtime.driver.active.utils.get_device_properties(i)[
