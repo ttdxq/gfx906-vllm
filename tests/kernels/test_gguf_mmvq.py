@@ -893,6 +893,35 @@ def test_mmq_k_tail_ignores_adjacent_storage(qtype, cols, rows, num_tokens):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_q8_0_mmq_overwrites_output_without_zero_fill(monkeypatch, dtype):
+    """Q8_0 MMQ writes every output element for partial tiles too."""
+    if "gfx906" not in getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""):
+        pytest.skip("gfx906 Q8_0 MMQ prefill path")
+
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    rng = np.random.default_rng(6103)
+    for cols, rows, num_tokens in ((64, 5, 1), (320, 129, 3)):
+        packed = gguf.quantize(
+            rng.standard_normal((rows, cols)).astype(np.float32), qtype
+        )
+        weight = torch.tensor(packed, device="cuda")
+        x = torch.randn(num_tokens, cols, device="cuda", dtype=dtype) * 0.1
+
+        monkeypatch.setenv("VLLM_GGUF_Q8_0_MMQ_ZERO_OUTPUT", "1")
+        expected = ops.ggml_mul_mat_a8(weight, x, qtype, rows)
+        monkeypatch.delenv("VLLM_GGUF_Q8_0_MMQ_ZERO_OUTPUT", raising=False)
+        actual = ops.ggml_mul_mat_a8(weight, x, qtype, rows)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+        x.zero_()
+        actual_zero = ops.ggml_mul_mat_a8(weight, x, qtype, rows)
+        torch.testing.assert_close(
+            actual_zero, torch.zeros_like(actual_zero), atol=0, rtol=0
+        )
+
+
 @lru_cache(maxsize=1)
 def _quantized_sample_dir():
     return Path(snapshot_download("Isotr0py/test-gguf-sample"))

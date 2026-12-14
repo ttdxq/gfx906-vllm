@@ -3009,7 +3009,12 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
   auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
   at::Tensor Y = torch::empty({batch, row}, options);
-  Y.zero_();
+  const char* force_q8_0_mmq_zero =
+      std::getenv("VLLM_GGUF_Q8_0_MMQ_ZERO_OUTPUT");
+  if (type != 8 ||
+      (force_q8_0_mmq_zero != nullptr && force_q8_0_mmq_zero[0] == '1')) {
+    Y.zero_();
+  }
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
   at::Tensor quant_X = torch::empty({batch, padded / 32 * 9}, options);
