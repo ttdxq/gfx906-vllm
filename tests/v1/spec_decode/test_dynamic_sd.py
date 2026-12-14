@@ -58,6 +58,54 @@ def _add_requests_and_schedule(
     return scheduler.schedule()
 
 
+def test_adaptive_mtp_clamps_reduces_retries_and_recovers():
+    from vllm.v1.spec_decode.dynamic.utils import AdaptiveMTP
+
+    policy = AdaptiveMTP(2)
+    assert policy.choose(0) == 0
+    assert policy.choose(1) == 1
+    for _ in range(32):
+        policy.observe(1, 0)
+    assert policy.choose(2) == 2
+    for depth in (2, 1):
+        assert policy.choose(2) == depth
+        for _ in range(32):
+            policy.observe(depth, 0)
+    assert policy.choose(0) == 0
+    for _ in range(64):
+        assert policy.choose(2) == 0
+    assert policy.choose(2) == 1
+    for _ in range(32):
+        policy.observe(1, 1)
+    assert policy.choose(2) == 2
+
+
+@pytest.mark.parametrize("explicit_sizes", [None, [1, 2, 8]])
+def test_adaptive_mtp_graphs_cover_shorter_depths_and_respect_overrides(explicit_sizes):
+    from vllm.config import CompilationConfig, CUDAGraphMode
+
+    scheduler = _make_scheduler_with_dynamic_sd([(1, 1, 3), (2, 2, 1), (3, 3, 0)])
+    config = scheduler.vllm_config
+    spec = config.speculative_config
+    assert spec is not None
+    spec.method = "mtp"
+    spec.adaptive_mtp = True
+    compilation = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        cudagraph_capture_sizes=[1, 2, 4, 8, 16],
+        max_cudagraph_capture_size=16,
+        decode_cudagraph_capture_request_sizes=explicit_sizes,
+    )
+    config.compilation_config = compilation
+    widths = config.get_decode_cudagraph_query_lens(4)
+    assert widths == {1: 16, 2: 2, 3: 1, 4: 1}
+    config._split_cudagraph_capture_sizes(False, widths)
+    assert compilation.decode_cudagraph_capture_request_sizes == (
+        explicit_sizes or [1, 2, 3, 4]
+    )
+    assert config.get_draft_decode_cudagraph_request_sizes() == [1]
+
+
 def test_dynamic_sd_uses_batch_size_schedule():
     dynamic_sd_lookup = _make_lookup(
         [

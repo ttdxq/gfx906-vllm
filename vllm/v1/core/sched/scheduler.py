@@ -90,7 +90,10 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+from vllm.v1.spec_decode.dynamic.utils import (
+    AdaptiveMTP,
+    build_dynamic_sd_schedule_lookup,
+)
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.token_buffer import extend_from_slice
@@ -364,11 +367,14 @@ class Scheduler(SchedulerInterface):
         # can use the drafts. Only drafters with their own forward pass reserve
         # lookahead slots.
         self.can_skip_drafts = self.num_lookahead_tokens > 0
+        self.adaptive_mtp: AdaptiveMTP | None = None
         self.dynamic_sd_lookup: list[int] | None = None
         if (
             speculative_config is not None
             and speculative_config.num_speculative_tokens_per_batch_size
         ):
+            if speculative_config.adaptive_mtp:
+                self.adaptive_mtp = AdaptiveMTP(self.num_spec_tokens)
             self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
                 speculative_config.num_speculative_tokens_per_batch_size,
                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
@@ -1854,6 +1860,10 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+            if self.adaptive_mtp is not None:
+                num_spec_tokens_to_schedule = self.adaptive_mtp.choose(
+                    num_spec_tokens_to_schedule
+                )
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -2592,6 +2602,8 @@ class Scheduler(SchedulerInterface):
                     num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
                 num_sampled = self.num_sampled_tokens_per_step
                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                if self.adaptive_mtp is not None and not output_is_stale:
+                    self.adaptive_mtp.observe(num_verified, num_accepted)
                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec

@@ -4,6 +4,42 @@
 DynamicSDSchedule = list[tuple[int, int, int]]
 
 
+class AdaptiveMTP:
+    """Track the acceptance of the last draft position at the current depth."""
+
+    def __init__(self, maximum: int):
+        self.maximum = maximum
+        self.depth = maximum
+        self.samples = 0
+        self.accepted = 0
+        self.cooldown = 0
+
+    def choose(self, limit: int) -> int:
+        if not limit:
+            return 0
+        if self.cooldown:
+            self.cooldown -= 1
+            return 0
+        return min(limit, self.depth)
+
+    def observe(self, drafted: int, accepted: int) -> None:
+        # Ignore stale depths from pipelined steps and batch-limited drafts.
+        if drafted != self.depth or self.cooldown:
+            return
+        self.samples += 1
+        self.accepted += int(accepted >= drafted)
+        if self.samples < 32:
+            return
+        if self.accepted <= 8:
+            if self.depth == 1:
+                self.cooldown = 64
+            else:
+                self.depth -= 1
+        elif self.accepted >= 24:
+            self.depth = min(self.depth + 1, self.maximum)
+        self.samples = self.accepted = 0
+
+
 def validate_and_normalize_dynamic_sd_schedule(
     num_speculative_tokens_per_batch_size: object,
 ) -> DynamicSDSchedule:

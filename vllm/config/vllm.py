@@ -876,6 +876,14 @@ class VllmConfig:
             return {decode_query_len: max_num_seqs}
         from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
+        if speculative_config.adaptive_mtp:
+            # An acceptance-driven reduction can use any shorter verify width.
+            return {
+                k + num_new_sampled_tokens: min(max_num_seqs, 4 // (k + 1))
+                if k
+                else max_num_seqs
+                for k in range(self.num_speculative_tokens + 1)
+            }
         dense_schedule = build_dynamic_sd_schedule_lookup(
             speculative_config.num_speculative_tokens_per_batch_size,
             vllm_max_batch_size=max_num_seqs,
@@ -905,6 +913,9 @@ class VllmConfig:
             or not speculative_config.speculator_config.one_token_draft_decodes
         ):
             return []
+        # Only single-request batches can draft a second token with adaptive MTP.
+        if speculative_config.adaptive_mtp:
+            return [1]
         max_requests = self.scheduler_config.max_num_seqs
         return validate_cudagraph_capture_grid(
             current_platform.get_decode_cudagraph_capture_grid(max_requests),
@@ -1318,6 +1329,7 @@ class VllmConfig:
             speculative_config.num_speculative_tokens,
         )
         speculative_config.num_speculative_tokens_per_batch_size = None
+        speculative_config.adaptive_mtp = False
 
     def _normalize_piecewise_cudagraph_mode(
         self, *, breakable_cudagraph_enabled: bool
@@ -2978,6 +2990,16 @@ class VllmConfig:
         else:
             prefill_sizes = list(shared_sizes)
 
+        if (
+            not legacy_sizes
+            and decode_sizes is None
+            and max_decode_requests is None
+            and self.speculative_config is not None
+            and self.speculative_config.adaptive_mtp
+        ):
+            # Larger batches use plain decode and can reuse the prefill graphs.
+            # Keep the automatic FULL grid within the verification row budget.
+            max_decode_requests = 4
         if decode_sizes is not None:
             decode_sizes = explicit(
                 decode_sizes,
