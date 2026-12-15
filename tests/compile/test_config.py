@@ -750,7 +750,6 @@ def _mock_config_for_cudagraph_sizes(
             num_speculative_tokens_per_batch_size=schedule,
             uses_dynamic_speculative_decoding=lambda: schedule is not None,
             enable_adaptive_verification=False,
-            adaptive_mtp=False,
         )
         if num_speculative_tokens
         else None
