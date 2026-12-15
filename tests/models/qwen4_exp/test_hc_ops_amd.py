@@ -41,9 +41,10 @@ NORM_SIZES = [HIDDEN_SIZE, HYPER_HIDDEN_SIZE]
 
 
 @pytest.mark.parametrize("hidden,rank", [(HIDDEN_SIZE, LORA_RANK), (2048, 256)])
+@pytest.mark.parametrize("num_tokens", [3, 5, 6, 7, 8])
 @torch.inference_mode()
 def test_native_gated_residual_full_graph_replays_eager_result(
-    dist_init, monkeypatch, hidden, rank
+    dist_init, monkeypatch, hidden, rank, num_tokens
 ) -> None:
     from vllm.platforms.rocm import on_gfx906
 
@@ -66,7 +67,7 @@ def test_native_gated_residual_full_graph_replays_eager_result(
     down.normal_(std=width**-0.5)
     down[rank + HC :].zero_()
     up.normal_(std=rank**-0.5)
-    residual = torch.randn(3, width, device="cuda", dtype=torch.float16)
+    residual = torch.randn(num_tokens, width, device="cuda", dtype=torch.float16)
     block = torch.randn_like(residual[:, :hidden].contiguous())
 
     def forward():

@@ -81,7 +81,15 @@ def _hc_decode_mix(
     tokens = residual.shape[0]
     rank = up.shape[1]
     if (
-        1 <= tokens <= 4
+        1 <= tokens <= 8
+        # Long projections with a sub-512 rank spill at high row counts.
+        # Their shared-weight GEMV and tiled up projection are faster there.
+        and (
+            tokens <= 5
+            or residual.shape[1] <= 8192
+            or rank == 512
+            or envs.VLLM_QWEN4EXP_NATIVE_HC_MIX == "1"
+        )
         and (tokens == 1 or residual.shape[1] > 8192 or envs.VLLM_QWEN4EXP_SMALL_M_GEMV)
         and residual.is_contiguous()
         and all(t.data_ptr() % 16 == 0 for t in (residual, norm, down, up))
@@ -476,13 +484,15 @@ class GatedResidual(nn.Module):
         # Inductor's FP16 rounding in the query projection.
         if self.preserve_compiled_graph and torch.compiler.is_compiling():
             return None
+        if self.preserve_compiled_graph and residual.shape[0] > 4:
+            return None
         mode = envs.VLLM_QWEN4EXP_NATIVE_HC_MIX
         if mode == "auto":
-            # Enable only projection layouts validated against the original
-            # decode path. Other aligned layouts can opt in with "1".
-            if (hidden, count, rank) != (2048, 4, 256) and not (
-                self.use_combine and (hidden, count, rank) == (2560, 4, 320)
-            ):
+            # Full wave tiles avoid masked loads. Long projections use the
+            # combined down/injection layout, including the padded tail.
+            if count != 4 or hidden % 256 or rank % 64:
+                return None
+            if hidden > 2048 and not self.use_combine:
                 return None
         elif mode != "1":
             return None

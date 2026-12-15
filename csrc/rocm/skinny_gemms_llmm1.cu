@@ -354,8 +354,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
     torch::Tensor down, torch::Tensor up, double eps, int64_t hc_count) {
   TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == at::kHalf &&
                   residual.dim() == 2 && residual.is_contiguous() &&
-                  residual.size(0) >= 1 && residual.size(0) <= 4,
-              "HC mix requires contiguous FP16 [1..4, branches * hidden]");
+                  residual.size(0) >= 1 && residual.size(0) <= 8,
+              "HC mix requires contiguous FP16 [1..8, branches * hidden]");
   const int64_t tokens = residual.size(0);
   const int64_t width = residual.size(1);
   TORCH_CHECK(
@@ -501,6 +501,18 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
       break;
     case 4:
       project.template operator()<4>();
+      break;
+    case 5:
+      project.template operator()<5>();
+      break;
+    case 6:
+      project.template operator()<6>();
+      break;
+    case 7:
+      project.template operator()<7>();
+      break;
+    case 8:
+      project.template operator()<8>();
       break;
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();

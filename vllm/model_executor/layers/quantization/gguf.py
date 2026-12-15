@@ -1085,8 +1085,11 @@ def _fused_mul_mat_gguf(
             envs.VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV
             and current_platform.is_rocm()
             and x.ndim == 2
-            and x.shape[0] <= 4
-            and qweight.shape in ((2560, 3072), (2048, 4096))
+            and x.shape[0] <= 8
+            and qweight.ndim == 2
+            and 1024 <= qweight.shape[0] <= 8192
+            and 512 <= qweight.shape[1] <= 8192
+            and qweight.shape[1] % 8 == 0
             and x.shape[1] == qweight.shape[1]
             and x.dtype == qweight.dtype == torch.float16
             and x.device == qweight.device
