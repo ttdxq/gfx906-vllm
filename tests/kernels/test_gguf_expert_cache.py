@@ -142,7 +142,8 @@ def test_expert_graph_default_respects_execution_overrides(
 
 @pytest.mark.parametrize("top_k", [2, 10])
 @pytest.mark.parametrize(
-    "num_tokens,experts", [(1, 16), (2, 16), (3, 16), (5, 16), (12, 96)]
+    "num_tokens,experts",
+    [(1, 16), (2, 16), (3, 16), (5, 16), (8, 16), (9, 16), (12, 96)],
 )
 @pytest.mark.parametrize("cache_env", [None, "1"])
 @torch.inference_mode()
@@ -153,7 +154,7 @@ def test_cached_fused_moe_matches_original(
     from vllm.model_executor.layers.quantization import gguf_moe_expert_cache as ec
     from vllm.model_executor.layers.quantization import gguf_moe_staging as gs
 
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     module = torch.nn.Module()
     for name, shape in [("w1", (experts, 512, 256)), ("w2", (experts, 256, 256))]:
         packed = gguf.quantize(
@@ -198,7 +199,8 @@ def test_cached_fused_moe_matches_original(
             expert_cache_decode_tokens=num_tokens,
         )
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert cache.steps == (3 if cache_supported and (num_tokens < 5 or sparse) else 0)
+    use_mmvq = num_tokens < gg._gguf_moe_mmq_min_tokens() or sparse
+    assert cache.steps == (3 if cache_supported and use_mmvq else 0)
 
 
 @pytest.mark.parametrize("interval", [1, 4])
@@ -214,7 +216,7 @@ def test_expert_cache_retains_refreshes_and_rebuilds(
     monkeypatch.setenv(
         "VLLM_GGUF_MOE_REFRESH_POINTERS", str(int(fused_refresh_pointers))
     )
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     layers = []
     for i in range(2):
         layer = torch.nn.Module()
@@ -482,7 +484,7 @@ def test_decode_stages_unique_misses_with_padding(
 @torch.inference_mode()
 def test_expert_cache_adapts_after_long_prefill(monkeypatch):
     monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "256")
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     w1 = torch.zeros((8, 32, 16), dtype=torch.uint8, device=device)
     w2 = torch.ones_like(w1)
     cache = GGUFMoEExpertCache(device, GGUFMoEStaging(device, 2 * 1024))
@@ -501,7 +503,7 @@ def test_expert_cache_adapts_after_long_prefill(monkeypatch):
 def test_expert_cache_tracks_changing_early_decode_routes(monkeypatch, interval):
     """Adapt after the first short decode sample, then back off when stable."""
     monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", str(interval))
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     weights = tuple(
         torch.full((8, 32, 16), value, dtype=torch.uint8, device=device)
         for value in (19, 37)
@@ -548,7 +550,7 @@ def test_prefill_reuses_uncovered_residents_and_refills_overwritten_slots(
     compact, w1_rows, w2_rows, cols
 ):
     """Staging keeps safe HBM sources across chunks and refills only lost slots."""
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     layers = []
     for index in range(2):
         layer = torch.nn.Module()
@@ -625,7 +627,7 @@ def test_prefill_reuses_uncovered_residents_and_refills_overwritten_slots(
 
 @pytest.mark.parametrize("host_index", [0, 1])
 def test_only_host_projection_uses_expert_pool(host_index):
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     weights = tuple(
         torch.arange(64, dtype=torch.uint8, device=device).reshape(4, 4, 4)
         for _ in range(2)
@@ -668,7 +670,7 @@ def test_expert_cache_refresh_reuses_plan_across_packed_sizes():
         _plan_cache_update,
     )
 
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     selected = torch.arange(2, device=device, dtype=torch.int64)
     resident = torch.ones(2, device=device, dtype=torch.bool)
     slot_experts = torch.empty(2, device=device, dtype=torch.int32)
@@ -700,7 +702,7 @@ def test_expert_cache_refresh_reuses_plan_across_packed_sizes():
 @torch.inference_mode()
 def test_expert_cache_spreads_refresh_and_invalidates_pending_pointers():
     """Read weights through host pointers until each layer's refresh completes."""
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     layers = [
         tuple(
             torch.full((2, 1024, 32768), value, dtype=torch.uint8, device=device)
@@ -769,7 +771,7 @@ def test_expert_cache_allocates_bytes_to_hot_layers(
     monkeypatch, interval, expected_slots
 ):
     monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", str(interval))
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     weights = [
         tuple(
             torch.zeros((8, 32, n), dtype=torch.uint8, device=device) for _ in range(2)
@@ -830,7 +832,7 @@ def test_expert_cache_growth_accounts_for_old_and_new_storage(
 
 @torch.inference_mode()
 def test_expert_cache_growth_respects_spare_bytes_and_rebuilds():
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     free_bytes = 512 << 20
     weights = tuple(
         torch.full((8, 1024, 8192), value, dtype=torch.uint8, device=device)
@@ -873,7 +875,7 @@ def test_expert_cache_refresh_copies_only_incoming_experts(monkeypatch, slots):
     """Mixed packed weights keep exact outputs as hot experts change slots."""
     monkeypatch.setenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "1")
     torch.manual_seed(4)
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     layer = torch.nn.Module()
     quant_types = (gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.Q5_0)
     for name, quant in zip(("w1", "w2"), quant_types):
