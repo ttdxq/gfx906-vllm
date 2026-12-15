@@ -120,6 +120,7 @@ def test_adaptive_mtp_keeps_partially_useful_single_token_drafts():
         recovered.observe(1, 0)
     assert recovered.choose(1) == 1
 
+
 @pytest.mark.parametrize("explicit_sizes", [None, [1, 2, 8]])
 def test_adaptive_mtp_graphs_cover_shorter_depths_and_respect_overrides(explicit_sizes):
     from vllm.config import CompilationConfig, CUDAGraphMode

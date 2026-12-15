@@ -696,7 +696,7 @@ def test_measured_sizing_reserves_decode_miss_staging_for_torch(monkeypatch):
     gib = 1 << 30
     free_memory = 6 * gib
     pool_budgets = []
-    limits = []
+    limits: list[int] = []
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=0,
         torch_reserve_growth_bytes=0,
