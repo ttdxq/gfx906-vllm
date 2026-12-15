@@ -595,7 +595,11 @@ class GGUFMoEExpertCache:
             or entry.slots == experts
         ):
             return entry.pointers
-        slots = min(experts, routes, _DECODE_MISS_MAX_ROUTES)
+        slots = min(
+            max(0, experts - entry.slots), routes, _DECODE_MISS_MAX_ROUTES
+        )
+        if slots == 0:
+            return entry.pointers
         strides = tuple(
             w.stride(0) * w.element_size() if host else 0
             for w, host in zip(entry.weights, entry.offloaded, strict=True)
@@ -672,7 +676,9 @@ class GGUFMoEExpertCache:
             experts = entry.resident.numel()
             if experts > _DECODE_MISS_MAX_EXPERTS or entry.slots == experts:
                 continue
-            slots = min(experts, _DECODE_MISS_MAX_ROUTES)
+            slots = min(
+                max(0, experts - entry.slots), _DECODE_MISS_MAX_ROUTES
+            )
             if slots == 0:
                 continue
             required_misses = max(required_misses, slots * 4)

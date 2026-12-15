@@ -449,6 +449,17 @@ def test_decode_staging_workspace_is_reserved_per_offloaded_projection():
     cache.decode_miss_count = torch.empty(1, dtype=torch.int32)
     assert cache.decode_staging_workspace_bytes() == 0
 
+    # A nearly full pool only needs scratch for the few experts that can still
+    # miss. Reserving the full route limit here would unnecessarily reduce KV
+    # capacity on long-lived decode sessions.
+    cache.entries[(1, 2)].slots = 78
+    cache.entries[(1, 2)].resident[:78] = True
+    cache.decode_scratch = [None, None]
+    cache.decode_pointers = [None, None]
+    cache.decode_misses = None
+    cache.decode_miss_count = None
+    assert cache.decode_staging_workspace_bytes() == 2 * 64 + 80 * 8 + 8 + 4
+
 
 @pytest.mark.parametrize("offloaded", [(True, True), (True, False), (False, True)])
 @pytest.mark.parametrize("fused_refresh_pointers", [False, True])
