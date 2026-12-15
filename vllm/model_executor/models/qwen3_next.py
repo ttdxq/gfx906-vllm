@@ -107,8 +107,9 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.attention.backend import AttentionMetadata, AttentionType
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
 from .interfaces import (
     EagleModelMixin,
@@ -380,10 +381,12 @@ class Qwen3NextSparseMoeBlock(nn.Module):
 
 class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
     @property
-    def mamba_type(self) -> str:
-        return "gdn_attention"
+    def mamba_type(self) -> MambaAttentionBackendEnum:
+        return MambaAttentionBackendEnum.GDN_ATTN
 
     def get_state_dtype(self) -> tuple[torch.dtype, torch.dtype]:
+        assert self.model_config is not None
+        assert self.cache_config is not None
         return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
             self.model_config.dtype, self.cache_config.mamba_cache_dtype
         )
@@ -916,14 +919,14 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
         Core attention computation (called by custom op).
         """
         forward_context = get_forward_context()
-        attn_metadata: AttentionMetadata = forward_context.attn_metadata
+        forward_attn_metadata = forward_context.attn_metadata
 
-        if attn_metadata is None:
+        if forward_attn_metadata is None:
             self._warmup_prefill_kernels(mixed_qkv)
             return
 
-        assert isinstance(attn_metadata, dict)
-        attn_metadata = attn_metadata[self.prefix]
+        assert isinstance(forward_attn_metadata, dict)
+        attn_metadata = forward_attn_metadata[self.prefix]
         assert isinstance(attn_metadata, GDNAttentionMetadata)
         capability = current_platform.get_device_capability()
         if (
@@ -988,6 +991,9 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
 
         # 1.1: Process the multi-query part
         if spec_sequence_masks is not None:
+            assert mixed_qkv_spec is not None
+            assert spec_query_start_loc is not None
+            assert spec_state_indices_tensor is not None
             mixed_qkv_spec = causal_conv1d_update(
                 mixed_qkv_spec,
                 conv_state,
@@ -1005,6 +1011,10 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
 
         # 1.2: Process the remaining part
         if attn_metadata.num_prefills > 0:
+            assert mixed_qkv_non_spec is not None
+            assert has_initial_state is not None
+            assert non_spec_query_start_loc is not None
+            assert non_spec_state_indices_tensor is not None
             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
             # - "cache_indices" updates the conv_state cache in positions
             #   pointed to by "state_indices_tensor"
@@ -1020,6 +1030,8 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 metadata=attn_metadata,
             ).transpose(0, 1)
         elif attn_metadata.num_decodes > 0:
+            assert mixed_qkv_non_spec is not None
+            assert non_spec_state_indices_tensor is not None
             mixed_qkv_non_spec = causal_conv1d_update(
                 mixed_qkv_non_spec,
                 conv_state,
@@ -1076,6 +1088,8 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
 
         # 2.1: Process the multi-query part
         if spec_sequence_masks is not None:
+            assert spec_query_start_loc is not None
+            assert spec_state_indices_tensor is not None
             use_gfx906_sigmoid_spec_update = (
                 getattr(self, "split_projections", False)
                 and current_platform.is_rocm()
@@ -1142,6 +1156,7 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
 
         # 2.2: Process the remaining part
         if attn_metadata.num_prefills > 0:
+            assert has_initial_state is not None
             cache_uses_kv_layout = getattr(
                 self, "use_transposed_state_for_packed_decode", False
             )
@@ -1248,6 +1263,9 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 target_uses_kv_layout=cache_uses_kv_layout,
             ).to(ssm_state.dtype)
         elif attn_metadata.num_decodes > 0:
+            assert mixed_qkv_non_spec is not None
+            assert non_spec_state_indices_tensor is not None
+            assert non_spec_query_start_loc is not None
             if (
                 getattr(self, "prefix", "")
                 == "language_model.model.layers.0.linear_attn"
