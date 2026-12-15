@@ -712,7 +712,28 @@ class RoutedExperts(PluggableLayer):
         # GGUF uses expert 0 as a name for the whole expert stack, including
         # on ranks which do not own expert 0.
         if getattr(param, "is_gguf_weight_type", False):
-            param.weight_type = loaded_weight.item()
+            weight_type = loaded_weight.item()
+            if shard_id in ("w1", "w3"):
+                shard_types = getattr(param, "_gguf_shard_weight_types", None)
+                if shard_types is None:
+                    shard_types = {}
+                    param._gguf_shard_weight_types = shard_types
+                previous = shard_types.get(shard_id)
+                if previous is not None and previous != weight_type:
+                    raise ValueError(
+                        f"Conflicting GGUF {shard_id} encodings for "
+                        f"{self.layer_name}: {previous} and {weight_type}"
+                    )
+                shard_types[shard_id] = weight_type
+                other = shard_types.get("w3" if shard_id == "w1" else "w1")
+                if other is not None and other != weight_type:
+                    raise ValueError(
+                        "GGUF fused gate/up expert weights require one "
+                        f"quantization type in {self.layer_name}, got "
+                        f"w1={shard_types.get('w1')} and "
+                        f"w3={shard_types.get('w3')}"
+                    )
+            param.weight_type = weight_type
             param.data.copy_(loaded_weight)
             return True if return_success else None
         if getattr(param, "is_gguf_weight", False):

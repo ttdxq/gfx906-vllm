@@ -75,6 +75,26 @@ def test_single_projection_expert_mapping():
     assert {shard for _, _, _, shard in mapping} == {"w1", "w2"}
 
 
+def test_gguf_expert_rejects_mixed_gate_up_encoding(default_vllm_config):
+    layer = _gguf_experts(0, 1, 512)
+    weight_type = layer.w13_qweight_type
+    layer.weight_loader(
+        weight_type,
+        torch.tensor(gguf.GGMLQuantizationType.Q8_0),
+        "w13_qweight_type",
+        "w1",
+        0,
+    )
+    with pytest.raises(ValueError, match="fused gate/up expert weights"):
+        layer.weight_loader(
+            weight_type,
+            torch.tensor(gguf.GGMLQuantizationType.Q4_0),
+            "w13_qweight_type",
+            "w3",
+            0,
+        )
+
+
 def _gguf_experts(rank, size, width, ep=False):
     parallel = FusedMoEParallelConfig.make_no_parallel()
     if ep:
