@@ -80,6 +80,22 @@ def test_adaptive_mtp_clamps_reduces_retries_and_recovers():
     assert policy.choose(2) == 2
 
 
+def test_adaptive_mtp_counts_partially_accepted_tokens():
+    from vllm.v1.spec_decode.dynamic.utils import AdaptiveMTP
+
+    policy = AdaptiveMTP(2)
+    # One of two draft tokens is useful on every step. The previous
+    # all-or-nothing counter treated this as 32 failures and reduced depth.
+    for _ in range(32):
+        policy.observe(2, 1)
+    assert policy.choose(2) == 2
+
+    # A window with no useful draft tokens still disables depth 2.
+    for _ in range(32):
+        policy.observe(2, 0)
+    assert policy.choose(2) == 1
+
+
 @pytest.mark.parametrize("explicit_sizes", [None, [1, 2, 8]])
 def test_adaptive_mtp_graphs_cover_shorter_depths_and_respect_overrides(explicit_sizes):
     from vllm.config import CompilationConfig, CUDAGraphMode

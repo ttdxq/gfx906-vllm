@@ -5,13 +5,19 @@ DynamicSDSchedule = list[tuple[int, int, int]]
 
 
 class AdaptiveMTP:
-    """Track the acceptance of the last draft position at the current depth."""
+    """Adapt draft depth from the useful tokens produced at that depth.
+
+    A partially accepted draft still saves target-model work. Tracking only
+    fully accepted drafts makes those steps look like failures and can disable
+    speculation for workloads whose second position is less predictable.
+    """
 
     def __init__(self, maximum: int):
         self.maximum = maximum
         self.depth = maximum
         self.samples = 0
-        self.accepted = 0
+        self.drafted_tokens = 0
+        self.accepted_tokens = 0
         self.cooldown = 0
 
     def choose(self, limit: int) -> int:
@@ -26,18 +32,26 @@ class AdaptiveMTP:
         # Ignore stale depths from pipelined steps and batch-limited drafts.
         if drafted != self.depth or self.cooldown:
             return
+        if drafted <= 0 or accepted < 0:
+            return
         self.samples += 1
-        self.accepted += int(accepted >= drafted)
+        self.drafted_tokens += drafted
+        self.accepted_tokens += min(accepted, drafted)
         if self.samples < 32:
             return
-        if self.accepted <= 8:
+        # The lower threshold avoids paying speculative overhead when fewer
+        # than one quarter of the proposed tokens are useful. The upper
+        # threshold has hysteresis so a noisy window does not oscillate depth.
+        low_acceptance = self.accepted_tokens * 4 <= self.drafted_tokens
+        high_acceptance = self.accepted_tokens * 3 >= self.drafted_tokens * 2
+        if low_acceptance:
             if self.depth == 1:
                 self.cooldown = 64
             else:
                 self.depth -= 1
-        elif self.accepted >= 24:
+        elif high_acceptance:
             self.depth = min(self.depth + 1, self.maximum)
-        self.samples = self.accepted = 0
+        self.samples = self.drafted_tokens = self.accepted_tokens = 0
 
 
 def validate_and_normalize_dynamic_sd_schedule(
