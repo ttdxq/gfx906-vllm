@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import gguf
 import pytest
 import torch
@@ -417,6 +419,35 @@ def test_padding_routes_survive_compact_staging_without_counting_as_experts():
         torch.testing.assert_close(remapped >= 0, routes >= 0)
         valid = routes >= 0
         torch.testing.assert_close(staged[remapped[valid]], w1[routes[valid]])
+
+
+def test_decode_staging_workspace_is_reserved_per_offloaded_projection():
+    cache = GGUFMoEExpertCache.__new__(GGUFMoEExpertCache)
+    cache.decode_staging_enabled = True
+    cache.entries = {
+        (1, 2): SimpleNamespace(
+            resident=torch.empty(80, dtype=torch.bool),
+            slots=8,
+            weights=(
+                torch.empty((80, 4, 8), dtype=torch.float16),
+                torch.empty((80, 8, 4), dtype=torch.float16),
+            ),
+            offloaded=(True, False),
+        )
+    }
+    cache.decode_scratch = [None, None]
+    cache.decode_pointers = [None, None]
+    cache.decode_misses = None
+    cache.decode_miss_count = None
+
+    # 64 packed rows, 80 expert pointers, route IDs, and the miss count.
+    assert cache.decode_staging_workspace_bytes() == 64 * 64 + 80 * 8 + 64 * 4 + 4
+
+    cache.decode_scratch[0] = torch.empty(64 * 64, dtype=torch.uint8)
+    cache.decode_pointers[0] = torch.empty(80, dtype=torch.int64)
+    cache.decode_misses = torch.empty(64, dtype=torch.int32)
+    cache.decode_miss_count = torch.empty(1, dtype=torch.int32)
+    assert cache.decode_staging_workspace_bytes() == 0
 
 
 @pytest.mark.parametrize("offloaded", [(True, True), (True, False), (False, True)])

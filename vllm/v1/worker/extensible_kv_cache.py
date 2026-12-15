@@ -689,6 +689,7 @@ def measure_kv_cache_blocks(
     expert_cache: "GGUFMoEExpertCache | None" = None,
     reserve_kv_blocks: Callable[[int], int] | None = None,
     agree_kv_blocks: Callable[[int], int] | None = None,
+    agree_expert_cache_bytes: Callable[[int], int] | None = None,
     probe_only: bool = False,
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
@@ -772,20 +773,34 @@ def measure_kv_cache_blocks(
             )
     mm_reserve = available - kv_cache_bytes
     num_blocks = kv_cache.blocks_within(kv_cache_bytes)
+    decode_staging_reserve = (
+        expert_cache.decode_staging_workspace_bytes() if expert_cache is not None else 0
+    )
     if reserve_kv_blocks is not None:
         common_capacity = (
             agree_kv_blocks(num_blocks) if agree_kv_blocks is not None else num_blocks
         )
         reserved_kv_blocks = reserve_kv_blocks(common_capacity)
+        required_bytes = max(
+            kv_cache.physical_bytes_for(reserved_kv_blocks), kv_cache.physical_bytes
+        )
+        cache_budget = max(0, kv_cache_bytes - required_bytes - decode_staging_reserve)
+        if agree_expert_cache_bytes is not None:
+            # PP ranks without host-backed experts still participate in the
+            # agreement. Their available budget bounds the common target, while
+            # they skip the allocation below.
+            cache_budget = agree_expert_cache_bytes(cache_budget)
         if expert_cache is not None:
-            required_bytes = max(
-                kv_cache.physical_bytes_for(reserved_kv_blocks), kv_cache.physical_bytes
-            )
             cache_bytes = expert_cache.reserve_extra_memory(
-                max(0, kv_cache_bytes - required_bytes), free_bytes=free_memory
+                cache_budget, free_bytes=free_memory
+            )
+            num_blocks = max(
+                reserved_kv_blocks,
+                kv_cache.blocks_within(
+                    max(0, kv_cache_bytes - cache_bytes - decode_staging_reserve)
+                ),
             )
             if cache_bytes:
-                num_blocks = kv_cache.blocks_within(kv_cache_bytes - cache_bytes)
                 torch.accelerator.empty_cache()
                 free_memory = current_platform.free_device_memory(device)
     if agree_kv_blocks is not None:
@@ -801,7 +816,7 @@ def measure_kv_cache_blocks(
         )
     # Honor both the configured budget and the physical space left after KV.
     allocator_budget = min(
-        free_memory - non_torch_reserve,
+        free_memory - non_torch_reserve - decode_staging_reserve,
         requested_memory - (init_free_memory - free_memory),
     )
     kv_growth = kv_cache.physical_bytes_for(num_blocks) - kv_cache.physical_bytes
@@ -812,7 +827,8 @@ def measure_kv_cache_blocks(
     logger.info(
         "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "
         "%s GiB kept for transient activations (%s GiB allocated at peak, "
-        "%s GiB of torch reservation growth), %s GiB device headroom; "
+        "%s GiB of torch reservation growth), %s GiB reserved for decode "
+        "miss staging, %s GiB device headroom; "
         "%d KV cache blocks (%s GiB) "
         "fit within the requested %s GiB. Torch may reserve up to %s GiB "
         "(%s GiB of device headroom reserved outside torch).",
@@ -821,6 +837,7 @@ def measure_kv_cache_blocks(
         format_gib(max(transient_peak, kv_cache.torch_reserve_growth_bytes)),
         format_gib(transient_peak),
         format_gib(kv_cache.torch_reserve_growth_bytes),
+        format_gib(decode_staging_reserve),
         format_gib(device_margin),
         num_blocks,
         format_gib(num_blocks * kv_cache.bytes_per_block),

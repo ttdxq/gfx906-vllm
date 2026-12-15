@@ -32,6 +32,8 @@ from vllm.triton_utils import tl, triton
 logger = init_logger(__name__)
 
 _REFRESH_BYTES_PER_STEP = 128 << 20
+_DECODE_MISS_MAX_ROUTES = 64
+_DECODE_MISS_MAX_EXPERTS = 2048
 
 
 def _cache_growth_target(
@@ -371,6 +373,7 @@ class GGUFMoEExpertCache:
         self.decode_pointers: list[torch.Tensor | None] = [None, None]
         self.decode_misses: torch.Tensor | None = None
         self.decode_miss_count: torch.Tensor | None = None
+        self.decode_staging_enabled = False
         self.refresh_interval = max(
             1, int(os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "256"))
         )
@@ -586,9 +589,13 @@ class GGUFMoEExpertCache:
         """Copy each routed host expert once without changing residency."""
         experts = entry.resident.numel()
         routes = topk_ids.numel()
-        if routes > 64 or experts > 2048 or entry.slots == experts:
+        if (
+            routes > _DECODE_MISS_MAX_ROUTES
+            or experts > _DECODE_MISS_MAX_EXPERTS
+            or entry.slots == experts
+        ):
             return entry.pointers
-        slots = min(experts, routes)
+        slots = min(experts, routes, _DECODE_MISS_MAX_ROUTES)
         strides = tuple(
             w.stride(0) * w.element_size() if host else 0
             for w, host in zip(entry.weights, entry.offloaded, strict=True)
@@ -652,6 +659,62 @@ class GGUFMoEExpertCache:
             assert pointers is not None
             staged[i] = pointers[:experts]
         return staged[0], staged[1]
+
+    def decode_staging_workspace_bytes(self) -> int:
+        """Return unallocated scratch needed by the enabled miss-staging path."""
+        if not self.decode_staging_enabled:
+            return 0
+
+        required_scratch = [0, 0]
+        required_pointers = [0, 0]
+        required_misses = 0
+        for entry in self.entries.values():
+            experts = entry.resident.numel()
+            if experts > _DECODE_MISS_MAX_EXPERTS or entry.slots == experts:
+                continue
+            slots = min(experts, _DECODE_MISS_MAX_ROUTES)
+            if slots == 0:
+                continue
+            required_misses = max(required_misses, slots * 4)
+            for index, (weight, offloaded) in enumerate(
+                zip(entry.weights, entry.offloaded, strict=True)
+            ):
+                if not offloaded:
+                    continue
+                expert_bytes = weight.stride(0) * weight.element_size()
+                required_scratch[index] = max(
+                    required_scratch[index], slots * expert_bytes
+                )
+                required_pointers[index] = max(required_pointers[index], experts * 8)
+
+        missing = 0
+        for index, (required, scratch, pointers) in enumerate(
+            zip(
+                required_scratch,
+                self.decode_scratch,
+                self.decode_pointers,
+                strict=True,
+            )
+        ):
+            allocated_scratch = scratch.numel() if scratch is not None else 0
+            allocated_pointers = (
+                pointers.numel() * pointers.element_size()
+                if pointers is not None
+                else 0
+            )
+            missing += max(0, required - allocated_scratch)
+            missing += max(0, required_pointers[index] - allocated_pointers)
+        if self.decode_misses is not None:
+            missing += max(
+                0,
+                required_misses
+                - self.decode_misses.numel() * self.decode_misses.element_size(),
+            )
+        else:
+            missing += required_misses
+        if self.decode_miss_count is None:
+            missing += 4
+        return missing
 
     def prepare_staging(
         self, scratch_bytes: int
@@ -1031,10 +1094,14 @@ class GGUFMoEExpertCache:
 _CACHES: dict[torch.device, GGUFMoEExpertCache] = {}
 
 
-def get_gguf_expert_cache(device: torch.device) -> GGUFMoEExpertCache:
+def get_gguf_expert_cache(
+    device: torch.device, *, decode_staging: bool = False
+) -> GGUFMoEExpertCache:
     if device not in _CACHES:
         if device not in _STAGING:
             size = max(0, int(os.getenv("VLLM_GGUF_MOE_PREFILL_STAGING_MB", "512")))
             _STAGING[device] = GGUFMoEStaging(device, size * 1024**2)
         _CACHES[device] = GGUFMoEExpertCache(device, _STAGING[device])
-    return _CACHES[device]
+    cache = _CACHES[device]
+    cache.decode_staging_enabled |= decode_staging
+    return cache

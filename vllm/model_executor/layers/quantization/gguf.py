@@ -2156,7 +2156,9 @@ def _fused_moe_gguf(
                         or _gguf_moe_use_mmq(qweight_type2, num_tokens)
                     )
                 ):
-                    expert_cache = get_gguf_expert_cache(x.device)
+                    expert_cache = get_gguf_expert_cache(
+                        x.device, decode_staging=expert_cache_auto_staging
+                    )
                     entry = expert_cache.observe(
                         w1,
                         w2,

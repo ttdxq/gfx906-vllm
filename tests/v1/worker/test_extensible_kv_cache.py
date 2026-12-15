@@ -668,7 +668,10 @@ def test_measured_sizing_caps_torch_memory(
         expert_cache=(
             None
             if expert_growth is None
-            else SimpleNamespace(reserve_extra_memory=reserve_extra_memory)
+            else SimpleNamespace(
+                reserve_extra_memory=reserve_extra_memory,
+                decode_staging_workspace_bytes=lambda: 0,
+            )
         ),
         reserve_kv_blocks=lambda capacity: min(capacity, kv_reservation),
         agree_kv_blocks=lambda capacity: min(capacity, peer_capacity),
@@ -687,6 +690,95 @@ def test_measured_sizing_caps_torch_memory(
     physical_limit = (8 - committed) * gib - non_torch_reserve
     configured_limit = (requested_gib - 2 - committed) * gib
     assert limits == [min(physical_limit, configured_limit)]
+
+
+def test_measured_sizing_reserves_decode_miss_staging(monkeypatch):
+    gib = 1 << 30
+    free_memory = 6 * gib
+    pool_budgets = []
+    agreed_budgets = []
+    limits = []
+    kv_cache = SimpleNamespace(
+        reserved_headroom_bytes=0,
+        torch_reserve_growth_bytes=0,
+        physical_bytes=gib,
+        bytes_per_block=gib,
+        capacity_blocks=5,
+        blocks_within=lambda size: size // gib,
+        physical_bytes_for=lambda blocks: blocks * gib,
+        set_torch_memory_limit=limits.append,
+    )
+
+    def reserve_extra_memory(budget, *, free_bytes):
+        nonlocal free_memory
+        pool_budgets.append(budget)
+        assert free_bytes == free_memory
+        reserved = min(budget, gib)
+        free_memory -= reserved
+        return reserved
+
+    def agree_expert_cache_bytes(budget):
+        agreed_budgets.append(budget)
+        return budget // 2
+
+    monkeypatch.setattr(extensible_kv_cache, "KV_CACHE_MARGIN_FLOOR_BYTES", 0)
+    monkeypatch.setattr(extensible_kv_cache, "KV_CACHE_MEASURED_MARGIN_FRACTION", 0)
+    monkeypatch.setattr(extensible_kv_cache, "KV_CACHE_MARGIN_FRACTION", 0)
+    monkeypatch.setattr(
+        extensible_kv_cache, "_kv_cache_margin_floor", lambda *args, **kwargs: 0
+    )
+    monkeypatch.setattr(
+        extensible_kv_cache.current_platform,
+        "free_device_memory",
+        lambda _: free_memory,
+    )
+    monkeypatch.setattr(
+        extensible_kv_cache.torch.accelerator, "synchronize", lambda: None
+    )
+    monkeypatch.setattr(
+        extensible_kv_cache.torch.accelerator, "empty_cache", lambda: None
+    )
+    monkeypatch.setattr(
+        extensible_kv_cache.torch.accelerator,
+        "memory_reserved",
+        lambda *_: 2 * gib,
+    )
+    monkeypatch.setattr(
+        extensible_kv_cache, "measure_kv_cache_bytes", lambda **_: 5 * gib
+    )
+    monkeypatch.setattr(
+        extensible_kv_cache,
+        "reserve_mm_ipc_gpu_memory",
+        lambda available, *args: available,
+    )
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(auto_prefill_chunk_size=True),
+        model_config=SimpleNamespace(multimodal_config=None),
+        parallel_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(gpu_memory_utilization=None),
+        kv_transfer_config=None,
+    )
+    expert_cache = SimpleNamespace(
+        decode_staging_workspace_bytes=lambda: gib,
+        reserve_extra_memory=reserve_extra_memory,
+    )
+
+    num_blocks = extensible_kv_cache.measure_kv_cache_blocks(
+        kv_cache,
+        config,
+        torch.device("cpu"),
+        init_free_memory=10 * gib,
+        requested_memory=10 * gib,
+        expert_cache=expert_cache,
+        reserve_kv_blocks=lambda capacity: min(capacity, 3),
+        agree_kv_blocks=lambda capacity: capacity,
+        agree_expert_cache_bytes=agree_expert_cache_bytes,
+    )
+
+    assert agreed_budgets == [gib]
+    assert pool_budgets == [gib // 2]
+    assert num_blocks == 3
+    assert limits == [9 * gib // 2]
 
 
 @pytest.mark.parametrize(
