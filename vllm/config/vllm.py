@@ -876,7 +876,7 @@ class VllmConfig:
             return {decode_query_len: max_num_seqs}
         from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
-        if speculative_config.adaptive_mtp:
+        if getattr(speculative_config, "adaptive_mtp", False):
             # An acceptance-driven reduction can use any shorter verify width.
             return {
                 k + num_new_sampled_tokens: min(max_num_seqs, 4 // (k + 1))
@@ -914,7 +914,7 @@ class VllmConfig:
         ):
             return []
         # Only single-request batches can draft a second token with adaptive MTP.
-        if speculative_config.adaptive_mtp:
+        if getattr(speculative_config, "adaptive_mtp", False):
             return [1]
         max_requests = self.scheduler_config.max_num_seqs
         return validate_cudagraph_capture_grid(
@@ -2995,7 +2995,7 @@ class VllmConfig:
             and decode_sizes is None
             and max_decode_requests is None
             and self.speculative_config is not None
-            and self.speculative_config.adaptive_mtp
+            and getattr(self.speculative_config, "adaptive_mtp", False)
         ):
             # Larger batches use plain decode and can reuse the prefill graphs.
             # Keep the automatic FULL grid within the verification row budget.
