@@ -66,14 +66,13 @@ def test_adaptive_mtp_clamps_reduces_retries_and_recovers():
     assert policy.choose(1) == 1
     for _ in range(32):
         policy.observe(1, 0)
-    assert policy.choose(2) == 2
-    for depth in (2, 1):
-        assert policy.choose(2) == depth
-        for _ in range(32):
-            policy.observe(depth, 0)
+    assert policy.choose(2) == 0
     assert policy.choose(0) == 0
-    for _ in range(64):
+    for _ in range(63):
         assert policy.choose(2) == 0
+    assert policy.choose(2) == 1
+    for _ in range(32):
+        policy.observe(1, 1)
     assert policy.choose(2) == 1
     for _ in range(32):
         policy.observe(1, 1)
@@ -84,17 +83,42 @@ def test_adaptive_mtp_counts_partially_accepted_tokens():
     from vllm.v1.spec_decode.dynamic.utils import AdaptiveMTP
 
     policy = AdaptiveMTP(2)
-    # One of two draft tokens is useful on every step. The previous
-    # all-or-nothing counter treated this as 32 failures and reduced depth.
+    assert policy.choose(2) == 1
     for _ in range(32):
-        policy.observe(2, 1)
+        policy.observe(1, 1)
+    assert policy.choose(2) == 1
+    for _ in range(32):
+        policy.observe(1, 1)
     assert policy.choose(2) == 2
 
-    # A window with no useful draft tokens still disables depth 2.
+    # One of two draft tokens is useful on every step. This is below the
+    # deeper-draft retention threshold, so the controller backs off to one.
     for _ in range(32):
-        policy.observe(2, 0)
+        policy.observe(2, 1)
     assert policy.choose(2) == 1
 
+    # A window with no useful draft tokens disables the remaining depth.
+    for _ in range(32):
+        policy.observe(1, 0)
+    assert policy.choose(2) == 0
+
+
+def test_adaptive_mtp_keeps_partially_useful_single_token_drafts():
+    from vllm.v1.spec_decode.dynamic.utils import AdaptiveMTP
+
+    policy = AdaptiveMTP(1)
+    for _ in range(20):
+        policy.observe(1, 1)
+    for _ in range(12):
+        policy.observe(1, 0)
+    assert policy.choose(1) == 1
+
+    recovered = AdaptiveMTP(1)
+    for _ in range(26):
+        recovered.observe(1, 1)
+    for _ in range(6):
+        recovered.observe(1, 0)
+    assert recovered.choose(1) == 1
 
 @pytest.mark.parametrize("explicit_sizes", [None, [1, 2, 8]])
 def test_adaptive_mtp_graphs_cover_shorter_depths_and_respect_overrides(explicit_sizes):
