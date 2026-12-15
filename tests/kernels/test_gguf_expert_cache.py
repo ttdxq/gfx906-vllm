@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
-
 import gguf
 import pytest
 import torch
@@ -421,24 +419,32 @@ def test_padding_routes_survive_compact_staging_without_counting_as_experts():
         torch.testing.assert_close(staged[remapped[valid]], w1[routes[valid]])
 
 
+def test_decode_staging_widths(monkeypatch):
+    from vllm.model_executor.layers.quantization.gguf import _decode_staging_widths
+
+    flag = "VLLM_GGUF_MOE_DECODE_STAGING"
+    monkeypatch.delenv(flag, raising=False)
+    assert _decode_staging_widths(True, 4) == (3,)
+    assert _decode_staging_widths(False, 4) == ()
+    monkeypatch.setenv(flag, "0")
+    assert _decode_staging_widths(True, 4) == ()
+    monkeypatch.setenv(flag, "1")
+    assert _decode_staging_widths(False, 3) == (2, 3)
+    assert _decode_staging_widths(True, 8) == (2, 3, 4)
+
+
 def test_decode_staging_workspace_is_reserved_per_offloaded_projection():
-    cache = GGUFMoEExpertCache.__new__(GGUFMoEExpertCache)
-    cache.decode_staging_enabled = True
-    cache.entries = {
-        (1, 2): SimpleNamespace(
-            resident=torch.empty(80, dtype=torch.bool),
-            slots=8,
-            weights=(
-                torch.empty((80, 4, 8), dtype=torch.float16),
-                torch.empty((80, 8, 4), dtype=torch.float16),
-            ),
-            offloaded=(True, False),
-        )
-    }
-    cache.decode_scratch = [None, None]
-    cache.decode_pointers = [None, None]
-    cache.decode_misses = None
-    cache.decode_miss_count = None
+    device = torch.device("cpu")
+    cache = GGUFMoEExpertCache(device, GGUFMoEStaging(device, 1 << 20))
+    entry = cache._get_entry(
+        torch.empty((80, 4, 8), dtype=torch.float16),
+        torch.empty((80, 8, 4), dtype=torch.float16),
+        (True, False),
+    )
+    entry.slots = 8
+    entry.routes_per_token = 16
+    assert cache.decode_staging_workspace_bytes() == 0
+    cache.decode_staging_widths.update((2, 3, 4))
 
     # 64 packed rows, 80 expert pointers, route IDs, and the miss count.
     assert cache.decode_staging_workspace_bytes() == 64 * 64 + 80 * 8 + 64 * 4 + 4
@@ -449,24 +455,34 @@ def test_decode_staging_workspace_is_reserved_per_offloaded_projection():
     cache.decode_miss_count = torch.empty(1, dtype=torch.int32)
     assert cache.decode_staging_workspace_bytes() == 0
 
-    # A nearly full pool only needs scratch for the few experts that can still
-    # miss. Reserving the full route limit here would unnecessarily reduce KV
-    # capacity on long-lived decode sessions.
-    cache.entries[(1, 2)].slots = 78
-    cache.entries[(1, 2)].resident[:78] = True
+    # Scratch must cover every unique route even if a prefill refresh has
+    # invalidated more residents than the still allocated slots suggest.
+    entry.slots = 78
+    entry.resident[:78] = True
     cache.decode_scratch = [None, None]
     cache.decode_pointers = [None, None]
     cache.decode_misses = None
     cache.decode_miss_count = None
-    assert cache.decode_staging_workspace_bytes() == 2 * 64 + 80 * 8 + 8 + 4
+    assert cache.decode_staging_workspace_bytes() == 64 * 64 + 80 * 8 + 64 * 4 + 4
+    cache.graph_decode_widths.add(4)
+    assert cache.decode_staging_workspace_bytes() == 48 * 64 + 80 * 8 + 48 * 4 + 4
+    entry.routes_per_token = 24
+    assert cache.decode_staging_workspace_bytes() == 48 * 64 + 80 * 8 + 48 * 4 + 4
+    cache.graph_decode_widths.add(2)
+    assert cache.decode_staging_workspace_bytes() == 0
+    cache.graph_decode_widths.clear()
+    entry.slots = 80
+    assert cache.decode_staging_workspace_bytes() == 0
 
 
 @pytest.mark.parametrize("offloaded", [(True, True), (True, False), (False, True)])
 @pytest.mark.parametrize("fused_refresh_pointers", [False, True])
-@pytest.mark.parametrize("pool_slots", [6, 7])
+@pytest.mark.parametrize(
+    ("pool_slots", "invalidate_residents"), [(6, False), (7, False), (18, True)]
+)
 @torch.inference_mode()
 def test_decode_stages_unique_misses_with_padding(
-    monkeypatch, offloaded, fused_refresh_pointers, pool_slots
+    monkeypatch, offloaded, fused_refresh_pointers, pool_slots, invalidate_residents
 ):
     from vllm.platforms.rocm import on_gfx906
 
@@ -510,16 +526,21 @@ def test_decode_stages_unique_misses_with_padding(
     routing_weights = torch.full(ids.shape, 1 / 3, device=device)
     args = (x, layer.w1, layer.w2, ids, routing_weights, *map(int, quant_types))
     expected = torch.ops._C.ggml_moe_decode_silu(*args, *entry.pointers).clone()
+    if invalidate_residents:
+        # Model the partially invalidated residency map left by a staging
+        # lease while the full slot allocation remains in place.
+        entry.resident.zero_()
     staged = cache.stage_decode_misses(entry, ids)
     actual = torch.ops._C.ggml_moe_decode_silu(*args, *staged)
 
     assert cache.decode_miss_count is not None
     assert cache.decode_misses is not None
-    assert cache.decode_miss_count.item() == 2
-    assert cache.decode_misses[:2].tolist() == [11, 12]
+    expected_misses = [0, 11, 12] if invalidate_residents else [11, 12]
+    assert cache.decode_miss_count.item() == len(expected_misses)
+    assert cache.decode_misses[: len(expected_misses)].tolist() == expected_misses
     for pointers, original, host in zip(staged, entry.pointers, offloaded, strict=True):
         changed = (pointers != original).nonzero().flatten().tolist()
-        assert changed == ([11, 12] if host else [])
+        assert changed == (expected_misses if host else [])
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 

@@ -373,7 +373,7 @@ class GGUFMoEExpertCache:
         self.decode_pointers: list[torch.Tensor | None] = [None, None]
         self.decode_misses: torch.Tensor | None = None
         self.decode_miss_count: torch.Tensor | None = None
-        self.decode_staging_enabled = False
+        self.decode_staging_widths: set[int] = set()
         self.refresh_interval = max(
             1, int(os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "256"))
         )
@@ -595,9 +595,10 @@ class GGUFMoEExpertCache:
             or entry.slots == experts
         ):
             return entry.pointers
-        slots = min(
-            max(0, experts - entry.slots), routes, _DECODE_MISS_MAX_ROUTES
-        )
+        # A partial prefill refresh can invalidate residents while retaining
+        # the pool's slot count. Bound staging by the routed experts, not by
+        # the number of slots that were previously allocated.
+        slots = min(experts, routes)
         if slots == 0:
             return entry.pointers
         strides = tuple(
@@ -666,7 +667,8 @@ class GGUFMoEExpertCache:
 
     def decode_staging_workspace_bytes(self) -> int:
         """Return unallocated scratch needed by the enabled miss-staging path."""
-        if not self.decode_staging_enabled:
+        widths = self.decode_staging_widths - self.graph_decode_widths
+        if not widths:
             return 0
 
         required_scratch = [0, 0]
@@ -676,9 +678,17 @@ class GGUFMoEExpertCache:
             experts = entry.resident.numel()
             if experts > _DECODE_MISS_MAX_EXPERTS or entry.slots == experts:
                 continue
-            slots = min(
-                max(0, experts - entry.slots), _DECODE_MISS_MAX_ROUTES
+            # The runtime bypasses staging when a whole batch exceeds the
+            # route limit. A narrower eager batch may still be eligible.
+            routes = max(
+                (
+                    rows * entry.routes_per_token
+                    for rows in widths
+                    if rows * entry.routes_per_token <= _DECODE_MISS_MAX_ROUTES
+                ),
+                default=0,
             )
+            slots = min(experts, routes)
             if slots == 0:
                 continue
             required_misses = max(required_misses, slots * 4)
@@ -693,6 +703,8 @@ class GGUFMoEExpertCache:
                 )
                 required_pointers[index] = max(required_pointers[index], experts * 8)
 
+        if not required_misses:
+            return 0
         missing = 0
         for index, (required, scratch, pointers) in enumerate(
             zip(
@@ -1100,14 +1112,10 @@ class GGUFMoEExpertCache:
 _CACHES: dict[torch.device, GGUFMoEExpertCache] = {}
 
 
-def get_gguf_expert_cache(
-    device: torch.device, *, decode_staging: bool = False
-) -> GGUFMoEExpertCache:
+def get_gguf_expert_cache(device: torch.device) -> GGUFMoEExpertCache:
     if device not in _CACHES:
         if device not in _STAGING:
             size = max(0, int(os.getenv("VLLM_GGUF_MOE_PREFILL_STAGING_MB", "512")))
             _STAGING[device] = GGUFMoEStaging(device, size * 1024**2)
         _CACHES[device] = GGUFMoEExpertCache(device, _STAGING[device])
-    cache = _CACHES[device]
-    cache.decode_staging_enabled |= decode_staging
-    return cache
+    return _CACHES[device]

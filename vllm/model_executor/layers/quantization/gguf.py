@@ -2074,6 +2074,15 @@ def try_gguf_sigmoid_gated_out_proj_mmvq(
     return out
 
 
+def _decode_staging_widths(auto: bool, decode_limit: int) -> tuple[int, ...]:
+    flag = "VLLM_GGUF_MOE_DECODE_STAGING"
+    if flag not in os.environ:
+        return (3,) if auto and decode_limit >= 3 else ()
+    if _env_flag(flag, False):
+        return tuple(range(2, min(4, decode_limit) + 1))
+    return ()
+
+
 def _fused_moe_gguf(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -2156,9 +2165,11 @@ def _fused_moe_gguf(
                         or _gguf_moe_use_mmq(qweight_type2, num_tokens)
                     )
                 ):
-                    expert_cache = get_gguf_expert_cache(
-                        x.device, decode_staging=expert_cache_auto_staging
+                    expert_cache = get_gguf_expert_cache(x.device)
+                    staging_widths = _decode_staging_widths(
+                        expert_cache_auto_staging, expert_cache_decode_tokens
                     )
+                    expert_cache.decode_staging_widths.update(staging_widths)
                     entry = expert_cache.observe(
                         w1,
                         w2,
@@ -2176,11 +2187,9 @@ def _fused_moe_gguf(
                     ):
                         pointers = entry.pointers
                         assert expert_cache is not None
-                        if num_tokens > 1 and _env_flag(
-                            "VLLM_GGUF_MOE_DECODE_STAGING",
-                            expert_cache_auto_staging
-                            and num_tokens == 3
-                            and expert_cache.prefers_decode_staging(),
+                        if num_tokens in staging_widths and (
+                            "VLLM_GGUF_MOE_DECODE_STAGING" in os.environ
+                            or expert_cache.prefers_decode_staging()
                         ):
                             pointers = expert_cache.stage_decode_misses(entry, topk_ids)
                         return torch.ops._C.ggml_moe_decode_silu(

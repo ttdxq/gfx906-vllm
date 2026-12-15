@@ -1863,9 +1863,6 @@ class Worker(WorkerBase):
                 expert_cache=expert_cache,
                 reserve_kv_blocks=reserve_kv_blocks if has_expert_cache else None,
                 agree_kv_blocks=_min_across_ranks,
-                agree_expert_cache_bytes=(
-                    _min_across_ranks if has_expert_cache else None
-                ),
             )
             if (
                 expert_cache is not None
@@ -2185,11 +2182,8 @@ class Worker(WorkerBase):
                 "Measured %s GiB of workspace before expert cache growth",
                 format_gib(headroom),
             )
-        participates = int(cache is not None and cache.entries and headroom is not None)
-        if not _min_across_ranks(participates):
+        if cache is None or not cache.entries or headroom is None:
             return
-        assert cache is not None
-        assert headroom is not None
         runtime_reserve = (
             self._mm_ipc_reserved_bytes
             + PREFILL_RUNTIME_HEADROOM
@@ -2206,10 +2200,6 @@ class Worker(WorkerBase):
             )
         # Keep additional space for long-context attention and multimodal IPC.
         extra = max(0, budget - headroom - runtime_reserve)
-        # A shared expert cache must be sized from the slowest rank. This
-        # prevents a rank with more free VRAM from growing its pool past the
-        # capacity that the other ranks can sustain in the same step.
-        extra = _min_across_ranks(extra)
         if extra <= 0:
             return
         cache.reserve_extra_memory(

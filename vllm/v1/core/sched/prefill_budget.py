@@ -24,6 +24,10 @@ KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 2
 _PROFILE_FIXED_BYTES = 512 * MiB_bytes
 _PROFILE_BYTES_PER_TOKEN = 512 * 1024
 _PREFILL_SCORE_TOLERANCE = 0.03
+# Host-backed expert reads are paid on every decode step. Give their measured
+# coverage enough weight to prevent a small prefill-rate gain from selecting a
+# chunk that evicts most of the hot expert pool.
+_PREFILL_EXPERT_COVERAGE_WEIGHT = 2.0
 
 
 def estimate_prefill_probe_bytes(tokens: int) -> int:
@@ -149,7 +153,7 @@ def tune_prefill_probe(
         coverage = min(
             (s.coverage for s in samples if s.coverage is not None), default=0.0
         )
-        weighted_rate = rate * (1 + coverage)
+        weighted_rate = rate * (1 + _PREFILL_EXPERT_COVERAGE_WEIGHT * coverage)
         if score_expert_cache:
             logger.info(
                 "Auto prefill with %d tokens can cover %.1f%% of "

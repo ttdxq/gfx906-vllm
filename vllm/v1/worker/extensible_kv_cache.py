@@ -689,7 +689,6 @@ def measure_kv_cache_blocks(
     expert_cache: "GGUFMoEExpertCache | None" = None,
     reserve_kv_blocks: Callable[[int], int] | None = None,
     agree_kv_blocks: Callable[[int], int] | None = None,
-    agree_expert_cache_bytes: Callable[[int], int] | None = None,
     probe_only: bool = False,
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
@@ -785,11 +784,6 @@ def measure_kv_cache_blocks(
             kv_cache.physical_bytes_for(reserved_kv_blocks), kv_cache.physical_bytes
         )
         cache_budget = max(0, kv_cache_bytes - required_bytes - decode_staging_reserve)
-        if agree_expert_cache_bytes is not None:
-            # PP ranks without host-backed experts still participate in the
-            # agreement. Their available budget bounds the common target, while
-            # they skip the allocation below.
-            cache_budget = agree_expert_cache_bytes(cache_budget)
         if expert_cache is not None:
             cache_bytes = expert_cache.reserve_extra_memory(
                 cache_budget, free_bytes=free_memory
@@ -816,7 +810,7 @@ def measure_kv_cache_blocks(
         )
     # Honor both the configured budget and the physical space left after KV.
     allocator_budget = min(
-        free_memory - non_torch_reserve - decode_staging_reserve,
+        free_memory - non_torch_reserve,
         requested_memory - (init_free_memory - free_memory),
     )
     kv_growth = kv_cache.physical_bytes_for(num_blocks) - kv_cache.physical_bytes

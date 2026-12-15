@@ -692,11 +692,10 @@ def test_measured_sizing_caps_torch_memory(
     assert limits == [min(physical_limit, configured_limit)]
 
 
-def test_measured_sizing_reserves_decode_miss_staging(monkeypatch):
+def test_measured_sizing_reserves_decode_miss_staging_for_torch(monkeypatch):
     gib = 1 << 30
     free_memory = 6 * gib
     pool_budgets = []
-    agreed_budgets = []
     limits = []
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=0,
@@ -716,10 +715,6 @@ def test_measured_sizing_reserves_decode_miss_staging(monkeypatch):
         reserved = min(budget, gib)
         free_memory -= reserved
         return reserved
-
-    def agree_expert_cache_bytes(budget):
-        agreed_budgets.append(budget)
-        return budget // 2
 
     monkeypatch.setattr(extensible_kv_cache, "KV_CACHE_MARGIN_FLOOR_BYTES", 0)
     monkeypatch.setattr(extensible_kv_cache, "KV_CACHE_MEASURED_MARGIN_FRACTION", 0)
@@ -772,13 +767,13 @@ def test_measured_sizing_reserves_decode_miss_staging(monkeypatch):
         expert_cache=expert_cache,
         reserve_kv_blocks=lambda capacity: min(capacity, 3),
         agree_kv_blocks=lambda capacity: capacity,
-        agree_expert_cache_bytes=agree_expert_cache_bytes,
     )
 
-    assert agreed_budgets == [gib]
-    assert pool_budgets == [gib // 2]
+    # The cache leaves one GiB for miss staging. That same amount remains in
+    # the allocator cap so the reserved staging tensors can actually allocate.
+    assert pool_budgets == [gib]
     assert num_blocks == 3
-    assert limits == [9 * gib // 2]
+    assert limits == [5 * gib]
 
 
 @pytest.mark.parametrize(
