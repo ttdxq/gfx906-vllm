@@ -750,6 +750,7 @@ def _mock_config_for_cudagraph_sizes(
             num_speculative_tokens_per_batch_size=schedule,
             uses_dynamic_speculative_decoding=lambda: schedule is not None,
             enable_adaptive_verification=False,
+            adaptive_mtp=False,
         )
         if num_speculative_tokens
         else None
@@ -777,6 +778,40 @@ _CAPTURE_SIZE_FIELDS = (
     "cudagraph_capture_sizes",
     "max_cudagraph_capture_size",
 )
+
+
+@pytest.mark.parametrize("seqs", [3, 5, 8, 16])
+def test_gfx906_gguf_small_decode_graphs(monkeypatch, seqs):
+    from vllm.config.offload import OffloadConfig
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx906", lambda: True)
+
+    def resolve(offload=0, **settings):
+        cc = CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE, **settings
+        )
+        config = _mock_config_for_cudagraph_sizes(seqs, 0, 256, cc)
+        config.model_config.quantization = "gguf"
+        config.offload_config = OffloadConfig()
+        config.offload_config.uva.cpu_offload_gb = offload
+        VllmConfig._set_cudagraph_sizes(config)
+        return cc
+
+    default = resolve()
+    sparse = resolve(offload=1)
+    assert (
+        default.prefill_cudagraph_capture_token_sizes
+        == sparse.prefill_cudagraph_capture_token_sizes
+    )
+    assert default.decode_cudagraph_capture_request_sizes == sorted(
+        set(sparse.decode_cudagraph_capture_request_sizes)
+        | set(range(1, min(seqs, 8) + 1))
+    )
+    explicit = resolve(decode_cudagraph_capture_request_sizes=[1, 2])
+    assert explicit.decode_cudagraph_capture_request_sizes == [1, 2]
+    legacy = resolve(cudagraph_capture_sizes=[1, 2])
+    assert legacy.decode_cudagraph_capture_request_sizes == [1, 2]
 
 
 def _select_capture_defaults_platform(monkeypatch, sm100):
