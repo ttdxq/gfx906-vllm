@@ -97,7 +97,7 @@ class RoutedExperts(PluggableLayer):
         expert_map_manager: ExpertMapManager,
         ckpt_gate_proj_name: str = "gate_proj",
         ckpt_down_proj_name: str = "down_proj",
-        ckpt_up_proj_name: str = "up_proj",
+        ckpt_up_proj_name: str | None = "up_proj",
         is_fused_checkpoint_transposed: bool = False,
         #
         # Extra params that are needed by quant_methods, pass along for now
@@ -1200,7 +1200,7 @@ class RoutedExperts(PluggableLayer):
         model: torch.nn.Module,
         ckpt_gate_proj_name: str,
         ckpt_down_proj_name: str,
-        ckpt_up_proj_name: str,
+        ckpt_up_proj_name: str | None,
         num_experts: int,
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
@@ -1231,7 +1231,7 @@ class RoutedExperts(PluggableLayer):
     def build_expert_params_mapping(
         ckpt_gate_proj_name: str,
         ckpt_down_proj_name: str,
-        ckpt_up_proj_name: str,
+        ckpt_up_proj_name: str | None,
         num_experts: int,
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
@@ -1339,6 +1339,7 @@ class RoutedExperts(PluggableLayer):
                 ("w2", ckpt_down_proj_name),
                 ("w3", ckpt_up_proj_name),
             ]
+            if weight_name is not None
         ]
 
         return fused_mapping + per_expert_mapping

@@ -374,15 +374,17 @@ def FusedMoEFactory(
         # since model_config is not set in the pytest test.
         moe_in_dtype = params_dtype
 
+    is_gguf = quant_config is not None and quant_config.get_name() == "gguf"
     moe_config = (moe_config_cls or FusedMoEConfig)(
         num_experts=global_num_experts,
         experts_per_token=top_k,
         hidden_dim=hidden_size,
         intermediate_size=intermediate_size,
+        allow_uneven_intermediate_size=is_gguf,
         intermediate_pad=intermediate_pad,
         intermediate_size_per_partition_unpadded=(
             None
-            if intermediate_size_unpadded is None
+            if intermediate_size_unpadded is None or is_gguf
             # the divisor FusedMoEConfig splits intermediate_size by
             else divide(intermediate_size_unpadded, moe_parallel_config.tp_size)
         ),

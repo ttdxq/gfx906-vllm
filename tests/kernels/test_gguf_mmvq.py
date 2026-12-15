@@ -203,7 +203,7 @@ def test_eager_gguf_moe_preserves_runner_and_compiled_dispatch(
     compiled_runner = torch.compile(
         runner, backend=runner_backend, dynamic=True, fullgraph=True
     )
-    for tokens in (1, 4, 17):
+    for tokens in (1, 4, 8, 17):
         x = torch.randn(tokens, 256, device="cuda", dtype=torch.float16) * 0.001
         logits = torch.randn(tokens, 8, device="cuda", dtype=torch.float16)
         with set_forward_context(None, config, num_tokens=tokens):
@@ -236,6 +236,28 @@ def test_eager_gguf_moe_preserves_runner_and_compiled_dispatch(
         any("vllm.moe_forward" in str(n.target) for n in g.graph.nodes)
         for g in runner_graphs
     )
+    # Compare skipped routes against a valid local index with zero contribution.
+    mapping = torch.tensor(
+        [0, -1, 1, -1, 2, -1, 3, -1], device="cuda", dtype=torch.int32
+    )
+    layer.register_buffer("gguf_expert_map", mapping)
+    for tokens in (1, 8, 17, 513):
+        x = torch.randn(tokens, 256, device="cuda", dtype=torch.float16) * 0.001
+        ids = torch.arange(tokens * 2, device="cuda", dtype=torch.int32).view(-1, 2) % 8
+        ids[0] = -1
+        weights = torch.full_like(ids, 0.5, dtype=torch.float32)
+        local = mapping[ids.long()]
+        expected = gguf_layer.fused_moe_gguf(
+            x,
+            layer.w13_qweight,
+            layer.w2_qweight,
+            weights.masked_fill(local < 0, 0),
+            local.clamp_min(0),
+            q1,
+            q2,
+            "silu",
+        ).clone()
+        torch.testing.assert_close(execute(x, weights, ids), expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(

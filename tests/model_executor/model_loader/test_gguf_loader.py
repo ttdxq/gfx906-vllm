@@ -69,6 +69,12 @@ def test_gguf_qkv_whole_kv_heads(monkeypatch, tp, fused):
             assert torch.equal(layer.qweight.data_container[i], expected)
 
 
+def test_single_projection_expert_mapping():
+    mapping = RoutedExperts.build_expert_params_mapping("up_proj", "down_proj", None, 3)
+    assert len(mapping) == 6
+    assert {shard for _, _, _, shard in mapping} == {"w1", "w2"}
+
+
 def _gguf_experts(rank, size, width, ep=False):
     parallel = FusedMoEParallelConfig.make_no_parallel()
     if ep:
@@ -89,6 +95,7 @@ def _gguf_experts(rank, size, width, ep=False):
         routing_method=RoutingMethodType.Default,
         moe_parallel_config=parallel,
         in_dtype=torch.float16,
+        allow_uneven_intermediate_size=True,
     )
     return RoutedExperts(
         "model.layers.0.mlp.experts", torch.float16, config, GGUFConfig(), manager
@@ -102,6 +109,8 @@ def _gguf_experts(rank, size, width, ep=False):
         (8, 640, "IQ4_NL", False),
         (4, 512, "Q6_K", False),
         (2, 512, "Q5_K", True),
+        (3, 640, "Q8_0", False),
+        (10, 512, "Q6_K", False),  # More ranks than experts.
     ],
 )
 def test_gguf_expert_shards(default_vllm_config, tp, width, encoding, ep):
@@ -131,6 +140,9 @@ def test_gguf_expert_shards(default_vllm_config, tp, width, encoding, ep):
             name = proj + "_qweight"
             layer.weight_loader(getattr(layer, name), source, name, shard, 0, False)
         left, right = layer.w13_qweight.chunk(2, dim=1)
+        assert layer.w13_qweight.tensor_shape == (left.size(0), 2 * left.size(1), 256)
+        assert layer.w2_qweight.tensor_shape == (left.size(0), left.size(1), 256)
+        assert layer.moe_config.intermediate_size_per_partition_unpadded == left.size(1)
         assert left.size(1) % block == 0
         assert layer.w2_qweight.size(2) == left.size(1) // block * nbytes
         gates.append(left)

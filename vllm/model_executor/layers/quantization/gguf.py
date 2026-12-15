@@ -3406,14 +3406,18 @@ def load_gguf_expert_weight(
     down_type = layer.w2_qweight_type.weight_type
     if shard_id not in ("w1", "w2", "w3") or weight.ndim != 3:
         raise ValueError(f"Invalid GGUF expert stack {shard_id}: {weight.shape}")
-    if weight.shape[0] != config.num_experts or not down_type:
+    if weight.shape[0] != config.num_experts or (
+        not down_type and (shard_id == "w2" or parallel.tp_size > 1)
+    ):
         raise ValueError(
             f"Missing GGUF experts or down encoding for {layer.layer_name}"
         )
+    # An unsharded gate/up can arrive before down's type in streaming loaders.
+    # F32 has a one-element block and only the complete row range is used.
     plan = expert_shard(
         width,
         config.num_experts,
-        down_type,
+        down_type or WeightType.F32,
         parallel.ep_size if parallel.use_ep else parallel.tp_size,
         parallel.ep_rank if parallel.use_ep else parallel.tp_rank,
         gguf_layer_index(layer.layer_name),
@@ -3435,8 +3439,14 @@ def load_gguf_expert_weight(
         if shard_id != "w2":
             shape[1] *= 2
         param.materialize(shape, dtype=source.dtype)
+        param.tensor_shape = (
+            plan.local_experts,
+            plan.local_width * (1 if shard_id == "w2" else 2),
+            config.hidden_dim,
+        )
         layer.intermediate_size_per_partition = plan.local_width
         config.intermediate_size_per_partition = plan.local_width
+        config.intermediate_size_per_partition_unpadded = plan.local_width
         if plan.whole_experts and not parallel.use_ep and shard_id == "w2":
             mapping = torch.full(
                 (config.num_experts,), -1, dtype=torch.int32, device=param.device
@@ -3580,11 +3590,10 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             return torch.zeros_like(x)
         mapping = getattr(layer, "gguf_expert_map", layer.expert_map)
         if mapping is not None:
-            # Keep a static graph shape. Remote routes have zero contribution
-            # and a valid local index for kernels that dereference every ID.
+            # MMVQ zeros negative routes and MMQ excludes them during alignment.
+            # Preserve padding instead of routing remote rows to local expert 0.
             local = mapping[topk_ids.clamp_min(0).long()]
-            topk_weights = topk_weights.masked_fill((local < 0) | (topk_ids < 0), 0)
-            topk_ids = local.clamp_min(0)
+            topk_ids = local.masked_fill(topk_ids < 0, -1)
         execute = fused_moe_gguf if torch.compiler.is_compiling() else _fused_moe_gguf
         return execute(
             x,

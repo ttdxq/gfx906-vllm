@@ -1423,12 +1423,15 @@ class FusedMoEConfig:
     # for any other model type. Resolved here, not in the forward path,
     # because get_current_vllm_config() isn't set there.
     use_mxfp4_w4a4_dsv4: bool = False
+    # GGUF computes local widths at load time from the quantization block size.
+    allow_uneven_intermediate_size: bool = False
 
     def __post_init__(self):
         from vllm._aiter_ops import rocm_aiter_ops
 
         tp_size = self.moe_parallel_config.tp_size
-        assert self.intermediate_size % tp_size == 0
+        if not self.allow_uneven_intermediate_size:
+            assert self.intermediate_size % tp_size == 0
         self.intermediate_size_per_partition = self.intermediate_size // tp_size
 
         if self.dp_size > 1:
