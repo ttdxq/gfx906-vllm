@@ -246,7 +246,9 @@ def _gguf_repack_iq4_xs_to_q8_0_enabled() -> bool:
 
 @lru_cache(maxsize=1)
 def _gguf_moe_mmq_min_tokens() -> int:
-    return max(1, _env_int("VLLM_GGUF_MOE_MMQ_MIN_TOKENS", 5))
+    # Sparse decode routes leave most grouped MMQ tiles empty.
+    default = 9 if _gguf_gfx906_small_batch_mmvq_enabled() else 5
+    return max(1, _env_int("VLLM_GGUF_MOE_MMQ_MIN_TOKENS", default))
 
 
 @lru_cache(maxsize=1)
@@ -1284,14 +1286,21 @@ except AttributeError as error:
 
 
 def _mmvq_safe_batch(qweight: torch.Tensor, qweight_type: int) -> int:
-    # the planar MMVQ kernels only accept up to 4 activation rows; larger
-    # batches must fall through to the MMQ path, otherwise a packed weight
-    # would be read by an original-layout kernel and silently corrupt outputs
+    # The native dispatcher tiles planar inputs into groups of four and
+    # preserves the packed layout for the second tile.
     planar_cap = (
         _gguf_planar_k_enabled() and int(qweight_type) in _gguf_planar_k_types()
     )
     if qweight_type in IMATRIX_QUANT_TYPES:
         cap = 8 if qweight.shape[0] > 5120 else 16
+    elif (
+        planar_cap or qweight_type == WeightType.Q8_0
+    ) and _gguf_gfx906_small_batch_mmvq_enabled():
+        # TP shrinks the local projection, but up to eight rows still benefit
+        # from MMVQ on gfx906 even below the large-output threshold.
+        if planar_cap:
+            return min(8, _gguf_gfx906_mmvq_max_batch())
+        cap = _gguf_gfx906_mmvq_max_batch()
     elif qweight.shape[0] > 5120:
         if qweight_type in MMQ_QUANT_TYPES and _gguf_gfx906_small_batch_mmvq_enabled():
             if qweight_type in {WeightType.Q4_0, WeightType.Q4_1, WeightType.Q4_K}:

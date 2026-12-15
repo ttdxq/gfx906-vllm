@@ -1282,7 +1282,7 @@ static bool try_mul_mat_vec_iq_lut(
 }
 
 template <typename scalar_t>
-static void ggml_mul_mat_vec_q8_dispatch(
+static void ggml_mul_mat_vec_q8_tile(
     const void* W, const void* quant_X, scalar_t* dst, int col, int row,
     int vecs, int64_t type, cudaStream_t stream, int dst_stride) {
   if (try_mul_mat_vec_k45_planar_wide(
@@ -1851,6 +1851,39 @@ static void ggml_mul_mat_vec_q8_dispatch(
     default:
       TORCH_CHECK(false, "Unsupported GGUF MMVQ weight type: ", type);
   }
+}
+
+template <typename scalar_t>
+static void ggml_mul_mat_vec_q8_dispatch(
+    const void* W, const void* quant_X, scalar_t* dst, int col, int row,
+    int vecs, int64_t type, cudaStream_t stream, int dst_stride) {
+  // Planar kernels consume at most four vectors. Keep the original weight
+  // pointer (layout registry key) and advance the padded Q8_1 input and
+  // the full output stride, including for shards of a merged projection.
+  if (vecs > 4) {
+    const bool planar = type >= 12 && type <= 14 && planar_k_enabled() &&
+                        gguf_planar_is_planar(W);
+    bool tile_iq = false;
+#if defined(USE_ROCM)
+    if (vecs <= 8 && ((type >= 16 && type <= 23) || type == 29)) {
+      const auto* props = at::cuda::getCurrentDeviceProperties();
+      tile_iq = std::string(props->gcnArchName).find("gfx906") == 0;
+    }
+#endif
+    if (planar || tile_iq) {
+      const int blocks = ((col + 511) / 512 * 512) / QK8_1;
+      const auto* input = static_cast<const block_q8_1*>(quant_X);
+      for (int start = 0; start < vecs; start += 4) {
+        ggml_mul_mat_vec_q8_tile(W, input + start * blocks,
+                                dst + start * dst_stride, col, row,
+                                std::min(4, vecs - start), type, stream,
+                                dst_stride);
+      }
+      return;
+    }
+  }
+  ggml_mul_mat_vec_q8_tile(W, quant_X, dst, col, row, vecs, type, stream,
+                          dst_stride);
 }
 
 static bool gguf_sharded_group_same_type_enabled() {

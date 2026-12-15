@@ -618,10 +618,20 @@ def test_eager_gguf_linear_preserves_runtime_dispatch(
             ):
                 with monkeypatch.context() as options:
                     options.setattr(gguf_layer, flag, True)
+                    # The forced FP32 GEMV can reduce blocks in any order.
+                    # Use the same exact-dot input as the GEMM fallback above.
+                    probe = x
+                    if (
+                        flag == "ENABLE_GGUF_FORCE_DEQUANT_MATMUL"
+                        and dtype == torch.float32
+                    ):
+                        probe = (
+                            torch.eye(tokens, 256, device=x.device, dtype=dtype) * 0.125
+                        )
                     expected = gguf_layer.fused_mul_mat_gguf(
-                        x, layer.qweight, int(qtype)
+                        probe, layer.qweight, int(qtype)
                     )
-                    actual, _ = layer(x)
+                    actual, _ = layer(probe)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
@@ -1969,14 +1979,14 @@ def test_mixed_format_candidates_preserve_sharded_stride_and_graph(monkeypatch, 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("cols", [512, 768])
 @torch.inference_mode()
-def test_grouped_planar_shards_use_the_output_stride(dtype):
+def test_grouped_planar_shards_use_the_output_stride(dtype, cols):
     """A same-type planar group narrower than the layer must stride output rows by
     the whole output width; q/k as Q4_K followed by v as Q6_K is the common case."""
     if "gfx906" not in getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""):
         pytest.skip("gfx906 planar routing")
     q4_k, q6_k = gguf.GGMLQuantizationType.Q4_K, gguf.GGMLQuantizationType.Q6_K
-    cols = 512
     # (q, k, v): q and k form one group; the second order keeps every group alone.
     for layout in (((q4_k, 64), (q4_k, 32), (q6_k, 32)), ((q4_k, 64), (q6_k, 32), (q4_k, 32))):
         data = [_quantized_test_rows(t, rows, cols) for t, rows in layout]
@@ -1988,14 +1998,14 @@ def test_grouped_planar_shards_use_the_output_stride(dtype):
             _TEST_WEIGHT_STORAGE.extend([raw, packed])
             weights.append(packed)
         rows = sum(d.shape[0] for d in data)
-        x = torch.randn((4, cols), device="cuda", dtype=dtype) * 0.1
+        x = torch.randn((8, cols), device="cuda", dtype=dtype) * 0.1
         q = ops.ggml_quantize_row_q8_1(x)
         expected = torch.cat(
             [_quantized_dot_reference(d, t, q, cols) for d, t in zip(data, types)],
             dim=1,
         )
         atol, rtol = (0.001, 2e-4) if dtype == torch.float32 else (0.02, 0.01)
-        for batch in (1, 2, 3, 4):
+        for batch in (1, 2, 3, 4, 5, 6, 7, 8):
             # Poisoned output: a wrong stride leaves part of a row unwritten.
             y = torch.full((batch, rows), float("nan"), device="cuda", dtype=dtype)
             ops.ggml_mul_mat_vec_q8_sharded_out(weights, q[:batch], y, types, cols)
