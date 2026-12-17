@@ -399,6 +399,8 @@ set(VLLM_EXT_SRC
   "csrc/quantization/gguf/q8_prefill.cu"
   "csrc/quantization/gguf/moe_prefill_32.cu"
   "csrc/quantization/gguf/moe_prefill_64.cu"
+  "csrc/quantization/gguf/moe_prefill_q5.cu"
+  "csrc/quantization/gguf/moe_prefill_q6.cu"
   "csrc/quantization/gguf/moe_vec_striped.cu"
   "csrc/quantization/gguf/moe_weighted_sum_fp16.cu"
   "csrc/quantization/gguf/moe_weighted_sum_bf16.cu"

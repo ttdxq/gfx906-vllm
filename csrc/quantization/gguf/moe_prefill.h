@@ -21,3 +21,5 @@ struct GGUFMoePrefillArgs {
 
 bool ggml_moe_prefill_32(const GGUFMoePrefillArgs& args, cudaStream_t stream);
 bool ggml_moe_prefill_64(const GGUFMoePrefillArgs& args, cudaStream_t stream);
+void ggml_moe_prefill_q5(const GGUFMoePrefillArgs& args, cudaStream_t stream);
+void ggml_moe_prefill_q6(const GGUFMoePrefillArgs& args, cudaStream_t stream);

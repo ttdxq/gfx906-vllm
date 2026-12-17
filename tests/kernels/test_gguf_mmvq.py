@@ -722,6 +722,39 @@ def test_grouped_moe_prefill_tiles_match_legacy(qtype, block_size, tokens, top_k
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "qtype,rows,cols,top_k",
+    [(13, 1024, 2048, 8), (13, 2048, 512, 1), (14, 2048, 512, 1)],
+)
+@torch.inference_mode()
+def test_large_kquant_moe_prefill_matches_smaller_batches(qtype, rows, cols, top_k):
+    """Compare full routing tiles with the original kernel on two half batches."""
+    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
+    experts = 13
+    weight = _packed_moe_test_weights(
+        gguf.GGMLQuantizationType(qtype), experts, rows + 1, cols
+    )[:, :rows]
+    torch.manual_seed(7319)
+    tokens = 32768 // top_k
+    ids = torch.randint(
+        0, experts - 2, (tokens, top_k), device="cuda", dtype=torch.int32
+    )
+    ids[::3] = 0
+    x = torch.randn(tokens, cols, dtype=torch.float16, device="cuda") * 0.1
+
+    def run(batch, routes):
+        aligned = moe_align_block_size(routes, 32, experts)
+        return ops.ggml_moe_a8(
+            batch, weight, *aligned, qtype, rows, top_k, batch.shape[0], block_size=32
+        )
+
+    half = tokens // 2
+    expected = torch.cat([run(x[:half], ids[:half]), run(x[half:], ids[half:])])
+    actual = run(x, ids)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("qtype", [12, 13, 14])
 @pytest.mark.parametrize("rows", [320, 384])
 def test_grouped_moe_prefill_k_tile_threshold(monkeypatch, qtype, rows):
