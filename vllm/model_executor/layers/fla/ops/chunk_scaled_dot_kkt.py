@@ -16,7 +16,11 @@ from vllm.triton_utils.tile import tile_pointers, use_gfx906_inner_grid
 
 from .index import prepare_chunk_indices
 from .op import exp
-from .utils import GFX906_GDN_TRITON_PREFILL_ENABLED, gdn_autotune
+from .utils import (
+    GFX906_GDN_TRITON_PREFILL_ENABLED,
+    gdn_autotune,
+    prune_gdn_prefill_stages,
+)
 
 
 def _is_gfx906_rocm() -> bool:
@@ -80,7 +84,11 @@ def _chunk_scaled_dot_kkt_fwd_eager(
     }
 )
 @gdn_autotune(
-    gfx906_config=triton.Config({"BK": 32}, num_warps=8, num_stages=2),
+    gfx906_config=[
+        triton.Config({"BK": 32}, num_warps=8, num_stages=2),
+        triton.Config({"BK": 32}, num_warps=2, num_stages=1),
+    ],
+    prune_configs_by={"early_config_prune": prune_gdn_prefill_stages},
     configs=[
         triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64, 128]

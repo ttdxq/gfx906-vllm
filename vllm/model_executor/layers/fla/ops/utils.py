@@ -36,6 +36,19 @@ GFX906_GDN_TRITON_PREFILL_ENABLED = os.getenv(
 ).lower() in {"1", "true", "yes", "on"}
 
 
+def prune_gdn_prefill_stages(
+    configs: list[triton.Config], named_args: dict, **kwargs
+) -> list[triton.Config]:
+    # HEADS_FIRST selects the gfx906 FP16 long-prefill grid. Keep one tile
+    # live for the 64-row inverse and the 128-wide KKT and W/U products.
+    args = named_args | kwargs
+    if not args.get("HEADS_FIRST", False):
+        return [config for config in configs if config.num_stages != 1]
+    wide = args.get("K", 128) == args.get("V", 128) == 128 and args["BT"] == 64
+    stages = 1 if wide else 2
+    return [config for config in configs if config.num_stages == stages]
+
+
 def gdn_autotune(
     *,
     gfx906_config: triton.Config | list[triton.Config],

@@ -16,7 +16,11 @@ from vllm.triton_utils import tl, triton
 from vllm.triton_utils.tile import tile_pointers, use_gfx906_inner_grid
 
 from .index import prepare_chunk_indices
-from .utils import GFX906_GDN_TRITON_PREFILL_ENABLED, gdn_autotune
+from .utils import (
+    GFX906_GDN_TRITON_PREFILL_ENABLED,
+    gdn_autotune,
+    prune_gdn_prefill_stages,
+)
 
 
 def _is_gfx906_rocm() -> bool:
@@ -84,7 +88,11 @@ def _recompute_w_u_fwd_eager(
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
 @gdn_autotune(
-    gfx906_config=triton.Config({}, num_warps=4, num_stages=2),
+    gfx906_config=[
+        triton.Config({}, num_warps=4, num_stages=2),
+        triton.Config({}, num_warps=4, num_stages=1),
+    ],
+    prune_configs_by={"early_config_prune": prune_gdn_prefill_stages},
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4, 8]

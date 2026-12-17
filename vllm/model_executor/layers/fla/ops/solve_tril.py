@@ -24,6 +24,7 @@ from .utils import (
     input_guard,
     is_amd,
     is_tma_supported,
+    prune_gdn_prefill_stages,
 )
 
 FLA_TRIL_PRECISION = os.environ.get("FLA_TRIL_PRECISION", "ieee")
@@ -284,7 +285,11 @@ def merge_16x16_to_32x32_inverse_kernel(
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
 @gdn_autotune(
-    gfx906_config=triton.Config({}, num_warps=4, num_stages=2),
+    gfx906_config=[
+        triton.Config({}, num_warps=4, num_stages=2),
+        triton.Config({}, num_warps=1, num_stages=1),
+    ],
+    prune_configs_by={"early_config_prune": prune_gdn_prefill_stages},
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4, 8]
