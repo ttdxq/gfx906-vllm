@@ -37,14 +37,23 @@ GFX906_GDN_TRITON_PREFILL_ENABLED = os.getenv(
 
 
 def gdn_autotune(
-    *, gfx906_config: triton.Config, configs: list[triton.Config], **kwargs
+    *,
+    gfx906_config: triton.Config | list[triton.Config],
+    configs: list[triton.Config],
+    **kwargs,
 ):
     """Avoid compiling the full GDN tuning grid for each local head count."""
     if current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx906
 
         if on_gfx906():
-            configs = [gfx906_config]
+            if isinstance(gfx906_config, list):
+                configs = gfx906_config
+                key = kwargs.get("key")
+                if key is not None and "T" not in key:
+                    kwargs["key"] = [*key, "T"]
+            else:
+                configs = [gfx906_config]
     return triton.autotune(configs=configs, **kwargs)
 
 

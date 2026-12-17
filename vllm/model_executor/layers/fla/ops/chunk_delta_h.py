@@ -35,17 +35,21 @@ def _prune_chunk_delta_h_configs(
     configs: list[triton.Config], named_args: dict, **kwargs
 ) -> list[triton.Config]:
     args = named_args | kwargs
-    if (
-        current_platform.is_rocm()
-        and (args["K"], args["V"], args["BT"]) == (128, 128, 64)
+    if not current_platform.is_rocm():
+        return configs
+    from vllm.platforms.rocm import on_gfx906
+
+    if not on_gfx906():
+        return configs
+    # Both gfx906 configs use two stages to fit the 64 KiB LDS limit.
+    # Prune to one so a new ragged tail never triggers timed autotuning.
+    long_chunk = (
+        (args["K"], args["V"], args["BT"]) == (128, 128, 64)
+        and args["T"] >= 512
         and all(args[name].dtype == torch.float16 for name in ("k", "w", "v"))
-        and triton.runtime.driver.active.get_current_target().arch == "gfx906"
-    ):
-        # The two 64-wide K tiles each pipeline a K load and a W load.
-        # At three stages their FP16 buffers alone occupy 64 KiB, and
-        # the dot operands need additional LDS. gfx906 has 64 KiB per block.
-        return [config for config in configs if config.num_stages == 2]
-    return configs
+    )
+    warps = 8 if long_chunk else 4
+    return [config for config in configs if config.num_warps == warps]
 
 
 def _chunk_gated_delta_rule_fwd_h_eager(
@@ -147,7 +151,10 @@ def _chunk_gated_delta_rule_fwd_h_eager(
     }
 )
 @gdn_autotune(
-    gfx906_config=triton.Config({"BV": 32}, num_warps=4, num_stages=2),
+    gfx906_config=[
+        triton.Config({"BV": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BV": 32}, num_warps=8, num_stages=2),
+    ],
     configs=[
         triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4]
