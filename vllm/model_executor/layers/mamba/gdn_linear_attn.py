@@ -526,7 +526,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
 
         return query, key, value, z, b, a
 
-    def rearrange_mixed_qkv(self, mixed_qkv):
+    def rearrange_mixed_qkv(self, mixed_qkv, *, contiguous: bool = True):
         if mixed_qkv is None:
             return None, None, None
         query, key, value = torch.split(
@@ -543,6 +543,8 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
             (query, key),
         )
         value = rearrange(value, "l (h d) -> 1 l h d", d=self.head_v_dim)
+        if not contiguous:
+            return query, key, value
         return query.contiguous(), key.contiguous(), value.contiguous()
 
     def _use_tiled_qk_head_mapping_for_packed_decode(self) -> bool:
@@ -951,7 +953,10 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         else:
             mixed_qkv_non_spec = None
 
-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
+        # Both gfx906 speculative update kernels read the packed token stride.
+        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(
+            mixed_qkv_spec, contiguous=not on_gfx906()
+        )
         split_non_spec = (
             spec_sequence_masks is None
             and attn_metadata.num_prefills > 0

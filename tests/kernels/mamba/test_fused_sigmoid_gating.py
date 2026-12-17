@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 import torch
 
 from vllm import _custom_ops as ops
@@ -340,6 +343,8 @@ def test_gfx906_packed_decode_matches_indexed_decode():
         state_indices=state_indices,
         scale=scale,
         use_qk_l2norm_in_kernel=True,
+        use_tiled_qk_head_mapping=False,
+        use_transposed_state=False,
     )
 
     torch.testing.assert_close(
