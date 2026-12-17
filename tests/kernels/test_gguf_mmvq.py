@@ -1071,7 +1071,8 @@ def test_mmq_k_tail_ignores_adjacent_storage(qtype, cols, rows, num_tokens):
 
 
 @pytest.mark.parametrize(
-    ("tokens", "rows", "cols"), [(4096, 512, 512), (8192, 1024, 2048)]
+    ("tokens", "rows", "cols"),
+    [(4096, 512, 512), (8192, 1024, 2048), (4096, 4224, 512), (4160, 4096, 512)],
 )
 @torch.inference_mode()
 def test_q8_0_mmq_full_tiles_match_partial_batch(tokens, rows, cols):

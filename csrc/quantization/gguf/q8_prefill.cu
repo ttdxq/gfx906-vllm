@@ -52,8 +52,12 @@ __global__ __launch_bounds__(512, 2) void q8_prefill_kernel(
     int rows, int blocks) {
   __shared__ Q8Tile<kRows> w;
   __shared__ Q8Tile<kTokens> x;
-  const int row_base = blockIdx.x * kRows;
-  const int token_base = blockIdx.y * kTokens;
+  // Reuse the same weight tile across eight adjacent token tiles for
+  // wide projections. Keep partial groups in the original grid order.
+  const int group = rows >= 4096 && gridDim.y % 8 == 0 ? 8 : 1;
+  const int tile = blockIdx.x + blockIdx.y % group * gridDim.x;
+  const int row_base = tile / group * kRows;
+  const int token_base = (blockIdx.y / group * group + tile % group) * kTokens;
   const int index = threadIdx.x / kBlocks;
   const int offset = threadIdx.x % kBlocks;
   // Each wave64 computes 8 tokens by 128 rows. Each lane accumulates

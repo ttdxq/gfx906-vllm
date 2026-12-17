@@ -84,21 +84,27 @@ __device__ void unpack(WeightTile<Tokens>& tile, const block_q6_K& block,
       __builtin_memcpy(&tile.scales[i][row], block.scales + i * 4, 4);
     }
   }
+  // Each lane owns eight adjacent positions. Reuse their high bits across
+  // all four groups instead of reloading the same bytes in every lane.
 #pragma unroll
   for (int part = 0; part < 2; ++part) {
+    unsigned high[2];
+    __builtin_memcpy(high, block.qh + part * 32 + lane * 8, 8);
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      unsigned low[4], high[4], values[4];
-      __builtin_memcpy(low, block.ql + part * 64 + lane % 2 * 32 + i * 16, 16);
-      __builtin_memcpy(high, block.qh + part * 32 + i * 16, 16);
+    for (int group = 0; group < 4; ++group) {
+      unsigned low[2], values[2];
+      __builtin_memcpy(low, block.ql + part * 64 + group % 2 * 32 + lane * 8,
+                       8);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const unsigned lo = (low[j] >> (lane / 2 * 4)) & 0x0f0f0f0f;
-        const unsigned hi = ((high[j] >> (lane * 2)) << 4) & 0x30303030;
+      for (int j = 0; j < 2; ++j) {
+        const unsigned lo = (low[j] >> (group / 2 * 4)) & 0x0f0f0f0f;
+        const unsigned hi = ((high[j] >> (group * 2)) << 4) & 0x30303030;
         // Subtract 32 independently from each 6-bit value without a borrow.
         values[j] = ((lo | hi) + 0x60606060) ^ 0x80808080;
       }
-      __builtin_memcpy(&tile.values.word(part * 4 + lane, row, i), values, 16);
+      auto& word = tile.values.word(part * 4 + group, row, lane / 2);
+      __builtin_memcpy(reinterpret_cast<char*>(&word) + lane % 2 * 8, values,
+                       8);
     }
   }
 }
@@ -149,6 +155,8 @@ __global__ __launch_bounds__(512, 2) void moe_kquant_prefill(
     unpack(w, weights[(base + tid / 4) * blocks + block], tid / 4, tid % 4);
     __syncthreads();
 
+    // Integer scale operands fit in 8 bits and each dot is bounded by
+    // 32 * 32 * 128, so signed 24-bit multiplies retain the full product.
     // Match the existing MMQ order: two groups share a final block scale.
 #pragma unroll 1
     for (int pair = 0; pair < 4; ++pair) {
@@ -172,13 +180,13 @@ __global__ __launch_bounds__(512, 2) void moe_kquant_prefill(
               const int shift = (group % 4) * 8;
               const int scale = (w.scales[group / 4][r] >> shift) & 255;
               const int bias = (w.scales[group / 4 + 2][r] >> shift) & 255;
-              dots[j][l] += ds.x * (scale * dot16(a1, b1, lo));
+              dots[j][l] += ds.x * __mul24(scale, dot16(a1, b1, lo));
               mins[j][l] += ds.y * bias;
             } else {
               const unsigned sc = w.scales[pair][r] >> (i * 16);
               const int hi = dot16(a1, b1);
-              dots[j][l] += ds.x * (static_cast<int8_t>(sc) * lo +
-                                    static_cast<int8_t>(sc >> 8) * hi);
+              dots[j][l] += ds.x * (__mul24(static_cast<int8_t>(sc), lo) +
+                                    __mul24(static_cast<int8_t>(sc >> 8), hi));
             }
           }
         }
