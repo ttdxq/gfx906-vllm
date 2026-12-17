@@ -1491,6 +1491,24 @@ def test_qsa_sparse_paged_int8_attention_matches_reference(
             v_scale_cache=v_scale_cache.contiguous(),
         )
         torch.testing.assert_close(actual, original, rtol=0, atol=0)
+        if num_rows == 257 and group_size == 8:
+            # Cross the 4096-row dispatch boundary while retaining the same
+            # page mapping, causal masks and reference for every query.
+            repeats = 16
+            long_output = qsa_ops.qsa_sparse_paged_attention(
+                q.repeat(repeats, 1, 1),
+                k_cache,
+                v_cache,
+                logical_indices.repeat(repeats, 1),
+                block_table,
+                token_to_req.repeat(repeats),
+                query_positions=query_positions.repeat(repeats),
+                k_scale_cache=k_scale_cache,
+                v_scale_cache=v_scale_cache,
+            )
+            torch.testing.assert_close(
+                long_output, original.repeat(repeats, 1, 1), rtol=0, atol=0
+            )
 
 
 @requires_qsa_kernels

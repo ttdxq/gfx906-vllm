@@ -639,9 +639,10 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     PACKED_INT8: tl.constexpr = False,
     CACHE_WORD_OFFSETS: tl.constexpr = False,
     TRANSPOSE_PV: tl.constexpr = False,
+    KV_HEADS_FIRST: tl.constexpr = False,
 ) -> None:
-    row = tl.program_id(0)
-    kv_head = tl.program_id(1)
+    row = tl.program_id(1) if KV_HEADS_FIRST else tl.program_id(0)
+    kv_head = tl.program_id(0) if KV_HEADS_FIRST else tl.program_id(1)
     split_id = tl.program_id(2)
     if not CACHE_WORD_OFFSETS:
         request = tl.load(token_to_req_ptr + row)
@@ -1354,9 +1355,12 @@ def qsa_mqa_paged(
             num_warps=rows_warps,
         )
         return logits, visible_blocks
-    # A narrow query tile shares history keys without the register pressure
-    # of the default matrix tile on gfx906.
-    block_m, block_n, warps = (8, 64, 2) if tiled_gfx906 else (16, 64, 4)
+    # The gfx906 single-request specialization can reuse each key across
+    # 16 queries without spilling. Keep mixed-request tiles narrow.
+    single_request = tiled_gfx906 and page_table.shape[0] == 1
+    block_m = 8 if tiled_gfx906 and not single_request else 16
+    block_n = 64
+    warps = 2 if tiled_gfx906 else 4
     grid = (triton.cdiv(q.shape[0], block_m), triton.cdiv(columns, block_n))
     launch_qsa(
         _qsa_mqa_paged_kernel,
@@ -1394,7 +1398,7 @@ def qsa_mqa_paged(
         UPCAST_FP8=(
             q.dtype == current_platform.fp8_dtype() and get_cdna_version() != 3
         ),
-        SINGLE_REQUEST=tiled_gfx906 and page_table.shape[0] == 1,
+        SINGLE_REQUEST=single_request,
         DOT_K_TILE=16 if tiled_gfx906 else 0,
         num_warps=warps,
     )
@@ -1966,6 +1970,20 @@ def qsa_sparse_paged_attention(
         )
 
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
+    # Pair the KV heads of each query. Transposing the narrow PV dot here
+    # removes spills with two waves and a single pipeline stage on gfx906.
+    kv_heads_first = (
+        packed_int8
+        and use_word_offsets
+        and group_size == 8
+        and block_n == 16
+        and num_splits == 1
+        and k_cache.shape[2] == 2
+        and 4096 <= q.shape[0] <= 65535
+    )
+    if kv_heads_first:
+        partial_grid = (k_cache.shape[2], q.shape[0], num_splits)
+        transpose_pv = True
     partial_kernel = (
         _qsa_sparse_paged_gqa_int8_gfx906_kernel
         if use_gfx906_int8 or (is_int4 and on_gfx906())
@@ -2021,6 +2039,7 @@ def qsa_sparse_paged_attention(
         PACKED_INT8=packed_int8,
         CACHE_WORD_OFFSETS=use_word_offsets,
         TRANSPOSE_PV=transpose_pv,
+        KV_HEADS_FIRST=kv_heads_first,
         num_warps=partial_warps,
         num_stages=partial_stages,
         **launch_options,
