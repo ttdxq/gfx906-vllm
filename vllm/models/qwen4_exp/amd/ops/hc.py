@@ -6,6 +6,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.tile import use_gfx906_inner_grid
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -134,11 +135,12 @@ def _hc_gate_mix_kernel(
     HC: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
+    TILES_FIRST: tl.constexpr = False,
 ) -> None:
     HC_DIM: tl.constexpr = DIM // HC
 
-    row = tl.program_id(0).to(tl.int64)
-    tile_id = tl.program_id(1)
+    row = (tl.program_id(1) if TILES_FIRST else tl.program_id(0)).to(tl.int64)
+    tile_id = tl.program_id(0) if TILES_FIRST else tl.program_id(1)
     offs_inner = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs_inner < HC_DIM
 
@@ -170,7 +172,10 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
     HC_DIM = DIM // hc_count
     out = x.new_empty(N, HC_DIM)
     BLOCK_SIZE = 512
-    _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, BLOCK_SIZE))](
+    tiles_first = x.dtype == torch.float16 and use_gfx906_inner_grid(N)
+    tiles = triton.cdiv(HC_DIM, BLOCK_SIZE)
+    grid = (tiles, N) if tiles_first else (N, tiles)
+    _hc_gate_mix_kernel[grid](
         x,
         gate,
         out,
@@ -181,6 +186,7 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
         hc_count,
         BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        TILES_FIRST=tiles_first,
     )
     return out
 
@@ -282,13 +288,14 @@ def _hc_combine_norm_kernel(
     EPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
+    STREAMS_FIRST: tl.constexpr = False,
 ) -> None:
     HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
     NUM_TILES: tl.constexpr = triton.cdiv(HC_DIM, BLOCK_SIZE)
     NUM_TILES_PAD: tl.constexpr = triton.next_power_of_2(NUM_TILES)
 
-    row = tl.program_id(0).to(tl.int64)
-    stream = tl.program_id(1)
+    row = (tl.program_id(1) if STREAMS_FIRST else tl.program_id(0)).to(tl.int64)
+    stream = tl.program_id(0) if STREAMS_FIRST else tl.program_id(1)
     offs_hc = tl.arange(0, HC_PAD)
     mask_hc = offs_hc < HC
     tile_ids = tl.arange(0, NUM_TILES_PAD)
@@ -338,6 +345,8 @@ def _hc_combine_norm(
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
+    *,
+    pad_for_projection: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     N, DIM = residual.shape
     assert DIM % hc_count == 0
@@ -351,9 +360,17 @@ def _hc_combine_norm(
     assert norm_weight.numel() in (hc_dim, DIM)
 
     out = residual.new_empty(residual.shape)
-    y = residual.new_empty(residual.shape)
     BLOCK_SIZE = 512
-    _hc_combine_norm_kernel[(N, hc_count)](
+    streams_first = residual.dtype == torch.float16 and use_gfx906_inner_grid(N)
+    # Break the 16 KiB row stride for the following skinny GEMM. Only the
+    # fused mix consumes this view directly; the public op returns dense rows.
+    if pad_for_projection and streams_first and N >= 8192 and DIM == 8192:
+        y = residual.new_empty((N, DIM + 8))[:, :DIM]
+    else:
+        y = residual.new_empty(residual.shape)
+
+    grid = (hc_count, N) if streams_first else (N, hc_count)
+    _hc_combine_norm_kernel[grid](
         block_output,
         residual,
         injection_logits,
@@ -371,6 +388,7 @@ def _hc_combine_norm(
         EPS=eps,
         BLOCK_SIZE=BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        STREAMS_FIRST=streams_first,
     )
     return out, y
 

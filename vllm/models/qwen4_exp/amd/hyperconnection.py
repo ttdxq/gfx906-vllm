@@ -118,7 +118,15 @@ def _hc_decode_mix(
         xn = _grouped_gemma_rmsnorm(residual, norm, eps, count)
     else:
         assert injection is not None
-        state, xn = _hc_combine_norm(residual, block, injection, norm, eps, count)
+        state, xn = _hc_combine_norm(
+            residual,
+            block,
+            injection,
+            norm,
+            eps,
+            count,
+            pad_for_projection=down.shape[0] == 272,
+        )
     if gemv and 1 <= tokens <= 16:
         projected = _hc_gemv(xn, down)
     else:
