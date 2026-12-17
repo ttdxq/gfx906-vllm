@@ -140,6 +140,17 @@ __global__ __launch_bounds__(512, 2) void moe_kquant_prefill(
   constexpr int token_step = 64 / row_step;
   const int token = Tokens == 64 ? tid / 64 * 8 + tid % 64 / 32 : tid % 64 / 8;
   const int row = Tokens == 64 ? tid % 32 : tid / 64 * 16 + tid % 8;
+  // A wave can cover eight padded routes at an expert boundary. Keep all
+  // lanes in the cooperative loads and barriers, but skip unused dot products.
+  int pairs = 4;
+  if constexpr (Tokens == 64) {
+    bool active = false;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      active |= ids[token + j * token_step] < args.tokens * args.top_k;
+    }
+    pairs = active ? 4 : 0;
+  }
   float sums[4][columns] = {};
   for (int block = 0; block < blocks; ++block) {
     if (tid < Tokens * 8) {
@@ -159,7 +170,7 @@ __global__ __launch_bounds__(512, 2) void moe_kquant_prefill(
     // 32 * 32 * 128, so signed 24-bit multiplies retain the full product.
     // Match the existing MMQ order: two groups share a final block scale.
 #pragma unroll 1
-    for (int pair = 0; pair < 4; ++pair) {
+    for (int pair = 0; pair < pairs; ++pair) {
       float dots[4][columns] = {}, mins[4][columns] = {};
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
