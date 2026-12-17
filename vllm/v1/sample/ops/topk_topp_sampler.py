@@ -31,6 +31,19 @@ def register_top_k_top_p_warmups() -> None:
         topk_topp_triton.register_warmups()
 
 
+def _use_gfx906_scan(rows: int, vocab: int) -> bool:
+    if (
+        HAS_TRITON
+        and current_platform.is_rocm()
+        and 2 <= rows <= 4
+        and 32768 <= vocab <= 262144
+    ):
+        from vllm.platforms.rocm import on_gfx906
+
+        return on_gfx906()
+    return False
+
+
 def maybe_reserve_topk_topp_workspace(
     vllm_config: "VllmConfig", device: torch.device, vocab_size: int
 ) -> None:
@@ -39,10 +52,16 @@ def maybe_reserve_topk_topp_workspace(
     memory profiling counts it."""
     if not HAS_TRITON:
         return
-    if not topk_topp_triton.is_supported(vocab_size):
-        return
     spec = vllm_config.speculative_config
     if spec is None:
+        return
+    if _use_gfx906_scan(2, vocab_size):
+        # The single-request dummy sampler only exercises the one-row scan.
+        from vllm.v1.sample.ops.top_p_gfx906 import cumsum_
+
+        cumsum_(torch.zeros((2, vocab_size), dtype=torch.float32, device=device))
+        return
+    if not topk_topp_triton.is_supported(vocab_size):
         return
     scheduler = vllm_config.scheduler_config
     rows_per_req = 1 + spec.num_speculative_tokens
@@ -223,6 +242,14 @@ def apply_top_k_top_p(
     if HAS_TRITON and topk_topp_triton.is_supported(logits.shape[-1]):
         return topk_topp_triton.apply_top_k_top_p_triton(logits, k, p)
 
+    if (
+        p is not None
+        and logits.is_cuda
+        and logits.dtype == torch.float32
+        and _use_gfx906_scan(*logits.shape)
+    ):
+        return _sort_and_mask_logits(logits, k, p, gfx906_scan=True)
+
     if current_platform.is_cpu() and current_platform.get_cpu_architecture() in (
         CpuArchEnum.ARM,
         CpuArchEnum.POWERPC,
@@ -276,9 +303,20 @@ def apply_top_k_top_p_pytorch(
 
 
 def _sort_and_mask_logits(
-    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+    logits: torch.Tensor,
+    k: torch.Tensor | None,
+    p: torch.Tensor | None,
+    *,
+    gfx906_scan: bool = False,
 ) -> torch.Tensor:
-    logits_sort, logits_idx = logits.sort(dim=-1, descending=False)
+    if gfx906_scan:
+        # Avoid the segmented sort for a few long rows on ROCm.
+        logits_sort = torch.empty_like(logits, memory_format=torch.contiguous_format)
+        logits_idx = torch.empty_like(logits_sort, dtype=torch.long)
+        for row in range(logits.shape[0]):
+            torch.sort(logits[row], out=(logits_sort[row], logits_idx[row]))
+    else:
+        logits_sort, logits_idx = logits.sort(dim=-1, descending=False)
 
     if k is not None:
         # Apply top-k.
@@ -291,8 +329,13 @@ def _sort_and_mask_logits(
     if p is not None:
         # Apply top-p.
         probs_sort = logits_sort.softmax(dim=-1)
-        probs_sum = torch.cumsum(probs_sort, dim=-1, out=probs_sort)
-        top_p_mask = probs_sum <= 1 - p.unsqueeze(dim=1)
+        if gfx906_scan:
+            from vllm.v1.sample.ops.top_p_gfx906 import cumsum_
+
+            cumsum_(probs_sort)
+        else:
+            torch.cumsum(probs_sort, dim=-1, out=probs_sort)
+        top_p_mask = probs_sort <= 1 - p.unsqueeze(dim=1)
         # at least one
         top_p_mask[:, -1] = False
         logits_sort.masked_fill_(top_p_mask, -float("inf"))
