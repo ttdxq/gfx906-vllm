@@ -160,6 +160,10 @@ static bool ggml_moe_prefill_launch(const GGUFMoePrefillArgs& args,
       const bool large_batch = args.tokens * args.top_k >= 32768;
       const bool down = args.cols == 512 && args.rows == 2048;
       const bool gate = args.cols == 2048 && args.rows == 1024;
+      if (large_batch && args.type == 12 && gate) {
+        ggml_moe_prefill_q4(args, stream);
+        return true;
+      }
       if (large_batch && args.type == 13 && (gate || down)) {
         ggml_moe_prefill_q5(args, stream);
         return true;

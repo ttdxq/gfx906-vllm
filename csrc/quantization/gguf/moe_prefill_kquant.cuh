@@ -26,7 +26,8 @@ struct ActivationTile {
   half2 ds[8][32];
 };
 
-__device__ void unpack(WeightTile& tile, const block_q5_K& block, int row,
+template <typename Weight>
+__device__ void unpack(WeightTile& tile, const Weight& block, int row,
                        int lane) {
   if (lane == 0) {
     tile.dm[row] = block.dm;
@@ -42,7 +43,9 @@ __device__ void unpack(WeightTile& tile, const block_q5_K& block, int row,
   }
   unsigned high[4];
   const int half_group = lane % 2;
-  __builtin_memcpy(high, block.qh + half_group * 16, 16);
+  if constexpr (std::is_same_v<Weight, block_q5_K>) {
+    __builtin_memcpy(high, block.qh + half_group * 16, 16);
+  }
 #pragma unroll
   for (int pair = lane / 2; pair < 4; pair += 2) {
     unsigned low[4];
@@ -53,8 +56,10 @@ __device__ void unpack(WeightTile& tile, const block_q5_K& block, int row,
       unsigned values[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        values[j] = ((low[j] >> (4 * i)) & 0x0f0f0f0f) |
-                    (((high[j] >> group) << 4) & 0x10101010);
+        values[j] = (low[j] >> (4 * i)) & 0x0f0f0f0f;
+        if constexpr (std::is_same_v<Weight, block_q5_K>) {
+          values[j] |= ((high[j] >> group) << 4) & 0x10101010;
+        }
       }
       __builtin_memcpy(&tile.values[group][row].words[half_group], values, 16);
     }
@@ -99,7 +104,7 @@ __device__ int dot16(int4 a, int4 b, int sum = 0) {
 template <typename Weight>
 __global__ __launch_bounds__(512, 2) void moe_kquant_prefill(
     GGUFMoePrefillArgs args) {
-  constexpr bool q5 = std::is_same_v<Weight, block_q5_K>;
+  constexpr bool has_min = !std::is_same_v<Weight, block_q6_K>;
   __shared__ WeightTile w;
   __shared__ ActivationTile x;
   const int route_base = blockIdx.y * 32;
@@ -145,7 +150,7 @@ __global__ __launch_bounds__(512, 2) void moe_kquant_prefill(
             const int r = row + 8 * l;
             const auto& b = w.values[group][r].words;
             const int lo = dot16(a[0], b[0]);
-            if constexpr (q5) {
+            if constexpr (has_min) {
               const int shift = (group % 4) * 8;
               const int scale = (w.scales[group / 4][r] >> shift) & 255;
               const int bias = (w.scales[group / 4 + 2][r] >> shift) & 255;
@@ -165,7 +170,7 @@ __global__ __launch_bounds__(512, 2) void moe_kquant_prefill(
 #pragma unroll
         for (int l = 0; l < 2; ++l) {
           const float2 dm = __half22float2(w.dm[row + 8 * l]);
-          if constexpr (q5) {
+          if constexpr (has_min) {
             sums[j][l] += dm.x * dots[j][l] - dm.y * mins[j][l];
           } else {
             sums[j][l] += dm.x * dots[j][l];

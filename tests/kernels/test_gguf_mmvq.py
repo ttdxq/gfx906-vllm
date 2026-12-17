@@ -724,7 +724,12 @@ def test_grouped_moe_prefill_tiles_match_legacy(qtype, block_size, tokens, top_k
 
 @pytest.mark.parametrize(
     "qtype,rows,cols,top_k",
-    [(13, 1024, 2048, 8), (13, 2048, 512, 1), (14, 2048, 512, 1)],
+    [
+        (12, 1024, 2048, 8),
+        (13, 1024, 2048, 8),
+        (13, 2048, 512, 1),
+        (14, 2048, 512, 1),
+    ],
 )
 @torch.inference_mode()
 def test_large_kquant_moe_prefill_matches_smaller_batches(qtype, rows, cols, top_k):
