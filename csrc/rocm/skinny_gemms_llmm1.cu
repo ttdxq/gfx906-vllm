@@ -346,7 +346,103 @@ __global__ __launch_bounds__(64) void qwen4exp_hc_up_dot_kernel(
 #endif
 }
 
+// Reuse each activation vector for two output rows. A zero accumulator
+// makes dot2 match the first pairwise add of the FP32 reduction tree.
+template <int Tokens>
+__global__ __launch_bounds__(256) void gfx906_gemv_kernel(
+    const float4* __restrict__ x, const float4* __restrict__ weight,
+    half* __restrict__ out) {
+#if defined(__gfx906__)
+  constexpr int vectors = 4096 / 8;
+  const int row = blockIdx.x * 2;
+  const int tid = threadIdx.x;
+  float acc[2][Tokens][2];
+  #pragma unroll
+  for (int tile = 0; tile < 2; ++tile) {
+    const int i = tid + tile * 256;
+  #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      const float4 w = weight[(row + n) * vectors + i];
+      const auto* wh = reinterpret_cast<const half2*>(&w);
+  #pragma unroll
+      for (int token = 0; token < Tokens; ++token) {
+        const float4 a = x[token * vectors + i];
+        const auto* ah = reinterpret_cast<const half2*>(&a);
+        float pairs[4];
+  #pragma unroll
+        for (int j = 0; j < 4; ++j)
+          pairs[j] = __builtin_amdgcn_fdot2(wh[j], ah[j], 0.f, false);
+        acc[n][token][tile] = (pairs[0] + pairs[1]) + (pairs[2] + pairs[3]);
+      }
+    }
+  }
+  __shared__ float partial[2][Tokens][4];
+  #pragma unroll
+  for (int n = 0; n < 2; ++n) {
+  #pragma unroll
+    for (int token = 0; token < Tokens; ++token) {
+      float sum = acc[n][token][0] + acc[n][token][1];
+      for (int mask = 32; mask; mask >>= 1) sum += __shfl_xor(sum, mask, 64);
+      if ((tid & 63) == 0) partial[n][token][tid >> 6] = sum;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+  #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+  #pragma unroll
+      for (int token = 0; token < Tokens; ++token) {
+        const auto& p = partial[n][token];
+        const float sum = (p[0] + p[2]) + (p[1] + p[3]);
+        out[token * gridDim.x * 2 + row + n] = __float2half_rn(sum);
+      }
+    }
+  }
+#endif
+}
+
 }  // namespace
+
+torch::Tensor gfx906_gemv(const at::Tensor& x, const at::Tensor& weight) {
+  const auto valid = [](const at::Tensor& t) {
+    return t.is_cuda() && t.dim() == 2 && t.size(1) == 4096 &&
+           t.scalar_type() == at::kHalf && t.is_contiguous() &&
+           reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
+  };
+  TORCH_CHECK(valid(x) && valid(weight) && x.device() == weight.device(),
+              "gfx906 GEMV requires aligned, contiguous FP16 matrices of "
+              "width 4096 on the same GPU");
+  const int64_t rows = weight.size(0);
+  TORCH_CHECK(x.size(0) >= 2 && x.size(0) <= 4 && rows >= 1024 &&
+                  rows <= 8192 && rows % 2 == 0,
+              "gfx906 GEMV requires 2-4 tokens and 1024-8192 even rows");
+  const at::cuda::OptionalCUDAGuard guard(device_of(x));
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(std::string(props->gcnArchName).find("gfx906") == 0 &&
+                  props->warpSize == 64,
+              "gfx906 GEMV requires gfx906 wave64 execution");
+  auto out = torch::empty({x.size(0), rows}, x.options());
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const auto launch = [&]<int Tokens>() {
+    gfx906_gemv_kernel<Tokens><<<rows / 2, 256, 0, stream>>>(
+        static_cast<const float4*>(x.data_ptr()),
+        static_cast<const float4*>(weight.data_ptr()),
+        static_cast<half*>(out.data_ptr()));
+  };
+  switch (x.size(0)) {
+    case 2:
+      launch.template operator()<2>();
+      break;
+    case 3:
+      launch.template operator()<3>();
+      break;
+    case 4:
+      launch.template operator()<4>();
+      break;
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
     torch::Tensor residual, std::optional<torch::Tensor> block,

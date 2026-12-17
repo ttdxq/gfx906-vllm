@@ -345,6 +345,24 @@ def test_gguf_f16_gdn_out_proj_gemv_matches_mm(tokens: int, rows: int, cols: int
     assert not used_gemv
 
 
+@pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 wave64 dot2")
+@pytest.mark.parametrize("tokens", [2, 3, 4])
+@torch.inference_mode()
+def test_gdn_gemv_matches_fp32_reduction_order(tokens):
+    from vllm.model_executor.layers.utils import _small_m_gemv
+
+    torch.manual_seed(7319)
+    x = torch.randn(tokens, 4096, device="cuda", dtype=torch.float16)
+    weight = torch.randn(2048, 4096, device="cuda", dtype=torch.float16)
+    expected = _small_m_gemv(x, weight)
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as profile:
+        actual = _fused_mul_mat_gguf(x, weight, WeightType.F16)
+    assert any(e.key == "_rocm_C::gfx906_gemv" for e in profile.key_averages())
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("tokens", [1, 4, 5, 8, 9])
 @pytest.mark.parametrize("rows,cols", [(2560, 3072), (2048, 4096)])
 @torch.inference_mode()
