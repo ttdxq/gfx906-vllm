@@ -1,7 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+
+def use_gfx906_inner_grid(num_tokens: int) -> bool:
+    """Map adjacent workgroups to contiguous heads/features for long prefills.
+
+    On gfx906, stepping through many tokens at the same feature offset is
+    particularly slow for power-of-two row strides. Keep grid.y within 65535.
+    """
+    if not current_platform.is_rocm() or not 1024 <= num_tokens <= 65535:
+        return False
+    from vllm.platforms.rocm import on_gfx906
+
+    return on_gfx906()
 
 
 @triton.jit

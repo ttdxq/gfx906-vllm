@@ -13,7 +13,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.triton_utils.tile import tile_pointers
+from vllm.triton_utils.tile import tile_pointers, use_gfx906_inner_grid
 
 from .index import prepare_chunk_indices
 from .utils import GFX906_GDN_TRITON_PREFILL_ENABLED, gdn_autotune
@@ -112,8 +112,10 @@ def recompute_w_u_fwd_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    HEADS_FIRST: tl.constexpr = False,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    i_t = tl.program_id(1) if HEADS_FIRST else tl.program_id(0)
+    i_bh = tl.program_id(0) if HEADS_FIRST else tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -199,7 +201,9 @@ def recompute_w_u_fwd(
 
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
-    recompute_w_u_fwd_kernel[(NT, B * H)](
+    heads_first = k.dtype == torch.float16 and use_gfx906_inner_grid(T)
+    grid = (B * H, NT) if heads_first else (NT, B * H)
+    recompute_w_u_fwd_kernel[grid](
         k=k,
         v=v,
         beta=beta,
@@ -217,5 +221,6 @@ def recompute_w_u_fwd(
         BT=BT,
         BK=BK,
         BV=BV,
+        HEADS_FIRST=heads_first,
     )
     return w, u

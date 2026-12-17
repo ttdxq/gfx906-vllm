@@ -14,7 +14,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.triton_utils.tile import tile_pointers
+from vllm.triton_utils.tile import tile_pointers, use_gfx906_inner_grid
 
 from .index import prepare_chunk_indices
 from .op import exp
@@ -134,8 +134,11 @@ def chunk_fwd_kernel_o(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    HEADS_FIRST: tl.constexpr = False,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_v = tl.program_id(0)
+    i_t = tl.program_id(2) if HEADS_FIRST else tl.program_id(1)
+    i_bh = tl.program_id(1) if HEADS_FIRST else tl.program_id(2)
     i_b, i_h = i_bh // H, i_bh % H
 
     if IS_VARLEN:
@@ -241,9 +244,11 @@ def chunk_fwd_o(
         )
 
     o = torch.empty_like(v)
+    heads_first = k.dtype == torch.float16 and use_gfx906_inner_grid(T)
 
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), NT, B * H)
+        nv = triton.cdiv(V, meta["BV"])
+        return (nv, B * H, NT) if heads_first else (nv, NT, B * H)
 
     chunk_fwd_kernel_o[grid](
         q,
@@ -261,5 +266,6 @@ def chunk_fwd_o(
         K=K,
         V=V,
         BT=BT,
+        HEADS_FIRST=heads_first,
     )
     return o

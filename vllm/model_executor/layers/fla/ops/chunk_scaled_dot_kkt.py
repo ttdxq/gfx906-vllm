@@ -12,7 +12,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.triton_utils.tile import tile_pointers
+from vllm.triton_utils.tile import tile_pointers, use_gfx906_inner_grid
 
 from .index import prepare_chunk_indices
 from .op import exp
@@ -105,8 +105,10 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_G: tl.constexpr,
+    HEADS_FIRST: tl.constexpr = False,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    i_t = tl.program_id(1) if HEADS_FIRST else tl.program_id(0)
+    i_bh = tl.program_id(0) if HEADS_FIRST else tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -206,7 +208,9 @@ def chunk_scaled_dot_kkt_fwd(
         )
 
     A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
-    chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](
+    heads_first = k.dtype == torch.float16 and use_gfx906_inner_grid(T)
+    grid = (B * H, NT) if heads_first else (NT, B * H)
+    chunk_scaled_dot_kkt_fwd_kernel[grid](
         k=k,
         g=g,
         beta=beta,
@@ -218,5 +222,6 @@ def chunk_scaled_dot_kkt_fwd(
         Hg=Hg,
         K=K,
         BT=BT,
+        HEADS_FIRST=heads_first,
     )
     return A
