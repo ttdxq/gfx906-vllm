@@ -748,16 +748,17 @@ def test_large_kquant_moe_prefill_matches_smaller_batches(qtype, rows, cols, top
     ids[::3] = 0
     x = torch.randn(tokens, cols, dtype=torch.float16, device="cuda") * 0.1
 
-    def run(batch, routes):
-        aligned = moe_align_block_size(routes, 32, experts)
+    def run(batch, routes, tile=32):
+        aligned = moe_align_block_size(routes, tile, experts)
         return ops.ggml_moe_a8(
-            batch, weight, *aligned, qtype, rows, top_k, batch.shape[0], block_size=32
+            batch, weight, *aligned, qtype, rows, top_k, batch.shape[0], block_size=tile
         )
 
     half = tokens // 2
     expected = torch.cat([run(x[:half], ids[:half]), run(x[half:], ids[half:])])
-    actual = run(x, ids)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for tile in (32, 64):
+        actual = run(x, ids, tile)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("qtype", [12, 13, 14])

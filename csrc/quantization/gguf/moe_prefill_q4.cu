@@ -3,6 +3,7 @@
 
 #include "moe_prefill_kquant.cuh"
 
-void ggml_moe_prefill_q4(const GGUFMoePrefillArgs& args, cudaStream_t stream) {
-  launch_kquant_prefill<block_q4_K>(args, stream);
+void ggml_moe_prefill_q4(const GGUFMoePrefillArgs& args, int tokens,
+                         cudaStream_t stream) {
+  launch_kquant_prefill<block_q4_K>(args, tokens, stream);
 }

@@ -1045,6 +1045,13 @@ def _gguf_moe_prefill_token_tile(
         return 32
     if quant_type in (2, 3, 10, 12, 13, 14, 20, 23) and routed_tokens < 48 * experts:
         return 0
+    # Amortize unpacking across 64 routes when padding is a small fraction
+    # of the batch. Both projections can reuse the same route alignment.
+    if routed_tokens >= max(32768, 192 * experts) and (
+        (quant_type in (12, 13) and x.shape[1] == 2048 and rows == 1024)
+        or (quant_type in (13, 14) and x.shape[1] == 512 and rows == 2048)
+    ):
+        return 64
     # Q4/Q5 reuse packed blocks efficiently across 64 tokens. IQ/K loaders
     # expand blocks in LDS and favor 32 tokens under uneven expert routing.
     if quant_type in (2, 3, 6, 7):

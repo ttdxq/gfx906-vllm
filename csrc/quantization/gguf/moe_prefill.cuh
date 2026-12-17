@@ -147,7 +147,7 @@ template <int TOKEN_TILE>
 static bool ggml_moe_prefill_launch(const GGUFMoePrefillArgs& args,
                                     cudaStream_t stream) {
 #ifdef USE_ROCM
-  if constexpr (TOKEN_TILE == 32) {
+  {
     // Reuse each routed Q8 activation across four output rows per lane.
     const bool q6_down =
         args.type == 14 && args.cols <= 512 && args.rows >= 1024;
@@ -155,34 +155,36 @@ static bool ggml_moe_prefill_launch(const GGUFMoePrefillArgs& args,
         args.rows % 128 == 0 &&
         std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
             .starts_with("gfx906")) {
-      const dim3 grid(args.rows / 128, (args.padded_tokens + 31) / 32);
-      const dim3 threads(32, 8);
       const bool large_batch = args.tokens * args.top_k >= 32768;
       const bool down = args.cols == 512 && args.rows == 2048;
       const bool gate = args.cols == 2048 && args.rows == 1024;
       if (large_batch && args.type == 12 && gate) {
-        ggml_moe_prefill_q4(args, stream);
+        ggml_moe_prefill_q4(args, TOKEN_TILE, stream);
         return true;
       }
       if (large_batch && args.type == 13 && (gate || down)) {
-        ggml_moe_prefill_q5(args, stream);
+        ggml_moe_prefill_q5(args, TOKEN_TILE, stream);
         return true;
       }
       if (large_batch && args.type == 14 && down) {
-        ggml_moe_prefill_q6(args, stream);
+        ggml_moe_prefill_q6(args, TOKEN_TILE, stream);
         return true;
       }
-      if (args.type == 12) {
-        ggml_moe_prefill_kernel<32, false, 12, 128>
-            <<<grid, threads, 0, stream>>>(args);
-      } else if (args.type == 13) {
-        ggml_moe_prefill_kernel<32, false, 13, 128>
-            <<<grid, threads, 0, stream>>>(args);
-      } else {
-        ggml_moe_prefill_kernel<32, false, 14, 128>
-            <<<grid, threads, 0, stream>>>(args);
+      if constexpr (TOKEN_TILE == 32) {
+        const dim3 grid(args.rows / 128, (args.padded_tokens + 31) / 32);
+        const dim3 threads(32, 8);
+        if (args.type == 12) {
+          ggml_moe_prefill_kernel<32, false, 12, 128>
+              <<<grid, threads, 0, stream>>>(args);
+        } else if (args.type == 13) {
+          ggml_moe_prefill_kernel<32, false, 13, 128>
+              <<<grid, threads, 0, stream>>>(args);
+        } else {
+          ggml_moe_prefill_kernel<32, false, 14, 128>
+              <<<grid, threads, 0, stream>>>(args);
+        }
+        return true;
       }
-      return true;
     }
   }
 #endif
