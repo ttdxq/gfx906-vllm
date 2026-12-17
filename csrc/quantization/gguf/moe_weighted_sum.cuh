@@ -11,6 +11,58 @@
 #include "moe_subwarp.h"
 #include "moe_weighted_sum.h"
 
+#ifdef USE_ROCM
+// Two K blocks fit in one wave (Q6_K) or half a wave (Q5_K). Keep two
+// independent routes in flight and accumulate their products in expert order.
+template <typename Weight, int Lanes, vec_dot_q_cuda_t Dot>
+static __global__ void moe_vec_q_weighted_sum_pair(
+    const Weight* __restrict__ weights, const block_q8_1* __restrict__ x,
+    const int* __restrict__ ids, const float* __restrict__ gains,
+    c10::Half* __restrict__ dst) {
+  constexpr int rows = 2048;
+  constexpr int top_k = 8;
+  constexpr int q8_blocks = QK_K / QK8_1;
+  const int row = blockIdx.x * blockDim.y + threadIdx.y;
+  const int token = blockIdx.y;
+  const int block = threadIdx.x / (Lanes / 2);
+  const int iqs = threadIdx.x % (Lanes / 2) * (64 / Lanes);
+  c10::Half total = 0;
+  for (int k = 0; k < top_k; k += 2) {
+    float partial[2] = {};
+    float scale[2];
+    bool active[2];
+  #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int route = token * top_k + k + i;
+      const int expert = ids[route];
+      active[i] = expert >= 0;
+      scale[i] = gains[route];
+      // Keep both loads independent. Padding reads expert zero and contributes
+      // nothing to the sum.
+      const auto* w = weights + (max(expert, 0) * rows + row) * 2 + block;
+      const auto* y = x + (route * 2 + block) * q8_blocks;
+      // Keep the final scale multiply separate from the first shuffle add.
+      partial[i] = __fadd_rn(0.f, Dot(w, y, iqs));
+    }
+  #pragma unroll
+    for (int mask = Lanes / 2; mask > 0; mask >>= 1) {
+  #pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        partial[i] += VLLM_SHFL_XOR_SYNC(partial[i], mask);
+      }
+    }
+  #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      if (active[i]) {
+        const auto value = static_cast<c10::Half>(partial[i]);
+        total += static_cast<c10::Half>(static_cast<float>(value) * scale[i]);
+      }
+    }
+  }
+  if (threadIdx.x == 0) dst[token * rows + row] = total;
+}
+#endif
+
 template <typename scalar_t, typename weight_t, int qk, int qi,
           typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda,
           int LANES>
@@ -86,6 +138,24 @@ static void moe_vec_q_weighted_sum_cuda(const void* vx, const void* vy,
   };
 #ifdef USE_ROCM
   const int lanes = moe_vec_subwarp_lanes<qk, qi, vdr>(ncols);
+  if constexpr (std::is_same_v<scalar_t, c10::Half> &&
+                std::is_same_v<weight_t, float> &&
+                (std::is_same_v<block_q_t, block_q5_K> ||
+                 std::is_same_v<block_q_t, block_q6_K>)) {
+    constexpr int width = 2 * (qi / vdr);
+    constexpr int rows = 128 / width;
+    if (tokens <= 4 && top_k == 8 && ncols == 512 && nrows == 2048 &&
+        token_stride == 16 * sizeof(block_q8_1) / sizeof(int) &&
+        (width == 64 || lanes == width) &&
+        std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
+            .starts_with("gfx906")) {
+      moe_vec_q_weighted_sum_pair<block_q_t, width, vec_dot_q_cuda>
+          <<<dim3(nrows / rows, tokens), dim3(width, rows), 0, stream>>>(
+              static_cast<const block_q_t*>(vx),
+              static_cast<const block_q8_1*>(vy), topk_ids, weights, dst);
+      return;
+    }
+  }
   if constexpr (qi / vdr <= 16) {
     if (lanes == 16) return launch.template operator()<16>();
   }

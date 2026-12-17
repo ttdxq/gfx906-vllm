@@ -351,6 +351,45 @@ def test_native_gguf_moe_decode_weighted_subwarps(monkeypatch, qtype, dtype):
                 ids.copy_(ids.roll(1, 1))
 
 
+@pytest.mark.parametrize("qtype", [13, 14])  # Q5_K and Q6_K
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4])
+@torch.inference_mode()
+def test_native_gguf_moe_decode_weighted_pairs(qtype, tokens):
+    """Replaying new routes must retain the original per-expert FP16 rounding."""
+    torch.manual_seed(7319)
+    rows, cols, top_k = 2048, 512, 8
+    w = _packed_moe_test_weights(qtype, 8, rows, cols)
+    dtype = torch.float16
+    x = torch.randn(5 * top_k, cols, device="cuda", dtype=dtype) * 0.01
+    quant = ops.ggml_quantize_row_q8_1(x)
+    ids = torch.randint(0, 8, (5, top_k), dtype=torch.int32, device="cuda")
+    gains = torch.randn(5, top_k, device="cuda")
+    out = torch.empty(tokens, rows, device="cuda", dtype=dtype)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ops.ggml_moe_q8_vec_weighted_sum_out(
+            quant[: tokens * top_k],
+            w,
+            ids[:tokens],
+            gains[:tokens],
+            out,
+            top_k,
+            qtype,
+            rows,
+            tokens,
+            cols,
+        )
+    for inactive in ((), (0, 3, 6), tuple(range(top_k))):
+        ids[:, inactive] = -1
+        # Five tokens use the existing one-route-at-a-time kernel.
+        expected = ops.ggml_moe_q8_vec_weighted_sum(
+            quant, w, ids, gains, top_k, qtype, rows, 5, cols, dtype
+        )
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(out, expected[:tokens], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     "qtype,cols,rows,tokens",
     [
