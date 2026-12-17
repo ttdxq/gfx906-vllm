@@ -1972,11 +1972,15 @@ def qsa_sparse_paged_attention(
         )
 
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
-    # Pair the KV heads of each query. Transposing the narrow PV dot here
-    # removes spills with two waves and a single pipeline stage on gfx906.
+    # Pair each query's KV heads on long gfx906 prefill grids.
+    fp16_prefill = (
+        on_gfx906()
+        and q.dtype == k_cache.dtype == torch.float16
+        and head_dim == 256
+        and logical_indices.shape[1] > 1024
+    )
     kv_heads_first = (
-        packed_int8
-        and use_word_offsets
+        (fp16_prefill or (packed_int8 and use_word_offsets))
         and group_size == 8
         and block_n == 16
         and num_splits == 1
@@ -1985,7 +1989,9 @@ def qsa_sparse_paged_attention(
     )
     if kv_heads_first:
         partial_grid = (k_cache.shape[2], q.shape[0], num_splits)
-        transpose_pv = True
+        # Transposing PV avoids spills for packed INT8. Keep the FP16 dot layout.
+        transpose_pv = packed_int8
+        launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
     partial_kernel = (
         _qsa_sparse_paged_gqa_int8_gfx906_kernel
         if use_gfx906_int8 or (is_int4 and on_gfx906())
