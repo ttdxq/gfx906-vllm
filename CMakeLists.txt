@@ -396,6 +396,7 @@ set(VLLM_EXT_SRC
   "csrc/libtorch_stable/quantization/w8a8/fp8/common.cu"
   "csrc/libtorch_stable/quantization/fused_kernels/fused_layernorm_dynamic_per_token_quant.cu"
   "csrc/quantization/gguf/gguf_kernel.cu"
+  "csrc/quantization/gguf/q8_prefill.cu"
   "csrc/quantization/gguf/moe_prefill_32.cu"
   "csrc/quantization/gguf/moe_prefill_64.cu"
   "csrc/quantization/gguf/moe_vec_striped.cu"

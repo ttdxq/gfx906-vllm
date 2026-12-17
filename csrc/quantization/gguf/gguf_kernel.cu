@@ -25,6 +25,9 @@
 #include "moe_prefill.h"
 #include "moe_vec.cuh"
 #include "moe_weighted_sum.h"
+#ifdef USE_ROCM
+  #include "q8_prefill.h"
+#endif
 
 // Q8 gemv
 template <typename scalar_t, bool PREPARED = false, bool DUAL = false>
@@ -3077,6 +3080,18 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
             (scalar_t*)Y.data_ptr(), col, row, batch, padded, row, stream);
         break;
       case 8:
+#ifdef USE_ROCM
+        if (X.scalar_type() == at::kHalf && batch >= 4096 && batch <= 8192 &&
+            batch % 64 == 0 && row >= 512 && row % 128 == 0 && col == padded &&
+            col > 0 &&
+            std::string_view(
+                at::cuda::getCurrentDeviceProperties()->gcnArchName)
+                .starts_with("gfx906")) {
+          ggml_q8_prefill(W.data_ptr(), quant_X.data_ptr(), Y.data_ptr(), batch,
+                          row, col, stream);
+          break;
+        }
+#endif
         ggml_mul_mat_q8_0_q8_1_cuda(
             (void*)W.data_ptr(), (void*)quant_X.data_ptr(),
             (scalar_t*)Y.data_ptr(), col, row, batch, padded, row, stream);

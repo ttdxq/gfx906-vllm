@@ -1031,6 +1031,24 @@ def test_mmq_k_tail_ignores_adjacent_storage(qtype, cols, rows, num_tokens):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("tokens", "rows", "cols"), [(4096, 512, 512), (8192, 1024, 2048)]
+)
+@torch.inference_mode()
+def test_q8_0_mmq_full_tiles_match_partial_batch(tokens, rows, cols):
+    """The gfx906 FP16 tile must preserve the generic MMQ accumulation order."""
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    rng = np.random.default_rng(42)
+    packed = gguf.quantize(rng.standard_normal((rows, cols)).astype(np.float32), qtype)
+    weight = torch.tensor(packed, device="cuda")
+    torch.manual_seed(42)
+    x = torch.randn(tokens + 1, cols, device="cuda", dtype=torch.float16)
+    x[::64].zero_()
+    expected = ops.ggml_mul_mat_a8(weight, x, qtype, rows)[:-1]
+    actual = ops.ggml_mul_mat_a8(weight, x[:-1], qtype, rows)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @torch.inference_mode()
 def test_q8_0_mmq_overwrites_output_without_zero_fill(monkeypatch, dtype):
