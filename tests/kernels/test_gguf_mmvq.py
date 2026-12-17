@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from functools import lru_cache
 from pathlib import Path
@@ -682,7 +683,7 @@ def test_grouped_moe_prefill_tiles_match_legacy(qtype, block_size, tokens, top_k
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("qtype", [12, 13])
+@pytest.mark.parametrize("qtype", [12, 13, 14])
 @pytest.mark.parametrize("rows", [320, 384])
 def test_grouped_moe_prefill_k_tile_threshold(monkeypatch, qtype, rows):
     """Check the density boundary and a 64-aligned shard with a partial tile."""
@@ -690,12 +691,78 @@ def test_grouped_moe_prefill_k_tile_threshold(monkeypatch, qtype, rows):
     if gguf_layer.current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx906
 
-        wide = on_gfx906() and (qtype == 13 or rows % 128 == 0)
+        wide = on_gfx906() and (qtype in (13, 14) or rows % 128 == 0)
     monkeypatch.setenv("VLLM_GGUF_MOE_WIDE_MMQ", "1")
     x = torch.empty(1, 512, device="cuda", dtype=torch.float16)
     select = gguf_layer._gguf_moe_prefill_token_tile
     assert select(x, qtype, 48 * 13 - 1, 13, rows) == 0
     assert select(x, qtype, 48 * 13, 13, rows) == (32 if wide else 0)
+
+
+@pytest.mark.parametrize("cols,rows", [(256, 1024), (512, 2048)])
+@torch.inference_mode()
+def test_q6_k_dense_down_prefill_reuses_activation_across_output_rows(cols, rows):
+    """The gfx906 Q6_K large-N path matches legacy MMQ for routed down rows."""
+    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
+    qtype = gguf.GGMLQuantizationType.Q6_K
+    experts, tokens, top_k = 13, 257, 8
+    weight = _packed_moe_test_weights(qtype, experts, rows, cols)
+    torch.manual_seed(7319)
+    ids = torch.rand(tokens, experts, device="cuda").topk(top_k, dim=1).indices
+    ids = ids.to(torch.int32)
+    routed_x = (
+        torch.randn(tokens * top_k, cols, dtype=torch.float16, device="cuda") * 0.1
+    )
+
+    legacy_block = ops.ggml_moe_get_block_size(qtype)
+    legacy_aligned = moe_align_block_size(ids, legacy_block, experts)
+    expected = ops.ggml_moe_a8(
+        routed_x,
+        weight,
+        *legacy_aligned,
+        qtype,
+        rows,
+        1,
+        tokens * top_k,
+        block_size=0,
+    )
+
+    aligned = moe_align_block_size(ids, 32, experts)
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as profile:
+        actual = ops.ggml_moe_a8(
+            routed_x,
+            weight,
+            *aligned,
+            qtype,
+            rows,
+            1,
+            tokens * top_k,
+            block_size=32,
+        )
+        torch.accelerator.synchronize()
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    kernel_names = [
+        event.name
+        for event in profile.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+    ]
+    wide_kernel = any(
+        "ggml_moe_prefill_kernel<32,false,14,128>" in name.replace(" ", "")
+        for name in kernel_names
+    )
+    gfx906 = False
+    if gguf_layer.current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        gfx906 = on_gfx906()
+    assert wide_kernel == gfx906, kernel_names
 
 
 @pytest.mark.parametrize("qtype", [6, 12, 13, 17, 18, 21, 23])

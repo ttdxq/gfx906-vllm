@@ -149,7 +149,10 @@ static bool ggml_moe_prefill_launch(const GGUFMoePrefillArgs& args,
 #ifdef USE_ROCM
   if constexpr (TOKEN_TILE == 32) {
     // Reuse each routed Q8 activation across four output rows per lane.
-    if ((args.type == 12 || args.type == 13) && args.rows % 128 == 0 &&
+    const bool q6_down =
+        args.type == 14 && args.cols <= 512 && args.rows >= 1024;
+    if ((args.type == 12 || args.type == 13 || q6_down) &&
+        args.rows % 128 == 0 &&
         std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
             .starts_with("gfx906")) {
       const dim3 grid(args.rows / 128, (args.padded_tokens + 31) / 32);
@@ -157,8 +160,11 @@ static bool ggml_moe_prefill_launch(const GGUFMoePrefillArgs& args,
       if (args.type == 12) {
         ggml_moe_prefill_kernel<32, false, 12, 128>
             <<<grid, threads, 0, stream>>>(args);
-      } else {
+      } else if (args.type == 13) {
         ggml_moe_prefill_kernel<32, false, 13, 128>
+            <<<grid, threads, 0, stream>>>(args);
+      } else {
+        ggml_moe_prefill_kernel<32, false, 14, 128>
             <<<grid, threads, 0, stream>>>(args);
       }
       return true;
