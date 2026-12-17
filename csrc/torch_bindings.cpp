@@ -179,6 +179,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "-> Tensor");
   ops.impl("ggml_mul_mat_vec_a8", torch::kCUDA, &ggml_mul_mat_vec_a8);
 
+#ifdef USE_ROCM
+  ops.def(
+      "ggml_mul_mat_vec_a8_q8_0_group(Tensor[] weights, Tensor X) -> Tensor[]");
+  ops.impl("ggml_mul_mat_vec_a8_q8_0_group", torch::kCUDA,
+           &ggml_mul_mat_vec_a8_q8_0_group);
+#endif
+
   ops.def("ggml_silu_and_mul_mat_vec_a8(Tensor W, Tensor X, int type, "
           "SymInt row) -> Tensor");
   ops.impl("ggml_silu_and_mul_mat_vec_a8", torch::kCUDA,

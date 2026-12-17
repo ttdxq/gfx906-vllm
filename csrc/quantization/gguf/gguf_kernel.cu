@@ -2681,6 +2681,85 @@ void ggml_mul_mat_vec_q8_out(torch::Tensor W, torch::Tensor quant_X,
   });
 }
 
+#ifdef USE_ROCM
+namespace {
+constexpr int kGroupSize = 4;
+constexpr int kRowsPerWave = 4;
+
+struct Q8ProjectionGroup {
+  const void* weights[kGroupSize];
+  c10::Half* outputs[kGroupSize];
+  int rows[kGroupSize];
+};
+
+// All lanes in a wave select the same projection. Write each result with
+// its own stride so consumers need no copies after a multi-token verify.
+__global__ void mul_mat_vec_q8_0_group(Q8ProjectionGroup group,
+                                       const void* quant_x, int cols,
+                                       int vecs) {
+  int first_row = blockIdx.x * kRowsPerWave;
+  int index = 0;
+  #pragma unroll
+  for (int i = 0; i < kGroupSize - 1; ++i) {
+    if (first_row < group.rows[i]) break;
+    first_row -= group.rows[i];
+    ++index;
+  }
+  compute_q8_0_q8_1_row_tile<c10::Half, kRowsPerWave>(
+      group.weights[index], quant_x, group.outputs[index], cols,
+      group.rows[index], vecs, group.rows[index], first_row);
+}
+}  // namespace
+
+std::vector<torch::Tensor> ggml_mul_mat_vec_a8_q8_0_group(
+    at::TensorList weights, torch::Tensor X) {
+  TORCH_CHECK(weights.size() == kGroupSize, "Expected four Q8_0 weights");
+  TORCH_CHECK(X.is_cuda() && X.is_contiguous() && X.dim() == 2 &&
+                  X.scalar_type() == at::kHalf,
+              "Expected a contiguous FP16 GPU matrix");
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
+  TORCH_CHECK(
+      std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
+          .starts_with("gfx906"),
+      "Grouped Q8_0 projection requires gfx906");
+  constexpr auto max_index = std::numeric_limits<int>::max();
+  const auto vecs = X.size(0);
+  const auto cols = X.size(1);
+  TORCH_CHECK(vecs >= 1 && vecs <= 4 && cols > 0 && cols % QK8_0 == 0 &&
+                  cols <= max_index / vecs - 511,
+              "Invalid grouped Q8_0 input shape");
+  const auto blocks = cols / QK8_0;
+  Q8ProjectionGroup group;
+  std::vector<torch::Tensor> outputs;
+  outputs.reserve(kGroupSize);
+  int64_t total_rows = 0;
+  for (int i = 0; i < kGroupSize; ++i) {
+    const auto& weight = weights[i];
+    TORCH_CHECK(weight.device() == X.device() && weight.is_contiguous() &&
+                    weight.dim() == 2 && weight.scalar_type() == at::kByte &&
+                    weight.size(1) == blocks * sizeof(block_q8_0) &&
+                    weight.storage_offset() % alignof(block_q8_0) == 0,
+                "Invalid Q8_0 projection weight at index ", i);
+    const auto rows = weight.size(0);
+    TORCH_CHECK(rows > 0 && rows % kRowsPerWave == 0 &&
+                    rows <= max_index / blocks && rows <= max_index / vecs &&
+                    rows <= max_index - total_rows,
+                "Invalid Q8_0 projection row count at index ", i);
+    total_rows += rows;
+    outputs.push_back(torch::empty({vecs, rows}, X.options()));
+    group.rows[i] = rows;
+    group.weights[i] = weight.data_ptr();
+    group.outputs[i] = outputs.back().data_ptr<c10::Half>();
+  }
+  const auto quant_x = ggml_quantize_row_q8_1(X);
+  const auto stream = at::cuda::getCurrentCUDAStream().stream();
+  mul_mat_vec_q8_0_group<<<total_rows / kRowsPerWave, WARP_SIZE, 0, stream>>>(
+      group, quant_x.data_ptr(), cols, vecs);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return outputs;
+}
+#endif
+
 torch::Tensor ggml_mul_mat_vec_q8_0_fast(torch::Tensor W, torch::Tensor quant_X,
                                          int64_t row, int64_t col,
                                          at::ScalarType dtype) {

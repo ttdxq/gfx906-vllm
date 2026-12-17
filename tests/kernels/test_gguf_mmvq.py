@@ -2459,6 +2459,79 @@ def test_compiled_full_shards_keep_one_runtime_dispatch(monkeypatch, qtype):
         lib._destroy()
 
 
+@torch.inference_mode()
+def test_gdn_q8_projections_after_prefill(default_vllm_config):
+    """Tracing prefill must allow a single grouped MMVQ at decode time."""
+    if not gguf_layer._gguf_gfx906_small_batch_mmvq_enabled():
+        pytest.skip("Requires gfx906 MMVQ")
+    from vllm.model_executor.layers.linear import (
+        ColumnParallelLinear,
+        MergedColumnParallelLinear,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    cols = 320  # Nontrivial Q8_1 padding between tokens.
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    sizes = [512, 512, 1024]
+    with set_default_torch_dtype(torch.float16), torch.device("cuda"):
+        config = dict(bias=False, disable_tp=True, quant_config=gguf_layer.GGUFConfig())
+        qkv = MergedColumnParallelLinear(cols, sizes, **config)
+        layers = [
+            qkv,
+            *(ColumnParallelLinear(cols, n, **config) for n in (8, 12, 1024)),
+        ]
+    for i, rows in enumerate(sizes):
+        qkv.qweight_type.weight_loader(qkv.qweight_type, torch.tensor(int(qtype)), i)
+        qkv.qweight.weight_loader(
+            qkv.qweight, _packed_moe_test_weights(qtype, 1, rows, cols)[0], i
+        )
+    for i, layer in enumerate(layers[1:], 1):
+        layer.qweight_type.weight_loader(layer.qweight_type, torch.tensor(int(qtype)))
+        layer.qweight.weight_loader(
+            layer.qweight,
+            _packed_moe_test_weights(qtype, 4, layer.output_size, cols)[i],
+        )
+    for layer in layers:
+        layer.quant_method.process_weights_after_loading(layer)
+
+    project = torch.compile(
+        lambda x: gguf_layer.try_gguf_gdn_projections(x, layers),
+        backend="eager",
+        fullgraph=True,
+        dynamic=True,
+    )
+    native = torch.ops._C.ggml_mul_mat_vec_a8_q8_0_group
+    weights = [layer.qweight for layer in layers]
+    for tokens in (32, 5, 4, 3, 2, 1, 0):
+        x = torch.randn(tokens, cols, device="cuda", dtype=torch.float16)
+        expected = [layer(x)[0] for layer in layers]
+        actual = project(x)
+        assert actual is not None
+        assert all(t.is_contiguous() for t in actual)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        if 1 <= tokens <= 4:
+            torch.testing.assert_close(native(weights, x), expected, atol=0, rtol=0)
+        if tokens == 3:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = project(x)
+            x.neg_()
+            graph.replay()
+            torch.testing.assert_close(
+                captured, [layer(x)[0] for layer in layers], atol=0, rtol=0
+            )
+
+    x = torch.randn(3, cols, device="cuda", dtype=torch.float16)
+    with pytest.raises(RuntimeError, match="four Q8_0 weights"):
+        native(weights[:3], x)
+    with pytest.raises(RuntimeError, match="row count"):
+        native([weights[0][1:], *weights[1:]], x)
+    with pytest.raises(RuntimeError, match="input shape"):
+        native(weights, x.repeat(2, 1))
+    layers[1].gather_output = True
+    assert gguf_layer.try_gguf_gdn_projections(x, layers) is None
+
+
 @pytest.mark.parametrize("name", ["Q4_K", "Q5_K", "Q6_K"])
 @torch.inference_mode()
 def test_grouped_mmvq_shares_qkvz_activation(name):

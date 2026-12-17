@@ -165,11 +165,10 @@ static void mul_mat_vec_q8_0_q8_1_cuda(const void * vx, const void * vy, scalar_
 }
 
 template <typename scalar_t, int rows_per_wave, bool SINGLE_VEC = false>
-static __global__ void mul_mat_vec_q8_0_q8_1_row_tile(
+static __device__ __forceinline__ void compute_q8_0_q8_1_row_tile(
     const void * __restrict__ vx, const void * __restrict__ vy,
     scalar_t * __restrict__ dst, const int ncols, const int nrows,
-    const int nvecs, const int dst_stride) {
-    const int first_row = blockIdx.x * rows_per_wave;
+    const int nvecs, const int dst_stride, const int first_row) {
     constexpr int max_vecs = SINGLE_VEC ? 1 : 4;
     const bool combine_vecs = !SINGLE_VEC && gguf_mmvq_combine_vecs(nvecs);
     const int first_vec = combine_vecs ? 0 : blockIdx.y;
@@ -266,6 +265,15 @@ static __global__ void mul_mat_vec_q8_0_q8_1_row_tile(
             }
         }
     }
+}
+
+template <typename scalar_t, int rows_per_wave, bool SINGLE_VEC = false>
+static __global__ void mul_mat_vec_q8_0_q8_1_row_tile(
+    const void * __restrict__ vx, const void * __restrict__ vy,
+    scalar_t * __restrict__ dst, const int ncols, const int nrows,
+    const int nvecs, const int dst_stride) {
+    compute_q8_0_q8_1_row_tile<scalar_t, rows_per_wave, SINGLE_VEC>(
+        vx, vy, dst, ncols, nrows, nvecs, dst_stride, blockIdx.x * rows_per_wave);
 }
 
 template <typename scalar_t, int rows_per_wave>

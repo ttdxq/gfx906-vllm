@@ -615,7 +615,25 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         output: torch.Tensor | None = None,
     ):
         num_tokens = hidden_states.size(0)
-        if hasattr(self, "in_proj_qkv"):
+        grouped = None
+        if (
+            not self.gqa_interleaved_layout
+            and hasattr(self, "in_proj_qkv")
+            and not hasattr(self, "in_proj_ba")
+            and hasattr(self.in_proj_qkv, "qweight")
+        ):
+            from vllm.model_executor.layers.quantization.gguf import (
+                try_gguf_gdn_projections,
+            )
+
+            grouped = try_gguf_gdn_projections(
+                hidden_states,
+                [self.in_proj_qkv, self.in_proj_b, self.in_proj_a, self.in_proj_z],
+            )
+        if grouped is not None:
+            mixed_qkv, b, a, z = grouped
+            z = z.reshape(z.size(0), -1, self.head_v_dim)
+        elif hasattr(self, "in_proj_qkv"):
             grouped_qkvz = None
             if (
                 getattr(self.in_proj_qkv, "qweight", None) is not None

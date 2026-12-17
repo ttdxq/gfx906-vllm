@@ -250,6 +250,11 @@ torch::Tensor ggml_mul_mat_vec_a8(torch::Tensor W, torch::Tensor X,
                                   int64_t type, int64_t row);
 
 torch::Tensor ggml_quantize_row_q8_1(torch::Tensor X);
+
+#ifdef USE_ROCM
+std::vector<torch::Tensor> ggml_mul_mat_vec_a8_q8_0_group(
+    at::TensorList weights, torch::Tensor X);
+#endif
 void ggml_quantize_row_q8_1_out(torch::Tensor X, torch::Tensor quant_X);
 
 torch::Tensor ggml_silu_and_mul_quantize_row_q8_1(torch::Tensor X);

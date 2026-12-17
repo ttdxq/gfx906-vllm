@@ -30,8 +30,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     LinearBase,
     LinearMethodBase,
+    MergedColumnParallelLinear,
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization import QuantizationMethods
@@ -1723,6 +1725,90 @@ try:
 
 except AttributeError as error:
     raise error
+
+
+def _gguf_gdn_projections(
+    x: torch.Tensor, weights: list[torch.Tensor]
+) -> list[torch.Tensor]:
+    # Keep the row-count decision inside the op. Prefill and verification
+    # share a compiled graph, but only verification fits in one wave tile.
+    if (
+        1 <= x.shape[0] <= min(4, _gguf_gfx906_mmvq_max_batch())
+        and x.is_contiguous()
+        and all(w.storage_offset() % 2 == 0 for w in weights)
+    ):
+        return torch.ops._C.ggml_mul_mat_vec_a8_q8_0_group(weights, x)
+    return [_fused_mul_mat_gguf(x, w, int(WeightType.Q8_0)) for w in weights]
+
+
+def _gguf_gdn_projections_fake(
+    x: torch.Tensor, weights: list[torch.Tensor]
+) -> list[torch.Tensor]:
+    return [x.new_empty((x.shape[0], w.shape[0])) for w in weights]
+
+
+direct_register_custom_op(
+    op_name="_gguf_gdn_projections",
+    op_func=_gguf_gdn_projections,
+    fake_impl=_gguf_gdn_projections_fake,
+)
+
+
+def try_gguf_gdn_projections(
+    x: torch.Tensor, layers: list[torch.nn.Module]
+) -> list[torch.Tensor] | None:
+    if not current_platform.is_rocm():
+        return None
+    from vllm.platforms.rocm import on_gfx906
+
+    if (
+        len(layers) != 4
+        or x.ndim != 2
+        or x.dtype != torch.float16
+        or not x.is_cuda
+        or not on_gfx906()
+        or not ENABLE_GGUF_GFX906_SMALL_BATCH_MMVQ
+        or not ENABLE_GGUF_GROUPED_SAME_TYPE_MMVQ
+        or ENABLE_GGUF_FORCE_DEQUANT_MATMUL
+        or ENABLE_GGUF_SINGLE_MMVQ_Q8_CACHE
+        or ENABLE_GGUF_Q8_0_FAST_MMVQ
+        or ENABLE_GGUF_SHARED_ACTIVATION
+        or ENABLE_GGUF_LINEAR_PROFILE
+        or _env_int("VLLM_GGUF_Q8_0_ROW_TILE", 4) != 4
+        or _env_int("VLLM_GGUF_Q8_0_ROW_TILE_MIN_ROWS", 2048) != 2048
+        or not hasattr(torch.ops._C, "ggml_mul_mat_vec_a8_q8_0_group")
+    ):
+        return None
+
+    block_size, type_size = gguf.GGML_QUANT_SIZES[WeightType.Q8_0]
+    weights = []
+    for layer in layers:
+        # Only bypass plain, local linears with a fully packed single type.
+        # Wrappers (e.g. LoRA), bias and TP gathers need their own forward.
+        if (
+            type(layer) not in (ColumnParallelLinear, MergedColumnParallelLinear)
+            or type(layer.quant_method) is not GGUFLinearMethod
+            or layer.bias is not None
+            or layer.gather_output
+            or getattr(layer, "use_dense_gguf_fallback", False)
+        ):
+            return None
+        desc = getattr(layer, "_gguf_eager_mmvq", None)
+        if desc is None or desc[1] != WeightType.Q8_0:
+            return None
+        weight = desc[0]
+        if (
+            weight is not layer.qweight
+            or weight.device != x.device
+            or weight.dtype != torch.uint8
+            or not weight.is_contiguous()
+            or weight.shape[0] % 4
+            or weight.shape[0] == 0
+            or weight.shape[1] * block_size != x.shape[1] * type_size
+        ):
+            return None
+        weights.append(weight)
+    return torch.ops.vllm._gguf_gdn_projections(x, weights)
 
 
 def _get_grouped_gguf_mmvq_plan(
