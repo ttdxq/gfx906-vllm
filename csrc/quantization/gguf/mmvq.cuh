@@ -1097,13 +1097,6 @@ static void mul_mat_vec_q6_K_q8_1_fixed_cols_pipe_cuda(const void * vx, const vo
 }
 
 
-// per-byte subtract of 32 without cross-byte borrow; the bytes passed in are
-// 0..63 so the result -32..31 never saturates and this is bit-identical to
-// __vsubss4(x, 0x20202020) while staying 3 plain logic ops
-static __device__ __forceinline__ int gguf_q6_psub32(int x) {
-    return (int)(((x | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
-}
-
 // ---- planar-repack q6_K MMVQ variants (gfx906) ----
 // The tensor buffer is repacked at load time into four byte-conserving
 // planes (ql | qh | scales | d) so every field access becomes a wide,

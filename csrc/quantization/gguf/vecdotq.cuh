@@ -443,6 +443,14 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
 #define VDR_Q6_K_Q8_1_MMVQ 1
 #define VDR_Q6_K_Q8_1_MMQ  8
 
+#if defined(USE_ROCM)
+// Q6 bytes are in [0, 63]. Set each high bit to prevent cross-byte
+// borrows, then flip it back to recover the signed values in [-32, 31].
+static __device__ __forceinline__ int gguf_q6_psub32(int x) {
+    return (int)(((x | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+}
+#endif
+
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     const int & vl, const int & vh, const int * __restrict__ u, const int8_t * __restrict__ scales,
@@ -455,7 +463,11 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
         const int sc = scales[4*i];
         const int vil = (vl >> (4*i)) & 0x0F0F0F0F;
         const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
-        const int vi = __vsubss4((vil | vih), 0x20202020); // vi = (vil | vih) - 32
+#if defined(__gfx906__)
+        const int vi = gguf_q6_psub32(vil | vih);
+#else
+        const int vi = __vsubss4(vil | vih, 0x20202020);
+#endif
 
         sumf += d8[i] * (__dp4a(vi, u[i], 0) * sc); // SIMD dot product
     }
