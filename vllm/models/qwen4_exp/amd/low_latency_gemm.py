@@ -8,6 +8,7 @@ from torch import nn
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.utils import _small_m_gemv, use_gfx906_prefill_gemv
 from vllm.platforms.rocm import on_gfx906
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -39,6 +40,8 @@ def _hc_gemv_kernel(
 
 
 def _hc_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if use_gfx906_prefill_gemv(x.shape[0], weight.shape[0], weight.shape[1]):
+        return _small_m_gemv(x, weight)
     out = x.new_empty((x.shape[0], weight.shape[0]))
     _hc_gemv_kernel[(weight.shape[0],)](
         x,

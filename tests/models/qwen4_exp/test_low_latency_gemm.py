@@ -363,10 +363,9 @@ def test_gguf_f16_gdn_out_proj_preserves_compiled_boundary(
         graphs.append(graph)
         return graph.forward
 
+    use_gemv = on_gfx906() and (tokens <= 8 or (rows, cols) == (2048, 4096))
     expected = (
-        torch.ops.vllm.qwen4_exp_gemv_gfx906(x, weight)
-        if on_gfx906() and tokens <= 8
-        else x @ weight.T
+        torch.ops.vllm.qwen4_exp_gemv_gfx906(x, weight) if use_gemv else x @ weight.T
     )
     compiled = torch.compile(run, backend=backend, fullgraph=True)
     torch.testing.assert_close(run(x, weight), expected, atol=0, rtol=0)
@@ -377,7 +376,49 @@ def test_gguf_f16_gdn_out_proj_preserves_compiled_boundary(
         for graph in graphs
         for node in graph.graph.nodes
     )
-    assert opaque == (on_gfx906() and tokens <= 8)
+    assert opaque == use_gemv
+
+
+@pytest.mark.parametrize(
+    "tokens,rows",
+    [(9, 32), (16, 512), (32, 1024), (33, 1024), (37, 32), (64, 512), (65, 32)],
+)
+@torch.inference_mode()
+def test_short_prefill_q8_matches_mmq(tokens: int, rows: int):
+    from vllm import _custom_ops as ops
+
+    torch.manual_seed(7319)
+    packed = torch.randint(0, 256, (rows, 64, 34), device="cuda", dtype=torch.uint8)
+    packed[:, :, :2].view(torch.float16).uniform_(0.00005, 0.0002)
+    weight = packed.view(rows, -1)
+    x = torch.randn(tokens, 2048, device="cuda", dtype=torch.float16)
+    actual = _fused_mul_mat_gguf(x, weight, WeightType.Q8_0)
+    expected = ops.ggml_mul_mat_a8(weight, x, WeightType.Q8_0, rows)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
+    if on_gfx906() and tokens <= (32 if rows == 1024 else 64):
+        expected = ops.ggml_mul_mat_vec_a8(weight, x, WeightType.Q8_0, rows)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tokens", [9, 16, 32, 37, 64, 65])
+@torch.inference_mode()
+def test_short_prefill_projection_matches_fp32(tokens: int):
+    from vllm.model_executor.layers import utils
+
+    torch.manual_seed(7319)
+    for rows, k in ((272, 8192), (2048, 4096)):
+        x = torch.randn(tokens, k + 8, device="cuda", dtype=torch.float16)[:, :k]
+        w = torch.randn(rows, k, device="cuda", dtype=torch.float16) * 0.01
+        if rows == 272:
+            actual = utils.rocm_unquantized_gemm_impl(x, w)
+        else:
+            actual = _fused_mul_mat_gguf(x, w, WeightType.F16)
+        expected = torch.nn.functional.linear(x.float(), w.float()).half()
+        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
+        reference = x @ w.T
+        if on_gfx906() and tokens <= (64 if rows == 272 else 32):
+            reference = torch.cat([_hc_gemv(part, w) for part in x.split(8)])
+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("tokens", [2, 3, 4, 5, 8, 9])

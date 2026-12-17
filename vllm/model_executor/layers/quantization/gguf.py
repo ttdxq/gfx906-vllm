@@ -45,6 +45,7 @@ from vllm.model_executor.layers.quantization.gguf_moe_staging import (
     get_gguf_moe_staging,
     use_gfx906_gguf_expert_cache,
 )
+from vllm.model_executor.layers.utils import use_gfx906_prefill_gemv
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
@@ -1071,6 +1072,24 @@ def _iq_mmq_beats_dequant(
     return x.shape[1] > qweight.shape[0]
 
 
+def _use_gfx906_prefill_mmvq(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    # A 64-token MMQ tile underfills the GPU for short, narrow projections.
+    rows = weight.shape[0]
+    return (
+        8 < x.shape[0] <= (64 if rows <= 512 else 32)
+        and 32 <= rows <= 1024
+        and x.shape[1] == 2048
+        and x.dtype == torch.float16
+        and x.is_cuda
+        and x.device == weight.device
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and _gguf_gfx906_small_batch_mmvq_enabled()
+        and _gguf_gfx906_mmvq_max_batch() == 8
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
 def _fused_mul_mat_gguf(
     x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
 ) -> torch.Tensor:
@@ -1085,7 +1104,7 @@ def _fused_mul_mat_gguf(
             envs.VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV
             and current_platform.is_rocm()
             and x.ndim == 2
-            and x.shape[0] <= 8
+            and x.shape[0] <= 32
             and qweight.ndim == 2
             and 1024 <= qweight.shape[0] <= 8192
             and 512 <= qweight.shape[1] <= 8192
@@ -1098,7 +1117,15 @@ def _fused_mul_mat_gguf(
         ):
             from vllm.platforms.rocm import on_gfx906
 
-            if on_gfx906():
+            if on_gfx906() and (
+                x.shape[0] <= 8
+                or (
+                    not envs.VLLM_BATCH_INVARIANT
+                    and use_gfx906_prefill_gemv(
+                        x.shape[0], qweight.shape[0], qweight.shape[1]
+                    )
+                )
+            ):
                 if (
                     not torch.compiler.is_compiling()
                     and type(x) is torch.Tensor
@@ -1135,6 +1162,10 @@ def _fused_mul_mat_gguf(
             )
         else:
             y = ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
+    elif qweight_type == WeightType.Q8_0 and _use_gfx906_prefill_mmvq(x, qweight):
+        if ENABLE_GGUF_LINEAR_PROFILE:
+            _gguf_linear_profile_hit("prefill_mmvq", x, [qweight], [qweight_type])
+        y = ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
     # Use MMQ Kernel if it's available (standard + k-quants); the shape-gated
     # i-quant kernels fall back to dequantize on shapes where the fp16 GEMM
     # path is faster

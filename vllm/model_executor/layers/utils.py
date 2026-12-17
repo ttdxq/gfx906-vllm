@@ -133,7 +133,7 @@ def triton_matmul_kernel(
     tl.store(c_ptrs, c, mask=c_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["NUM_M"])
 def _small_m_gemv_kernel(
     x_ptr,
     weight_ptr,
@@ -142,7 +142,9 @@ def _small_m_gemv_kernel(
     stride_w_row,
     N: tl.constexpr,
     K: tl.constexpr,
-    NUM_M: tl.constexpr,
+    NUM_M,
+    TILE_M: tl.constexpr,
+    MULTI_TILE: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     # One program per output row: the weight row is loaded once and reused by
@@ -153,15 +155,17 @@ def _small_m_gemv_kernel(
     offsets = tl.arange(0, BLOCK_K)
     k_mask = offsets < K
     weight = tl.load(weight_ptr + row * stride_w_row + offsets, k_mask, other=0)
-    for m in tl.static_range(NUM_M):
-        x = tl.load(x_ptr + m * stride_x_row + offsets, k_mask, other=0)
+    for i in tl.static_range(TILE_M):
+        m = tl.program_id(1) * TILE_M + i if MULTI_TILE else i
+        valid = m < NUM_M if MULTI_TILE else True
+        x = tl.load(x_ptr + m * stride_x_row + offsets, k_mask & valid, other=0)
         value = tl.sum(x.to(tl.float32) * weight.to(tl.float32), axis=0)
-        tl.store(out_ptr + m * N + row, value)
+        tl.store(out_ptr + m * N + row, value, mask=valid)
 
 
 def _small_m_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     out = x.new_empty((x.shape[0], weight.shape[0]))
-    _small_m_gemv_kernel[(weight.shape[0],)](
+    _small_m_gemv_kernel[(weight.shape[0], triton.cdiv(x.shape[0], 8))](
         x,
         weight,
         out,
@@ -170,12 +174,20 @@ def _small_m_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         N=weight.shape[0],
         K=weight.shape[1],
         NUM_M=x.shape[0],
+        TILE_M=min(x.shape[0], 8),
+        MULTI_TILE=x.shape[0] > 8,
         BLOCK_K=triton.next_power_of_2(weight.shape[1]),
         num_warps=4,
         num_stages=1,
         enable_fp_fusion=False,
     )
     return out
+
+
+def use_gfx906_prefill_gemv(tokens: int, rows: int, k: int) -> bool:
+    # Long reductions with narrow outputs launch too few GEMM workgroups.
+    limit = 64 if rows <= 512 else 32
+    return 8 < tokens <= limit and 256 <= rows <= 2048 and 4096 <= k <= 8192
 
 
 def triton_matmul(a, b):
@@ -704,16 +716,18 @@ def _gfx906_unquantized_gemm_impl(
     if (
         envs.VLLM_QWEN4EXP_SMALL_M_GEMV
         and on_gfx906()
-        and 2 <= n <= 8
+        and 2 <= n <= 64
         and x.dtype == weight.dtype == torch.float16
         and bias is None
         and weight.is_contiguous()
         and k <= 8192
         and x_view.stride(1) == 1
-        and (k >= 2048 or (k >= 512 and m >= 1024))
+        and (
+            (n <= 8 and (k >= 2048 or (k >= 512 and m >= 1024)))
+            or use_gfx906_prefill_gemv(n, m, k)
+        )
     ):
-        out = _small_m_gemv(x_view, weight)
-        return out.view(*x.shape[:-1], weight.shape[0])
+        return _small_m_gemv(x_view, weight).view(*x.shape[:-1], m)
 
     if n <= 16 and not on_gfx9() and not gfx906_bf16:
         out = triton_matmul(x_view.contiguous(), weight).view(
