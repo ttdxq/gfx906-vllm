@@ -1673,6 +1673,7 @@ def qsa_sparse_paged_attention(
     query_positions: torch.Tensor | None = None,
     k_scale_cache: torch.Tensor | None = None,
     v_scale_cache: torch.Tensor | None = None,
+    batch_rows: int | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA over paged K/V caches.
 
@@ -1744,6 +1745,9 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
+    # Keep the same split/reduction order across streamed prefill tiles.
+    if batch_rows is None:
+        batch_rows = q.shape[0]
     group_size = q.shape[1] // k_cache.shape[2]
     fuse_query_rht = (
         is_int4
@@ -1751,7 +1755,7 @@ def qsa_sparse_paged_attention(
         and q.dtype == torch.float16
         and head_dim == 256
         and group_size == 8
-        and q.shape[0] <= 8
+        and batch_rows <= 8
     )
     rht_signs = None
     if is_int4:
@@ -1764,7 +1768,7 @@ def qsa_sparse_paged_attention(
         else:
             q = single_rht(q)
     block_m = triton.next_power_of_2(group_size)
-    base_programs = q.shape[0] * k_cache.shape[2]
+    base_programs = batch_rows * k_cache.shape[2]
     cdna_version = get_cdna_version()
     cdna_bf16 = cdna_version in (3, 4) and q.dtype == torch.bfloat16 and not is_fp8
     if cdna_bf16:
@@ -1948,7 +1952,7 @@ def qsa_sparse_paged_attention(
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
     num_splits = min(max_useful_splits, target_splits)
     fuse_inverse_rht = (
-        is_int4 and on_gfx906() and q.shape[0] <= small_profile_limit and num_splits > 1
+        is_int4 and on_gfx906() and batch_rows <= small_profile_limit and num_splits > 1
     )
     if fuse_inverse_rht and rht_signs is None:
         from vllm.v1.attention.ops.int4_per_token_head import _get_rht_signs

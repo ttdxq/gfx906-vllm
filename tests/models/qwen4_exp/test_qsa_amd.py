@@ -195,6 +195,69 @@ def test_hisparse_stream_prefill_reuses_two_buffers(monkeypatch):
         release_pinned_state([registered])
 
 
+@requires_qsa_kernels
+@pytest.mark.parametrize("stride", [6, 8])
+def test_hisparse_qsa_strided_decode_and_prefill(stride):
+    """Physical IDs include inter-page padding, even a fraction of a page."""
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
+    from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAHiSparseMetadata
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+
+    pool, registered = allocate_pinned_host_pool(64 * 128 * 2)
+    try:
+
+        def ints(data):
+            return torch.tensor(data, dtype=torch.int32, device="cuda")
+
+        host = pool.view(torch.float16).view(64, 128)
+        host.copy_(torch.arange(64).view(64, 1))
+        cache = _tiered_cache(host, registered, ints([1, 0]), stride=stride)
+        cache.all_context_pages_resident = False
+        cache.runtime.hot.cache[5:7].fill_(80)
+        # One decode request and a three-row prefill with different residency.
+        selected = ints(
+            [[4, -1, -1, -1], [0, -1, -1, -1], [5, -1, -1, -1], [9, -1, -1, -1]]
+        )
+        requests = ints([0, 1, 1, 1])
+        metadata = Qwen4ExpQSAHiSparseMetadata(
+            num_actual_tokens=4,
+            max_query_len=3,
+            block_table=cache.source_block_table,
+            slot_mapping=ints([]),
+            num_reqs=2,
+            num_decodes=1,
+            num_decode_tokens=1,
+            block_size=4,
+            req_id_per_token=requests,
+            query_start_loc=ints([0, 1, 4]),
+            prefill=None,
+            prefill_row_bound=10,
+        )
+        layer = torch.nn.Module()
+        layer.topk_indices_buffer = selected
+        layer.index_group = HiSparseMLAIndexGroup(
+            logical_topk_indices=selected,
+            physical_topk_indices=torch.empty_like(selected),
+            valid_topk_counts=ints([0]),
+            side_stream=cache.runtime.index_group.copy_stream,
+            logical_topk_ready=torch.Event(),
+            physical_topk_ready=torch.Event(),
+            has_indexer=True,
+            caches=[cache],
+            prefill_stream=torch.Stream(device="cuda"),
+        )
+        cache.prepare_group_for_batch(metadata)
+        impl = Qwen4ExpQSAImpl(8, 64, 64**-0.5, 1, "float16")
+        q = torch.zeros(4, 8, 64, device="cuda", dtype=torch.float16)
+        out = impl.forward(
+            layer, q, host, metadata, torch.empty_like(q), token_to_req=requests
+        )
+        expected = q.new_tensor([80, 20, 80, 29])[:, None, None].expand_as(q)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    finally:
+        release_pinned_state([registered])
+
+
 @pytest.fixture
 def cpu_dist_init(tmp_path, default_vllm_config):
     from vllm.distributed.parallel_state import (

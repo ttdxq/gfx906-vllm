@@ -51,6 +51,11 @@ from vllm.v1.attention.backend import (
     AttentionType,
     MultipleOf,
 )
+from vllm.v1.attention.backends.mla.index_group import (
+    HiSparseMLAIndexGroup,
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
 from vllm.v1.attention.backends.rocm_octave_attn import _on_rdna4
 from vllm.v1.attention.backends.utils import (
     get_per_token_head_scale_views,
@@ -62,6 +67,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
     KVQuantMode,
+    SparseCacheRole,
     get_kv_quant_mode,
 )
 from vllm.v1.worker.workspace import (
@@ -72,7 +78,12 @@ from vllm.v1.worker.workspace import (
 if TYPE_CHECKING:
     from vllm.v1.attention.ops.rocm_octave_rdna4.hip import HipOctave
 
-from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
+from ..common.qsa import (
+    Qwen4ExpQSAHiSparseMetadata,
+    Qwen4ExpQSAHiSparseMetadataBuilder,
+    Qwen4ExpQSAMetadata,
+    Qwen4ExpQSAMetadataBuilder,
+)
 from ..common.qsa_indexer import (
     QSA_ACTIVATION_DTYPES,
     QSAIndexerMetadata,
@@ -236,7 +247,7 @@ class Qwen4ExpQSABackend(AttentionBackend):
         return Qwen4ExpQSAImpl
 
     @staticmethod
-    def get_builder_cls() -> type[Qwen4ExpROCmQSAMetadataBuilder]:
+    def get_builder_cls() -> type[Qwen4ExpQSAMetadataBuilder]:
         return Qwen4ExpROCmQSAMetadataBuilder
 
     @classmethod
@@ -248,6 +259,16 @@ class Qwen4ExpQSABackend(AttentionBackend):
         # Whole-block restore through a KV connector (UMBPStoreConnector)
         # matches the GPU prefix cache; see test_gsm8k_offloading.py.
         return True
+
+
+class ROCmQSAHiSparseMetadataBuilder(Qwen4ExpQSAHiSparseMetadataBuilder):
+    stage_full_prefix = False
+
+
+class ROCmQSAHiSparseBackend(Qwen4ExpQSABackend):
+    @staticmethod
+    def get_builder_cls() -> type[ROCmQSAHiSparseMetadataBuilder]:
+        return ROCmQSAHiSparseMetadataBuilder
 
 
 class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
@@ -554,6 +575,128 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 self._stags,
             )
             return output
+        if isinstance(attn_metadata, Qwen4ExpQSAHiSparseMetadata):
+            self._attend_tiered(
+                layer,
+                query[:num_tokens],
+                logical_indices,
+                output[:num_tokens],
+                attn_metadata,
+                query_positions,
+            )
+        else:
+            self._attend(
+                layer,
+                query[:num_tokens],
+                kv_cache,
+                logical_indices,
+                attn_metadata.block_table,
+                token_to_req,
+                output[:num_tokens],
+                query_positions,
+            )
+        return output
+
+    def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
+        return rows.unflatten(-1, (self.num_kv_heads, -1)).transpose(1, 2)
+
+    def _attend_tiered(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        selected: torch.Tensor,
+        output: torch.Tensor,
+        metadata: Qwen4ExpQSAHiSparseMetadata,
+        positions: torch.Tensor | None,
+    ) -> None:
+        from vllm.v1.hisparse.rocm import stream_prefill
+
+        group = cast(HiSparseMLAIndexGroup, layer.index_group)
+        cache = group.cache(0)
+        runtime = cache.runtime
+        assert cache.view is not None and cache.block_table is not None
+        assert runtime.request_state_indices is not None
+        requests = metadata.req_id_per_token[: query.shape[0]]
+        if (
+            cache.all_context_pages_resident
+            and metadata.num_decode_tokens < query.shape[0]
+        ):
+            states = runtime.request_state_indices[requests.long()]
+            self._attend(
+                layer,
+                query,
+                self.kv_view(cache.view.cache),
+                selected,
+                cache.block_table,
+                states,
+                output,
+                positions,
+            )
+            return
+
+        # Physical row IDs already include inter-layer padding. Present one
+        # flat page without reapplying the resident page stride in attention.
+        table = torch.zeros((1, 1), device=query.device, dtype=torch.int32)
+        zero_req = torch.zeros_like(requests)
+
+        def attend_physical(part: slice, rows: torch.Tensor, indices: torch.Tensor):
+            self._attend(
+                layer,
+                query[part],
+                self.kv_view(rows),
+                indices,
+                table,
+                zero_req[part],
+                output[part],
+                None,
+                batch_rows=query.shape[0],
+            )
+
+        decodes = metadata.num_decode_tokens
+        if decodes:
+            physical = group.convert_logical_to_physical_topk(
+                0,
+                selected[:decodes],
+                metadata,
+                block_stride_rows=None,
+                return_valid_counts=False,
+            )
+            assert isinstance(physical, torch.Tensor)
+            hot = runtime.hot
+            length = (
+                hot.cache.shape[0] - 1
+            ) * hot.attention_block_stride + hot.block_size
+            flat = hot.cache.as_strided(
+                (1, length, runtime.row_width),
+                (length * runtime.row_width, runtime.row_width, 1),
+            )
+            attend_physical(slice(0, decodes), flat, physical)
+        if decodes < query.shape[0]:
+            assert group.prefill_stream is not None
+            for tile, rows, indices in stream_prefill(
+                cache,
+                selected[decodes:],
+                requests[decodes:],
+                group.prefill_stream,
+                metadata.prefill_row_bound,
+            ):
+                part = slice(decodes + tile.start, decodes + tile.stop)
+                attend_physical(part, rows, indices)
+                self._kv_view_cache = None
+
+    def _attend(
+        self,
+        layer,
+        query,
+        kv_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        output,
+        query_positions,
+        *,
+        batch_rows=None,
+    ) -> None:
         k_scale_cache = v_scale_cache = None
         if self.kv_cache_dtype in ("int4_per_token_head", "int8_per_token_head"):
             key_cache, value_cache, k_scale_cache, v_scale_cache = (
@@ -589,18 +732,18 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         from .ops.qsa import qsa_sparse_paged_attention
 
         qsa_sparse_paged_attention(
-            query[:num_tokens],
+            query,
             key_cache,
             value_cache,
             logical_indices,
-            attn_metadata.block_table,
+            block_table,
             token_to_req,
-            output[:num_tokens],
+            output,
             query_positions=query_positions,
             k_scale_cache=k_scale_cache,
             v_scale_cache=v_scale_cache,
+            batch_rows=batch_rows,
         )
-        return output
 
 
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
@@ -791,6 +934,31 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             persistent=False,
         )
 
+        self.index_group: HiSparseMLAIndexGroup | None = None
+        self.hisparse_cache = None
+        if vllm_config.attention_config.hisparse_config is not None:
+            if self.impl.octave_fmt is not None:
+                raise NotImplementedError(
+                    "HiSparse requires self-contained QSA KV rows."
+                )
+            raw_spec = self.get_kv_cache_config(vllm_config).spec
+            assert isinstance(raw_spec, AttentionSpec)
+            spec = Qwen4ExpQSABackend.customize_spec(raw_spec)
+            group, _ = SparseMLAIndexGroupBuilder(
+                topk_indices_buffer, get_sparse_mla_index_group_max_rows(vllm_config)
+            ).register_layer(
+                True,
+                vllm_config,
+                row_width=spec.state_content_size_bytes
+                * spec.num_heads
+                // spec.dtype.itemsize,
+                kv_cache_dtype=self.kv_cache_dtype,
+            )
+            assert isinstance(group, HiSparseMLAIndexGroup)
+            self.index_group = group
+            self.hisparse_cache = group.cache(0)
+            self.attn_backend = ROCmQSAHiSparseBackend
+
         static_context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in static_context:
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
@@ -848,6 +1016,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             head_size_v=self.head_dim,
             dtype=self.kv_cache_torch_dtype,
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+            cache_role=SparseCacheRole.SPARSE,
+            topk_buffer_width=self.indexer.output_width,
+            is_index_group_leader=True,
         )
         return FullAttentionManager.layer_config(spec)
 
@@ -883,6 +1054,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if (
             os.getenv("VLLM_QWEN4EXP_NATIVE_QSA_DECODE", "1") == "1"
+            and self.index_group is None
             and self.use_fused_qsa_prepare
             and num_tokens == hidden_states.shape[0] == output.shape[0]
             and num_tokens <= 4
@@ -915,15 +1087,26 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     metadata[self.indexer.compressed_key_cache.prefix],
                 )
                 return
+        main_kv_cache = self.kv_cache
+        slot_mapping = main_metadata.slot_mapping
+        if self.index_group is not None:
+            self.index_group.prepare_for_batch(0, main_metadata)
+            resident, slot_mapping, _ = self.index_group.cache(0).write_target(
+                num_tokens, slot_mapping.shape[0]
+            )
+            main_kv_cache = self.impl.kv_view(resident)
         selected, main_outputs = self.indexer(
             hidden_states,
             positions,
             self.topk_indices_buffer[:num_tokens],
             attn=self,
             qkv=qkv,
-            slot_mapping=main_metadata.slot_mapping,
+            slot_mapping=slot_mapping,
+            main_kv_cache=main_kv_cache,
             gate_out=gate,
         )
+        if self.index_group is not None:
+            self.index_group.set_logical_topk_ready(0)
         if selected.shape != (
             num_tokens,
             self.indexer.output_width,
@@ -938,8 +1121,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self,
                 key,
                 value,
-                self.kv_cache,
-                main_metadata.slot_mapping,
+                main_kv_cache,
+                slot_mapping,
                 positions=indexer_metadata.logical_positions,
             )
         else:
@@ -948,13 +1131,18 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # must stay finite so they keep the zero output forward gives.
             assert gate is not None
             gate[num_tokens:].zero_()
+        if self.hisparse_cache is not None:
+            self.hisparse_cache.finish_kv_update()
         assert query is not None
         query_positions = None
         if indexer_metadata.num_prefills and not self.indexer.skip_topk:
             from vllm.platforms.rocm import on_gfx906
 
             if on_gfx906():
-                compressed_metadata = metadata[self.indexer.compressed_key_cache.prefix]
+                compressed_metadata = cast(
+                    QSAIndexerMetadata,
+                    metadata[self.indexer.compressed_key_cache.prefix],
+                )
                 query_positions = compressed_metadata.logical_positions[:num_tokens]
         impl.forward(
             self,
