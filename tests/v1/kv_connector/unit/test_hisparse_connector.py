@@ -42,6 +42,32 @@ from vllm.v1.metrics.stats import KVCacheEvictionEvent
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
 
+@pytest.mark.parametrize("pages_per_block", [1, 2])
+def test_paged_cache_view_excludes_allocator_padding(pages_per_block):
+    """The backing slab may be rounded up independently of the page stride."""
+    block_size, row_width, num_blocks = 4, 1040, 3
+    page_bytes = block_size * row_width
+    stride = pages_per_block * page_bytes
+    backing = torch.zeros(num_blocks * stride + 3072, dtype=torch.uint8)
+    view = runtime_module.PagedCacheView.bind(
+        backing,
+        dtype=torch.int8,
+        row_width=row_width,
+        byte_offset=stride - page_bytes,
+        block_stride=stride,
+        num_blocks=num_blocks,
+        block_size=block_size,
+    )
+    view.cache[-1, -1].fill_(23)
+    assert view.attention_cache.shape == (
+        (num_blocks - 1) * pages_per_block + 1,
+        block_size,
+        row_width,
+    )
+    assert torch.all(view.attention_cache[-1, -1] == 23)
+    assert not backing[-3072:].any()
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_cache_manager_binding_preserves_hisparse_and_legacy_pool_hooks(
     nested, monkeypatch: pytest.MonkeyPatch
