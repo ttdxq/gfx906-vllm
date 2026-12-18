@@ -963,14 +963,28 @@ class HiSparseCoordinator:
 
     def has_pending_reclamation(self) -> bool:
         """Whether an in-flight spill will free GPU or host blocks on completion."""
-        return any(
-            pending.host_block.ref_cnt == 1
-            or (
-                pending.page[0] in self.request_states
-                and self._can_read_from_host(pending.page[0])
-            )
-            for pending in self.pending_spills.values()
-        )
+        for pending in self.pending_spills.values():
+            if pending.host_block.ref_cnt == 1:
+                return True
+            request_id, page = pending.page
+            if self.request_states.get(request_id) is not pending.request_state:
+                continue
+            if self._can_read_from_host(request_id):
+                return True
+            # At the first hot allocation, try_preallocate_hot can reclaim
+            # clean pages only after the previous chunk's mirror completes.
+            # Preempting here would restart the same chunk indefinitely.
+            if (
+                not pending.restore
+                and page < self._num_resident_pages(request_id) - ACTIVE_TAIL_PAGES
+                and all(request_id in m.hot_required for m in self.hot_managers)
+                and sum(
+                    m.get_num_required_blocks(request_id) for m in self.hot_managers
+                )
+                <= self.gpu_pool.get_num_free_blocks()
+            ):
+                return True
+        return False
 
     def has_pending_work(self) -> bool:
         return bool(self.spills_to_send or self.pending_spills or self._retained_copies)

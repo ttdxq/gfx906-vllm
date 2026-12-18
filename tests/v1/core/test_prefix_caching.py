@@ -2126,6 +2126,24 @@ def test_hisparse_prefill_reads_host_once_it_fills_admission_window(
     assert (request.request_id in hot_manager.hot_required) == reads_host
 
 
+def test_hisparse_first_hot_allocation_waits_for_pending_mirror():
+    chunk = 4 * HISPARSE_BLOCK_SIZE
+    manager = make_hisparse_kv_cache_manager(
+        17, 16, max_in_flight_tokens=chunk, max_model_len=2 * chunk
+    )
+    coordinator = get_hisparse_coordinator(manager)
+    request = make_request("long", list(range(2 * chunk)), HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, request, chunk) is not None
+    request.num_computed_tokens = chunk
+    # Eight free blocks cover the next four index and four resident pages,
+    # but the first hot region requires two more.
+    assert manager.allocate_slots(request, chunk) is None
+    assert coordinator.has_pending_reclamation()
+    _publish_hisparse_pages(manager)
+    assert not coordinator.has_pending_reclamation()
+    assert _allocate_scheduled(manager, request, chunk) is not None
+
+
 def test_hisparse_preempted_prefill_resumes_from_durable_prefix():
     """A prefill preempted mid-way must resume from the pages already on host.
 

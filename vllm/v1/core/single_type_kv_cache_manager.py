@@ -23,6 +23,7 @@ from vllm.v1.core.kv_cache_utils import (
     trim_null_head,
 )
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
+from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -3289,6 +3290,25 @@ class HiSparseResidentManager(_HiSparseAuxiliaryManager):
         max_model_len: int,
     ) -> int | None:
         return cdiv(min(max_in_flight_tokens, max_model_len), block_size)
+
+    @classmethod
+    def max_allocated_blocks_per_request(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        dcp_sharded: bool,
+        vllm_config: "VllmConfig",
+    ) -> int:
+        # Size the physical pool for an incoming chunk and the previous
+        # window's pinned tail. The transition to hot reads still starts
+        # when one in-flight window fills.
+        window = super().max_allocated_blocks_per_request(
+            config, block_size, dcp_sharded, vllm_config
+        )
+        return min(
+            cdiv(vllm_config.model_config.max_model_len, block_size),
+            window + ACTIVE_TAIL_PAGES,
+        )
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
