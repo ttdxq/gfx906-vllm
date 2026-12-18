@@ -157,21 +157,17 @@ memory profiling. Cache binding only attaches storage; it does not infer
 semantic groups from the physical packed-tensor order. The construction cursor
 is discarded with the worker's pinned state.
 
-Every HiSparse decode batch uses the same fused resolver. It checks resident
-pages first, then hot rows, then pinned host memory. A resident hit exits inside
-the kernel before hot-LRU lookup or host copying; there is no framework-level
-residency route or separate CUDA graph. No CPU decision is added to the decode
-path. The resolver consumes the existing graph-stable request mapping from
-attention metadata; neither the worker nor individual cache handles keep a
-duplicate mapping.
+Decode resolves resident pages first, then hot rows, then pinned host memory.
+The CUDA resolver fuses these steps and exits early on resident hits. Both
+CUDA and ROCm use the graph-stable request mapping from attention metadata
+and make residency decisions on the GPU.
 
-Speculative decoding resolves all verification rows of a request in one pass:
-one block resolves the union of the rows' top-k against the request's hot-cache
-state, so rows that select the same host row share its hot row and no row
-evicts a hot row another row of the step still reads. Draft layers write their
-rows after the target forward, so their host mirror runs at the start of the
-next step, after the drafter, and the step's page transfers are submitted
-behind it.
+Speculative decoding resolves the union of the verification rows' top-k
+selections for each request. Duplicate selections share one hot row. All hits
+are protected from eviction until the step has consumed them. Draft layers
+write their rows after the target forward, so their host mirror runs at the
+start of the next step, after the drafter, and the step's page transfers are
+submitted behind it.
 
 ## P/D import target
 
@@ -281,7 +277,22 @@ allocation. Streams, ordinary events, current-stream queries, and synchronizatio
 use `torch.Stream`, `torch.Event`, and `torch.accelerator` directly. The backend
 provides IPC event creation/import/export only for shared host pools.
 Without HiSparse, sparse attention keeps its normal stream and event path.
-ROCm does not currently provide a HiSparse backend.
+
+### ROCm QSA
+
+`ROCmHiSparseBackend` uses Triton to read complete K/V rows, including inline
+scales, directly from registered host memory. Decode translates logical
+positions to resident or host rows, then sorts and compacts host references on
+the GPU. The copy stream fetches only misses. Each QSA target and draft layer
+has its own payload, tags, and LRU state within the configured cache budget.
+
+Prefill reads fully resident batches through the device page table. Once
+pages spill, `stream_prefill` deduplicates selected rows and remaps the
+attention indices to the staging buffer. If the batch's row bound fits in
+128 MiB of payload storage, it can stage the whole selection at once.
+Otherwise it alternates two buffers sized for 64 MiB of payload each, with
+room for at least one complete query per buffer. Stream events protect
+buffer reuse while the next tile loads alongside attention on the current one.
 
 ## Main classes
 
@@ -292,13 +303,13 @@ ROCm does not currently provide a HiSparse backend.
 | `HiSparseResidentManager` | `SingleTypeKVCacheManager` | normal block-pool bookkeeping with host-backed holes |
 | `PagedCacheView` | immutable data object | shared resident/hot HMA tensor binding |
 | `HiSparseWorker` | connector-owned worker component | worker-wide transfer scheduling and host-pool lifecycle |
-| `HiSparseRuntime` | plain worker-owned component | per-cache host/hot tensors, GPU LRU, and fused resolution |
-| `HiSparseCacheHandle` | plain attention component | resident view and fused cache resolution |
+| `HiSparseRuntime` | plain worker-owned component | per-cache host/hot tensors, GPU LRU, and row resolution |
+| `HiSparseCacheHandle` | plain attention component | resident view and cache resolution |
 | `SparseKVOffloadCommand` | dataclass | opaque scheduler-to-worker work |
 
 ## Performance invariants
 
-- Resident hits bypass hot-LRU lookup and host copies inside the fused resolver.
+- Resident hits bypass host copies.
 - Hot lookup, victim selection, and LRU updates stay on the GPU.
 - A hot miss still copies directly from registered pinned host memory.
 - Top-K resolution stays inside the attention invocation and remains graph
@@ -308,8 +319,7 @@ ROCm does not currently provide a HiSparse backend.
 - Indexer KV is untouched by HiSparse unless a generic KV offloader is configured.
 - Resident and hot leases can still share one packed HMA allocation.
 - No device scalar readback or CPU/device metadata round trip is added.
-- The abstraction wraps the fused kernel; it does not add another kernel
-  launch.
+- CUDA resolves residency and updates the LRU in a single kernel launch.
 - When HiSparse is disabled, the scheduler does not construct an offload
   command or empty update table.
 
