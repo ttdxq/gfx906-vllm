@@ -190,22 +190,16 @@ def _get_distributed_backend(
         and parallel_config.distributed_executor_backend in ("mp", "uni")
         and rank == 0
     )
-    supported = (
+    if (
         current_platform.is_rocm()
         and backend == "nccl"
         and torch.accelerator.device_count() == 1
         and not torch.distributed.is_initialized()
         and single_rank
-    )
-    if not supported:
-        raise ValueError(
-            "VLLM_ROCM_SINGLE_GPU_GLOO=1 requires ROCm, one visible GPU, "
-            "rank 0, local execution, TP/PP/PCP/DCP/DP=1, and an "
-            "uninitialized process group"
-        )
-
-    logger.info("Using Gloo for the single-rank ROCm process group")
-    return "gloo"
+    ):
+        logger.info("Using Gloo for the single-rank ROCm process group")
+        return "gloo"
+    return backend
 
 
 def _bound_model_loader(model_runner: "GPUModelRunner") -> BaseModelLoader | None:

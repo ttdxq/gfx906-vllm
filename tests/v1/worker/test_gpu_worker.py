@@ -24,7 +24,12 @@ from vllm.v1.worker.startup_plan import (
 )
 
 
-def test_rocm_single_gpu_gloo_backend_is_opt_in(monkeypatch):
+def test_rocm_single_gpu_gloo_backend_defaults_to_enabled(monkeypatch):
+    monkeypatch.delenv("VLLM_ROCM_SINGLE_GPU_GLOO", raising=False)
+    assert gpu_worker.envs.environment_variables["VLLM_ROCM_SINGLE_GPU_GLOO"]()
+
+
+def test_rocm_single_gpu_gloo_backend_can_be_disabled(monkeypatch):
     monkeypatch.setattr(
         gpu_worker.envs, "VLLM_ROCM_SINGLE_GPU_GLOO", False, raising=False
     )
@@ -45,17 +50,26 @@ def test_rocm_single_gpu_gloo_backend_selects_gloo(monkeypatch):
     )
 
 
-def test_rocm_single_gpu_gloo_backend_rejects_multiple_ranks(monkeypatch):
+@pytest.mark.parametrize(
+    ("is_rocm", "device_count", "parallel_config", "rank", "initialized"),
+    [
+        (False, 1, ParallelConfig(), 0, False),
+        (True, 2, ParallelConfig(), 0, False),
+        (True, 1, ParallelConfig(tensor_parallel_size=2), 0, False),
+        (True, 1, ParallelConfig(), 1, False),
+        (True, 1, ParallelConfig(), 0, True),
+    ],
+)
+def test_rocm_single_gpu_gloo_backend_falls_back_outside_supported_setup(
+    monkeypatch, is_rocm, device_count, parallel_config, rank, initialized
+):
     monkeypatch.setattr(
         gpu_worker.envs, "VLLM_ROCM_SINGLE_GPU_GLOO", True, raising=False
     )
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
-    monkeypatch.setattr(torch.accelerator, "device_count", lambda: 1)
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    with pytest.raises(ValueError, match="requires ROCm, one visible GPU"):
-        gpu_worker._get_distributed_backend(
-            "nccl", ParallelConfig(tensor_parallel_size=2), rank=0
-        )
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: is_rocm)
+    monkeypatch.setattr(torch.accelerator, "device_count", lambda: device_count)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: initialized)
+    assert gpu_worker._get_distributed_backend("nccl", parallel_config, rank) == "nccl"
 
 
 def test_gpu_worker_requires_triton(monkeypatch):
