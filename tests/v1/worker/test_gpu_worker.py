@@ -12,6 +12,7 @@ import torch
 
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM
+from vllm.config import ParallelConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -21,6 +22,40 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
+
+
+def test_rocm_single_gpu_gloo_backend_is_opt_in(monkeypatch):
+    monkeypatch.setattr(
+        gpu_worker.envs, "VLLM_ROCM_SINGLE_GPU_GLOO", False, raising=False
+    )
+    assert (
+        gpu_worker._get_distributed_backend("nccl", ParallelConfig(), rank=0) == "nccl"
+    )
+
+
+def test_rocm_single_gpu_gloo_backend_selects_gloo(monkeypatch):
+    monkeypatch.setattr(
+        gpu_worker.envs, "VLLM_ROCM_SINGLE_GPU_GLOO", True, raising=False
+    )
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    assert (
+        gpu_worker._get_distributed_backend("nccl", ParallelConfig(), rank=0) == "gloo"
+    )
+
+
+def test_rocm_single_gpu_gloo_backend_rejects_multiple_ranks(monkeypatch):
+    monkeypatch.setattr(
+        gpu_worker.envs, "VLLM_ROCM_SINGLE_GPU_GLOO", True, raising=False
+    )
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    with pytest.raises(ValueError, match="requires ROCm, one visible GPU"):
+        gpu_worker._get_distributed_backend(
+            "nccl", ParallelConfig(tensor_parallel_size=2), rank=0
+        )
 
 
 def test_gpu_worker_requires_triton(monkeypatch):

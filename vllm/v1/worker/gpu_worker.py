@@ -22,6 +22,7 @@ from torch.distributed import ReduceOp
 import vllm.envs as envs
 from vllm.config import (
     CUDAGraphMode,
+    ParallelConfig,
     VllmConfig,
     set_current_vllm_config,
     update_config,
@@ -171,6 +172,40 @@ from .gpu.warmup import (
 from .utils import request_memory
 
 logger = init_logger(__name__)
+
+
+def _get_distributed_backend(
+    backend: str, parallel_config: ParallelConfig, rank: int
+) -> str:
+    if not envs.VLLM_ROCM_SINGLE_GPU_GLOO:
+        return backend
+
+    single_rank = (
+        parallel_config.world_size == 1
+        and parallel_config.tensor_parallel_size == 1
+        and parallel_config.pipeline_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and parallel_config.decode_context_parallel_size == 1
+        and parallel_config.data_parallel_size == 1
+        and parallel_config.distributed_executor_backend in ("mp", "uni")
+        and rank == 0
+    )
+    supported = (
+        current_platform.is_rocm()
+        and backend == "nccl"
+        and torch.accelerator.device_count() == 1
+        and not torch.distributed.is_initialized()
+        and single_rank
+    )
+    if not supported:
+        raise ValueError(
+            "VLLM_ROCM_SINGLE_GPU_GLOO=1 requires ROCm, one visible GPU, "
+            "rank 0, local execution, TP/PP/PCP/DCP/DP=1, and an "
+            "uninitialized process group"
+        )
+
+    logger.info("Using Gloo for the single-rank ROCm process group")
+    return "gloo"
 
 
 def _bound_model_loader(model_runner: "GPUModelRunner") -> BaseModelLoader | None:
@@ -659,14 +694,17 @@ class Worker(WorkerBase):
 
             # Initialize the distributed environment BEFORE taking
             # memory snapshot
-            # This ensures NCCL buffers are allocated before we measure
-            # available memory
+            # Include process-group allocations in the available-memory
+            # snapshot.
+            distributed_backend = _get_distributed_backend(
+                current_platform.dist_backend, parallel_config, self.rank
+            )
             init_worker_distributed_environment(
                 self.vllm_config,
                 self.rank,
                 self.distributed_init_method,
                 self.local_rank,
-                current_platform.dist_backend,
+                distributed_backend,
             )
 
             warn_if_flashinfer_kernels_missing()
