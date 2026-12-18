@@ -685,7 +685,7 @@ class HiSparseRuntime:
         # block table and need not be contiguous in the shared slab.
         self.region_stride = config.device_buffer_size
         self.max_union_rows = config.max_union_rows
-        if self.device.type == "cuda":
+        if self.device.type == "cuda" and self.backend.uses_residency_shared_memory:
             _check_residency_shared_memory(self.device, config)
 
         row_bytes = row_width * kv_dtype.itemsize

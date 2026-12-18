@@ -254,11 +254,6 @@ class _FakeEvent:
         pass
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="The worker stub lacks max_swap_rows, and ROCm rejects the real "
-    "HiSparse backend (#64240); no fix for the stub yet",
-)
 @pytest.mark.parametrize("cg_mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
 def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
     """Draft-layer host rows must hold the drafter's writes before page release.
@@ -296,6 +291,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
             eager_host_mirror=True,
             resident_source_index=0,
             host_cache=torch.zeros(4 * block_size, width),
+            max_swap_rows=block_size,
             request_state_indices=request_state_indices,
             begin_forward=MagicMock(),
         )

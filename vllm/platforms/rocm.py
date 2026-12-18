@@ -945,6 +945,12 @@ class RocmPlatform(Platform):
         return selected_backend.get_path()
 
     @classmethod
+    def get_hisparse_backend_cls(cls) -> str:
+        from vllm.v1.hisparse.rocm import ROCmHiSparseBackend
+
+        return f"{ROCmHiSparseBackend.__module__}.{ROCmHiSparseBackend.__qualname__}"
+
+    @classmethod
     def get_supported_vit_attn_backends(cls) -> list["AttentionBackendEnum"]:
         return [
             AttentionBackendEnum.FLASH_ATTN,

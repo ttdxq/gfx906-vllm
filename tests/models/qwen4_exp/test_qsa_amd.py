@@ -27,6 +27,14 @@ from vllm.platforms import current_platform
 from vllm.platforms.rocm import on_gfx906
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.hisparse.runtime import (
+    HiSparseCacheHandle,
+    HiSparseRuntime,
+    HiSparseSlotInvalidator,
+    ResolvedHiSparseConfig,
+    allocate_pinned_host_pool,
+    release_pinned_state,
+)
 from vllm.v1.kv_cache_interface import KVQuantMode
 
 pytestmark = pytest.mark.skipif(
@@ -38,6 +46,153 @@ requires_qsa_kernels = pytest.mark.skipif(
     not HAS_TRITON,
     reason="AMD QSA kernels require Triton",
 )
+
+
+def _tiered_cache(host, registered, states, group=None, stride=8):
+    runtime = HiSparseRuntime(
+        ResolvedHiSparseConfig(top_k=4, device_buffer_size=8, max_union_rows=8),
+        max_num_reqs=2,
+        row_width=host.shape[1],
+        kv_dtype=host.dtype,
+        device="cuda",
+        max_swap_rows=4,
+        index_group=group,
+    )
+    runtime.request_state_indices = states
+    runtime.bind_source_cache(host, registered_host_pool=registered)
+    handle = HiSparseCacheHandle(runtime)
+    # Resident and hot pages interleave with a second layer in the same slab.
+    backing = torch.zeros(
+        8 * stride * host.stride(0) * host.element_size(),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    layout = dict(
+        byte_offset=0, block_stride=backing.numel() // 8, num_blocks=8, block_size=4
+    )
+    runtime.bind_hot_cache(
+        backing,
+        **layout,
+        block_table=torch.tensor([[2, 1], [4, 3]], device="cuda", dtype=torch.int32),
+    )
+    handle.bind_cache(
+        backing,
+        **layout,
+        block_table=torch.tensor(
+            [[0, 5, 0, 0], [0, 6, 0, 0]], device="cuda", dtype=torch.int32
+        ),
+        slot_mapping=torch.empty(0, device="cuda", dtype=torch.long),
+    )
+    handle.source_block_table = torch.tensor(
+        [[1, 2, 3, 4], [5, 6, 7, 8]], device="cuda", dtype=torch.int32
+    )
+    return handle
+
+
+@requires_qsa_kernels
+def test_hisparse_verify_union_prefetch_and_rewrite():
+    """Two layers share a plan but must fetch their own live host payloads."""
+    pool, registered = allocate_pinned_host_pool(3 * 4096)
+    try:
+        states = torch.tensor([1, 0], dtype=torch.int32, device="cuda")
+        host = pool[4096:].view(2, 64, 64)
+        leader = _tiered_cache(host[0], registered, states)
+        group = leader.runtime.index_group
+        follower = _tiered_cache(host[1], registered, states, group)
+        # Populate only after binding: a copied UVA view would see stale bytes.
+        host.copy_(torch.arange(128, dtype=torch.int8).view(2, 64, 1))
+        leader.prefetch_decode_group = True
+        for i, handle in enumerate((leader, follower)):
+            handle.runtime.hot.cache[5:7].fill_(50 + 64 * i)
+        reqs = torch.tensor([0, 0, 1, 1], device="cuda", dtype=torch.int32)
+        valid = torch.tensor([3], device="cuda", dtype=torch.int32)
+
+        def verify(selected, expected):
+            indices = torch.tensor(selected, device="cuda", dtype=torch.int32)
+            for i, handle in enumerate((leader, follower)):
+                handle.runtime.begin_forward()
+                physical, counts = handle.swap_in(
+                    reqs,
+                    handle.source_block_table,
+                    indices,
+                    block_size=4,
+                    num_valid_rows=valid,
+                    return_valid_counts=True,
+                )
+                rows = handle.runtime.hot.attention_cache.flatten(0, 1)
+                actual = rows[physical].cpu()
+                expected_ids = torch.tensor(expected)
+                assert torch.equal(physical.cpu() < 0, expected_ids < 0)
+                assert torch.equal(counts.cpu(), (expected_ids >= 0).sum(1))
+                reference = (expected_ids + i * 64).to(torch.int8)
+                mask = expected_ids >= 0
+                assert torch.equal(
+                    actual[mask], reference[mask][:, None].expand(-1, 64)
+                )
+
+        first = [[0, 0, 4, -1], [0, 1, 2, 3], [0, 1, 4, -1], [1, 2, 3, 4]]
+        expected = [[4, 4, 50, -1], [4, 5, 6, 7], [20, 21, 50, -1], [-1] * 4]
+        verify(first, expected)
+        assert group.swap_stats.tolist() == [0, 6]
+        verify(first, expected)
+        assert group.swap_stats.tolist() == [6, 6]
+        # Force replacement with a protected hit spanning both verification rows.
+        verify(
+            [[0, 8, 9, 10], [11, 12, 13, 14], *first[2:]],
+            [[4, 12, 13, 14], [15, 16, 17, 18], *expected[2:]],
+        )
+        assert group.swap_stats.tolist() == [9, 13]
+        HiSparseSlotInvalidator(states)(
+            [leader.runtime], torch.tensor([4], device="cuda"), reqs[:1]
+        )
+        host[:, 4].add_(1)
+        verify(first, [[5, 5, 50, -1], [5, 5, 6, 7], *expected[2:]])
+        assert group.swap_stats.tolist() == [11, 17]
+    finally:
+        release_pinned_state([registered])
+
+
+@requires_qsa_kernels
+def test_hisparse_stream_prefill_reuses_two_buffers(monkeypatch):
+    """Alternate tiles on a side stream while attention consumes the previous one."""
+    from vllm.v1.hisparse import rocm
+
+    pool, registered = allocate_pinned_host_pool(4096)
+    try:
+        states = torch.tensor([1, 0], dtype=torch.int32, device="cuda")
+        host = pool.view(64, 64)
+        host.copy_(torch.arange(64).view(64, 1))
+        cache = _tiered_cache(host, registered, states)
+        cache.runtime.hot.cache[5].fill_(80)
+        cache.runtime.hot.cache[6].fill_(81)
+        requests = torch.tensor([0, 0, 0, 1, 1], device="cuda", dtype=torch.int32)
+        indices = torch.tensor(
+            [[i, 4, i, -1] for i in [0, 1, 2, 8, 9]], device="cuda", dtype=torch.int32
+        )
+        # Two full tiles followed by a one-row tail reusing the first buffer.
+        monkeypatch.setattr(rocm, "_PREFILL_BUFFER_BYTES", 2 * 4 * 64)
+        stream = torch.Stream(device="cuda")
+        addresses = []
+        actual = []
+        for part, rows, ids in rocm.stream_prefill(
+            cache, indices, requests, stream, 32
+        ):
+            addresses.append(rows.data_ptr())
+            assert ids.shape == indices[part].shape
+            payload = rows[0, ids.clamp_min(0)].int()
+            actual.append(torch.where(ids[..., None] >= 0, payload, -1))
+        assert len(addresses) == 3 and addresses[0] == addresses[2] != addresses[1]
+        expected = torch.tensor(
+            [
+                [i, resident, i, -1]
+                for i, resident in [(4, 81), (5, 81), (6, 81), (28, 80), (29, 80)]
+            ]
+        )
+        assert torch.equal(
+            torch.cat(actual).cpu(), expected[..., None].expand(-1, -1, 64)
+        )
+    finally:
+        release_pinned_state([registered])
 
 
 @pytest.fixture
