@@ -305,6 +305,14 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         for attention in self._iter_qsa_attentions():
             attention.indexer.skip_topk = skip
 
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        """Read attention only for rows the speculator may sample or recycle."""
+        from vllm.platforms.rocm import on_gfx906
+
+        if on_gfx906():
+            for attention in self._iter_qsa_attentions():
+                attention.impl.draft_rows = rows
+
     def compact_topk_indices(self, row_indices: torch.Tensor) -> None:
         """Keep each request's target-aligned step-0 sparse-index row."""
         num_rows = row_indices.numel()

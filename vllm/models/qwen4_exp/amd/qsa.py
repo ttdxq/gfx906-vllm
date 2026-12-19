@@ -297,6 +297,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
+        self.draft_rows: torch.Tensor | None = None
         self._kv_view_cache: tuple[torch.Tensor, ...] | None = None
         self.octave_fmt: rocm_octave.OctaveFormat | None = None
         self._octave_rdna4: HipOctave | None = None
@@ -584,6 +585,28 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 attn_metadata,
                 query_positions,
             )
+        elif (
+            self.draft_rows is not None
+            and query_positions is not None
+            and num_tokens > self.draft_rows.numel()
+        ):
+            # All rows have already updated KV and both index caches. Keep
+            # the original reduction order for the rows consumed by MTP.
+            rows = self.draft_rows[: attn_metadata.block_table.shape[0]]
+            selected_queries = query.index_select(0, rows)
+            selected_output = torch.empty_like(selected_queries)
+            self._attend(
+                layer,
+                selected_queries,
+                kv_cache,
+                logical_indices.index_select(0, rows),
+                attn_metadata.block_table,
+                token_to_req.index_select(0, rows),
+                selected_output,
+                query_positions.index_select(0, rows),
+                batch_rows=num_tokens,
+            )
+            output.index_copy_(0, rows, selected_output)
         else:
             self._attend(
                 layer,

@@ -1730,6 +1730,49 @@ def test_qsa_sparse_paged_int8_attention_matches_reference(
 
 
 @requires_qsa_kernels
+def test_draft_attention_reads_last_accepted_rows_on_replay() -> None:
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
+    from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
+
+    set_random_seed(431)
+    rows, dim = 257, 256
+    impl = Qwen4ExpQSAImpl(16, dim, dim**-0.5, 2, "float16")
+    layer = torch.nn.Module()
+    with torch.device("cuda"):
+        cache = torch.randn(8, 2, 128, 2 * dim, dtype=torch.float16)
+        query = torch.randn(rows, 16, dim, dtype=torch.float16)
+        table = torch.arange(8, dtype=torch.int32).view(2, 4)
+        reqs = torch.arange(rows, dtype=torch.int32) // 129
+        positions = torch.arange(200, 200 + rows)
+        metadata = Qwen4ExpQSAMetadata(rows, 129, table, positions)
+        layer.topk_indices_buffer = torch.randint(200, (rows, 129), dtype=torch.int32)
+        last = torch.tensor([128, 256])
+
+    def run():
+        return impl.forward(
+            layer,
+            query,
+            cache,
+            metadata,
+            torch.empty_like(query),
+            token_to_req=reqs,
+            query_positions=positions,
+        )
+
+    expected = run()
+    impl.draft_rows = last
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run()
+    for _ in range(3):
+        graph.replay()
+        torch.testing.assert_close(actual[last], expected[last], atol=0, rtol=0)
+        assert torch.count_nonzero(actual[0]) == 0
+        last.sub_(1)
+
+
+@requires_qsa_kernels
 @pytest.mark.parametrize("head_major", [False, True])
 def test_qsa_int8_packed_cache_update_and_rebind(head_major: bool) -> None:
     from vllm.models.qwen4_exp.amd.qsa import (
