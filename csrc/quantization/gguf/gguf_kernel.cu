@@ -27,6 +27,7 @@
 #include "moe_weighted_sum.h"
 #ifdef USE_ROCM
   #include "q8_prefill.h"
+  #include "small_planar_mmq.h"
 #endif
 
 // Q8 gemv
@@ -3137,6 +3138,18 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
     quantize_row_q8_1_cuda((scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(),
                            col, batch, stream);
 
+#ifdef USE_ROCM
+    if (type >= 12 && type <= 14 && X.scalar_type() == at::kHalf &&
+        batch > 8 && batch <= 32 && row >= 512 && row <= 8192 &&
+        row % 32 == 0 && col == padded && col > 0 &&
+        !gguf_mmq_gridswap_enabled() && gguf_planar_is_planar(W.data_ptr()) &&
+        std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
+            .starts_with("gfx906")) {
+      ggml_small_planar_mmq(W.data_ptr(), quant_X.data_ptr(), Y.data_ptr(),
+                            type, batch, row, col, stream);
+      return;
+    }
+#endif
     switch (type) {
       case 2:
         ggml_mul_mat_q4_0_q8_1_cuda(
