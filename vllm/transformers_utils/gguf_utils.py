@@ -849,7 +849,15 @@ def _write_qwen4exp_gguf_processor(model: str, tokenizer_dir: Path) -> None:
             raise ValueError(f"Qwen4Exp mmproj lacks clip.vision.{name}")
         config[name] = value
     for filename, extra in (
-        ("preprocessor_config.json", {"image_processor_type": "Qwen2VLImageProcessor"}),
+        (
+            "preprocessor_config.json",
+            {
+                "image_processor_type": "Qwen2VLImageProcessor",
+                # Use Qwen4's minimum pixel area and retain the Qwen2-VL
+                # processor's upper bound for the GGUF image token budget.
+                "size": {"shortest_edge": 65_536, "longest_edge": 1_003_520},
+            },
+        ),
         (
             "video_preprocessor_config.json",
             {"video_processor_type": "Qwen3VLVideoProcessor"},

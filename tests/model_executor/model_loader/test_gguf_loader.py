@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import struct
 from pathlib import Path
 from types import SimpleNamespace
@@ -484,7 +485,7 @@ def test_host_staging_handles_insufficient_host_memory(monkeypatch, host_bytes):
 
 
 @pytest.fixture
-def qwen4_exp_vision_gguf(tmp_path):
+def qwen4_exp_vision_gguf(tmp_path, request):
     """A local checkpoint with an intentionally non-default vision width."""
     from tokenizers import Tokenizer, models
     from transformers import Qwen4ExpConfig, TokenizersBackend
@@ -535,9 +536,10 @@ def qwen4_exp_vision_gguf(tmp_path):
     writer.close()
     mmproj = tmp_path / "mmproj-tiny-F16.gguf"
     writer = gguf.GGUFWriter(mmproj, "clip")
+    patch_size = getattr(request, "param", 2)
     for key, value in {
-        "clip.vision.image_size": 32,
-        "clip.vision.patch_size": 2,
+        "clip.vision.image_size": 16 * patch_size,
+        "clip.vision.patch_size": patch_size,
         "clip.vision.embedding_length": 16,
         "clip.vision.feed_forward_length": 32,
         "clip.vision.block_count": 1,
@@ -551,7 +553,9 @@ def qwen4_exp_vision_gguf(tmp_path):
     writer.add_array("clip.vision.image_mean", [0.5] * 3)
     writer.add_array("clip.vision.image_std", [0.5] * 3)
     writer.add_array("clip.vision.is_deepstack_layers", [False])
-    patch = np.arange(16 * 3 * 2 * 2, dtype=np.float32).reshape(16, 3, 2, 2)
+    patch = np.arange(16 * 3 * patch_size**2, dtype=np.float32).reshape(
+        16, 3, patch_size, patch_size
+    )
     writer.add_tensor("v.patch_embd.weight", patch)
     writer.add_tensor("v.patch_embd.weight.1", patch + 1000)
     writer.add_tensor("v.position_embd.weight", np.zeros((256, 16), dtype=np.float32))
@@ -657,6 +661,39 @@ def test_qwen4_exp_gguf_processor_preserves_patch_tokens_and_normalization(
     assert norm.image_mean == list(processor.image_processor.image_mean)
     assert norm.image_std == list(processor.image_processor.image_std)
     assert norm.rescale_factor == processor.image_processor.rescale_factor
+
+
+@pytest.mark.parametrize("qwen4_exp_vision_gguf", [16], indirect=True)
+def test_qwen4_exp_gguf_processor_image_budget(qwen4_exp_vision_gguf):
+    """Refresh older image configs and keep the default large-image token cap."""
+    from PIL import Image
+    from transformers import Qwen3VLProcessor
+
+    from vllm.transformers_utils.gguf_utils import _write_qwen4exp_gguf_processor
+
+    model, repo, _, _ = qwen4_exp_vision_gguf
+    image_config = repo / "preprocessor_config.json"
+    image_config.write_text('{"image_processor_type":"Qwen2VLImageProcessor"}')
+    _write_qwen4exp_gguf_processor(str(model), repo)
+    assert json.loads(image_config.read_text())["size"] == {
+        "shortest_edge": 65_536,
+        "longest_edge": 1_003_520,
+    }
+    video_config = repo / "video_preprocessor_config.json"
+    assert "size" not in json.loads(video_config.read_text())
+
+    processor = Qwen3VLProcessor.from_pretrained(repo)
+    for size, grid, tokens in [
+        ((400, 80), [1, 8, 36], 72),
+        ((2240, 1792), [1, 56, 70], 980),
+    ]:
+        result = processor(
+            text="<|vision_start|><|image_pad|><|vision_end|>",
+            images=Image.new("RGB", size),
+            return_tensors="pt",
+        )
+        assert result["image_grid_thw"].tolist() == [grid]
+        assert (result["input_ids"] == processor.image_token_id).sum().item() == tokens
 
 
 def _write_qwen4_exp_gguf(path, tensors, metadata=None, qtype=None):
