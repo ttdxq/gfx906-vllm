@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 
+from ..common.qsa import Qwen4ExpQSAMetadata
 from ..nvidia.ngram_embedding import (
     Qwen4ExpPLEHostStagedEmbedding,
     stage_host_rows,
@@ -151,6 +152,37 @@ class Qwen4ExpModelState(MambaHybridModelState):
             )
         )
         return context
+
+    def prepare_attn(
+        self, input_batch: InputBatch, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        metadata = super().prepare_attn(input_batch, *args, **kwargs)
+        if (
+            input_batch.has_prefill
+            and self.supports_mm_inputs
+            and self.cache_config.cache_dtype == "int8_per_token_head"
+            and self.vllm_config.parallel_config.pipeline_parallel_size == 1
+            and input_batch.num_reqs == 1
+            and input_batch.num_computed_tokens_np[0] == 0
+            and input_batch.num_tokens == input_batch.prefill_len_np[0]
+            and input_batch.pcp is None
+            and input_batch.dcp_local_seq_lens is None
+        ):
+            features = self.encoder_cache.mm_features.get(input_batch.req_ids[0], ())
+            # Never publish a text-only prefix computed at visual precision.
+            # A visual token in the first block binds its key to the media.
+            first_block = self.cache_config.hash_block_size or 0
+            if any(
+                feature.modality in ("image", "video")
+                and (
+                    not self.prefix_caching or feature.mm_position.offset < first_block
+                )
+                for feature in features
+            ):
+                for layer_metadata in metadata.values():
+                    if isinstance(layer_metadata, Qwen4ExpQSAMetadata):
+                        layer_metadata.is_mm_prefill = True
+        return metadata
 
     def prepare_inputs(
         self,

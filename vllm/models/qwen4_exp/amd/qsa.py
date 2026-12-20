@@ -37,6 +37,7 @@ from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import on_gfx906
+from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -1174,8 +1175,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and not self.indexer.skip_topk
             and not torch.cuda.is_current_stream_capturing()
         ):
-            from vllm.platforms.rocm import on_gfx906
-
             from .ops.qsa_decode import run_qsa_decode
 
             if on_gfx906():
@@ -1193,12 +1192,32 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 return
         main_kv_cache = self.kv_cache
         slot_mapping = main_metadata.slot_mapping
+        visual_kv = None
         if self.index_group is not None:
             self.index_group.prepare_for_batch(0, main_metadata)
             resident, slot_mapping, _ = self.index_group.cache(0).write_target(
                 num_tokens, slot_mapping.shape[0]
             )
             main_kv_cache = self.impl.kv_view(resident)
+        elif (
+            main_metadata.is_mm_prefill
+            and self.kv_cache_dtype == "int8_per_token_head"
+            and self.use_fused_qsa_prepare
+            and qkv is not None
+            and self.impl.draft_rows is None
+            and indexer_metadata.num_prefills == 1
+            and indexer_metadata.num_decodes == 0
+            and indexer_metadata.max_seq_len == num_tokens
+            and on_gfx906()
+        ):
+            # A complete visual prompt has no cached history. Keep this layer's
+            # K/V in activation precision until attention consumes them. Bucket
+            # the page size to avoid compiling a kernel for each image grid.
+            visual_kv = qkv.new_empty(
+                1, self.num_kv_heads, next_power_of_2(num_tokens), 2 * self.head_dim
+            )
+            main_kv_cache = visual_kv
+            slot_mapping = indexer_metadata.logical_positions
         selected, main_outputs = self.indexer(
             hidden_states,
             positions,
@@ -1243,19 +1262,40 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # must stay finite so they keep the zero output forward gives.
             assert gate is not None
             gate[num_tokens:].zero_()
+        if visual_kv is not None:
+            from .ops.qsa import qsa_sparse_paged_attention
+
+            key, value = visual_kv.transpose(1, 2).split(self.head_dim, dim=-1)
+            impl.do_kv_cache_update(
+                self,
+                key[0],
+                value[0],
+                self.kv_cache,
+                main_metadata.slot_mapping[:num_tokens],
+            )
+            assert query is not None
+            output[num_tokens:].zero_()
+            qsa_sparse_paged_attention(
+                query,
+                key,
+                value,
+                selected,
+                main_metadata.block_table.new_zeros(1, 1),
+                indexer_metadata.token_to_req[:num_tokens],
+                output[:num_tokens],
+                query_positions=indexer_metadata.logical_positions[:num_tokens],
+            )
+            return
         if self.hisparse_cache is not None:
             self.hisparse_cache.finish_kv_update()
         assert query is not None
         query_positions = None
-        if indexer_metadata.num_prefills and not self.indexer.skip_topk:
-            from vllm.platforms.rocm import on_gfx906
-
-            if on_gfx906():
-                compressed_metadata = cast(
-                    QSAIndexerMetadata,
-                    metadata[self.indexer.compressed_key_cache.prefix],
-                )
-                query_positions = compressed_metadata.logical_positions[:num_tokens]
+        if indexer_metadata.num_prefills and not self.indexer.skip_topk and on_gfx906():
+            compressed_metadata = cast(
+                QSAIndexerMetadata,
+                metadata[self.indexer.compressed_key_cache.prefix],
+            )
+            query_positions = compressed_metadata.logical_positions[:num_tokens]
         impl.forward(
             self,
             query,

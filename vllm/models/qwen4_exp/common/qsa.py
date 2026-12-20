@@ -29,6 +29,7 @@ class Qwen4ExpQSAMetadata(AttentionMetadata):
     max_query_len: int
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
+    is_mm_prefill: bool = False
 
 
 class Qwen4ExpQSAMetadataBuilder(AttentionMetadataBuilder[Qwen4ExpQSAMetadata]):
