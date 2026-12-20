@@ -281,41 +281,75 @@ __global__ __launch_bounds__(64) void qwen4exp_hc_up_gate_kernel(
 
 // A wave stages 64 output rows, then each lane follows the same ordered
 // FP32 dot2 chain as the small-rank Triton matmul for all token rows.
-template <int Tokens, bool FullTile>
+template <int Tokens, bool FullTile, int FixedRows = 0>
 __global__ __launch_bounds__(64) void qwen4exp_hc_up_dot_kernel(
     const half* normalized, const half* lowrank, const half* weight,
     half* output, HCMixShape s) {
 #if defined(__gfx906__)
   constexpr int Columns = 16;
   constexpr int Tile = 64;
+  constexpr int Width = Tile / 8;
+  constexpr bool Prefetch = FixedRows != 0;
+  if constexpr (Prefetch) {
+    static_assert(Tokens == 3 && FullTile &&
+                  (FixedRows == 256 || FixedRows == 272));
+    s = HCMixShape{2048, 4, 256, FixedRows, 0.25f};
+  }
   const int lane = threadIdx.x;
   const int branch = lane / Columns;
   const int col = blockIdx.x * Columns + lane % Columns;
   const int vectors = s.rank / 8;
   const auto* weights = reinterpret_cast<const float4*>(weight);
   const auto* inputs = reinterpret_cast<const half2*>(lowrank);
-  // Pad each LDS row by one vector to spread column reads across banks.
-  __shared__ float4 tile[64][Tile / 8 + 1];
+  // Swizzle the prefetched tile to spread LDS reads across banks.
+  // Other shapes retain the padded layout and guarded loads.
+  __shared__ float4 tile[64][Prefetch ? Width : Width + 1];
+  const auto index = [](int row, int i) {
+    return Prefetch ? (i ^ (row & (Width - 1))) : i;
+  };
+  const auto load_tile = [&](int k, int i) {
+    const int row = lane / Width + i * (64 / Width);
+    const int output_col = blockIdx.x * Columns + row % Columns;
+    const int offset = (row / Columns) * s.hidden + output_col;
+    return weights[offset * vectors + k / 8 + lane % Width];
+  };
+  float4 prefetched[Width];
+  if constexpr (Prefetch) {
+  #pragma unroll
+    for (int i = 0; i < Width; ++i) prefetched[i] = load_tile(0, i);
+  }
   float acc[Tokens] = {};
+  constexpr int Unroll = Prefetch ? 2 : 1;
+  #pragma unroll Unroll
   for (int k = 0; k < s.rank; k += Tile) {
   #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int row = lane / 8 + i * 8;
-      const int output_col = blockIdx.x * Columns + row % Columns;
-      const int offset = (row / Columns) * s.hidden + output_col;
-      const int v = k / 8 + lane % 8;
-      const bool valid =
-          row / Columns < s.branches && output_col < s.hidden && v < vectors;
-      tile[row][lane % 8] =
-          FullTile || valid ? weights[offset * vectors + v] : float4{};
+    for (int i = 0; i < Width; ++i) {
+      const int row = lane / Width + i * (64 / Width);
+      if constexpr (Prefetch) {
+        tile[row][index(row, lane % Width)] = prefetched[i];
+      } else {
+        const int output_col = blockIdx.x * Columns + row % Columns;
+        const int offset = (row / Columns) * s.hidden + output_col;
+        const int v = k / 8 + lane % Width;
+        const bool valid =
+            row / Columns < s.branches && output_col < s.hidden && v < vectors;
+        tile[row][lane % Width] =
+            FullTile || valid ? weights[offset * vectors + v] : float4{};
+      }
     }
     __syncthreads();
+    if constexpr (Prefetch) {
+      if (k + Tile < s.rank) {
   #pragma unroll
-    for (int i = 0; i < Tile / 8; ++i) {
+        for (int i = 0; i < Width; ++i) prefetched[i] = load_tile(k + Tile, i);
+      }
+    }
+  #pragma unroll
+    for (int i = 0; i < Width; ++i) {
       if constexpr (!FullTile) {
         if (k + i * 8 >= s.rank) break;
       }
-      const float4 vec = tile[lane][i];
+      const float4 vec = tile[lane][index(lane, i)];
       const auto* w = reinterpret_cast<const half2*>(&vec);
   #pragma unroll
       for (int token = 0; token < Tokens; ++token) {
@@ -558,11 +592,22 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
         };
     if constexpr (Tokens > 1) {
       if (width <= 8192 && rank < 512) {
-        const auto dot = [&]<bool FullTile>() {
-          qwen4exp_hc_up_dot_kernel<Tokens, FullTile>
+        const auto dot = [&]<bool FullTile, int FixedRows = 0>() {
+          qwen4exp_hc_up_dot_kernel<Tokens, FullTile, FixedRows>
               <<<(hidden + 15) / 16, 64, 0, stream>>>(
                   ptr(normalized), ptr(projected), ptr(up), ptr(output), shape);
         };
+        if constexpr (Tokens == 3) {
+          if (hidden == 2048 && hc_count == 4 && rank == 256) {
+            // The final mixer omits the padded injection columns.
+            if (shape.rows == 256) {
+              dot.template operator()<true, 256>();
+            } else {
+              dot.template operator()<true, 272>();
+            }
+            return;
+          }
+        }
         if (rank % 64 == 0 && hc_count == 4 && hidden % 16 == 0) {
           dot.template operator()<true>();
         } else {
