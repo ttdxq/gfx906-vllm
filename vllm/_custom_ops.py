@@ -1183,6 +1183,27 @@ def moe_gptq_gemm_rdna3(
     )
 
 
+if hasattr(torch.ops._C, "ggml_moe_a8_out"):
+
+    @register_fake("_C::ggml_moe_a8_out")
+    def _ggml_moe_a8_out_fake(
+        X: torch.Tensor,
+        W: torch.Tensor,
+        sorted_token_ids: torch.Tensor,
+        expert_ids: torch.Tensor,
+        num_tokens_post_padded: torch.Tensor,
+        output: torch.Tensor,
+        quant_type: int,
+        row: torch.SymInt,
+        top_k: torch.SymInt,
+        tokens: torch.SymInt,
+        block_size: int = 0,
+        fused_silu: bool = False,
+        quant_x: torch.Tensor | None = None,
+    ) -> None:
+        return None
+
+
 if hasattr(torch.ops._C, "ggml_moe_a8_vec_out"):
 
     @register_fake("_C::ggml_moe_a8_vec_out")
@@ -2774,12 +2795,30 @@ def ggml_moe_a8(
     block_size: int = 0,
     fused_silu: bool = False,
     quant_x: torch.Tensor | None = None,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Multiply grouped experts, optionally taking the activations from quant_x.
 
     For prequantized activations, X can have zero rows. Its dtype and column
     count describe the original activations without retaining their storage.
     """
+    if output is not None:
+        torch.ops._C.ggml_moe_a8_out(
+            X,
+            W,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            output,
+            quant_type,
+            row,
+            top_k,
+            tokens,
+            block_size,
+            fused_silu,
+            quant_x,
+        )
+        return output
     return torch.ops._C.ggml_moe_a8(
         X,
         W,

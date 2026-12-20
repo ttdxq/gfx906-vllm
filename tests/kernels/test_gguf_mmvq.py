@@ -993,6 +993,37 @@ def test_grouped_moe_prefill_reuses_quantized_input(
     )
 
 
+@torch.inference_mode()
+def test_grouped_moe_prefill_output_respects_strided_expert_bands():
+    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
+    qtype = gguf.GGMLQuantizationType.Q4_0
+    base = _packed_moe_test_weights(qtype, 2, 128, 320)
+    weight = base[:, 16:80]
+    original = weight.clone()
+    x = torch.ones(2, 320, device="cuda", dtype=torch.float16)
+    ids = torch.tensor([[0], [1]], device=x.device, dtype=torch.int32)
+    aligned = moe_align_block_size(ids, ops.ggml_moe_get_block_size(qtype), 2)
+    args = (x, weight, *aligned, qtype, 64, 1, 2)
+    expected = ops.ggml_moe_a8(*args)
+    raw = base.flatten().view(x.dtype)
+
+    def output_at(byte_offset):
+        offset = byte_offset // x.element_size()
+        return raw[offset : offset + expected.numel()].view_as(expected)
+
+    gap = output_at(80 * base.stride(1))
+    ops.ggml_moe_a8(*args, output=gap)
+    torch.testing.assert_close(gap, expected, rtol=0, atol=0)
+    second = base.stride(0) + 16 * base.stride(1)
+    for offset in (second, second - expected.nbytes + x.element_size()):
+        with pytest.raises(RuntimeError, match="must not overlap"):
+            ops.ggml_moe_a8(*args, output=output_at(offset))
+    with pytest.raises(RuntimeError, match="contiguous packed rows"):
+        ops.ggml_moe_a8(x, base[:, ::2], *aligned, qtype, 64, 1, 2, output=gap)
+    assert torch.equal(original, weight)
+
+
 @pytest.mark.parametrize(
     "invalid", ["dtype", "device", "stride", "ndim", "rows", "cols"]
 )

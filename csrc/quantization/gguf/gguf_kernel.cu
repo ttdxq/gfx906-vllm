@@ -1,6 +1,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
@@ -3265,14 +3266,35 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
   return Y;
 }
 
-torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
-                          torch::Tensor W,  // expert weights
-                          torch::Tensor sorted_token_ids,
-                          torch::Tensor expert_ids,
-                          torch::Tensor num_tokens_post_padded, int64_t type,
-                          int64_t row, int64_t top_k, int64_t tokens,
-                          int64_t block_size, bool fused_silu,
-                          std::optional<torch::Tensor> quant_x) {
+// The contiguous output can occupy a gap between two expert bands. ATen's
+// generic overlap check returns TooHard for these strided weight views.
+static bool ggml_moe_output_disjoint(const at::Tensor& output,
+                                     const at::Tensor& input,
+                                     bool expert_bands = false) {
+  if (output.numel() == 0 || input.numel() == 0) return true;
+  if (!expert_bands && !input.is_contiguous()) return false;
+  const auto dst = reinterpret_cast<uintptr_t>(output.data_ptr());
+  const auto src = reinterpret_cast<uintptr_t>(input.data_ptr());
+  if (dst < src) return output.nbytes() <= src - dst;
+  const auto offset = dst - src;
+  if (!expert_bands) return offset >= input.nbytes();
+
+  const size_t stride = input.stride(0);
+  const size_t expert = offset / stride;
+  if (expert >= static_cast<size_t>(input.size(0))) return true;
+  const size_t within = offset % stride;
+  const size_t band_bytes = input.nbytes() / input.size(0);
+  if (within < band_bytes) return false;
+  return expert + 1 == static_cast<size_t>(input.size(0)) ||
+         output.nbytes() <= stride - within;
+}
+
+void ggml_moe_a8_out(torch::Tensor X, torch::Tensor W,
+                     torch::Tensor sorted_token_ids, torch::Tensor expert_ids,
+                     torch::Tensor num_tokens_post_padded, torch::Tensor Y,
+                     int64_t type, int64_t row, int64_t top_k, int64_t tokens,
+                     int64_t block_size, bool fused_silu,
+                     std::optional<torch::Tensor> quant_x) {
   TORCH_CHECK(block_size == 0 || block_size == 32 || block_size == 64,
               "GGUF MoE block_size must be 0 (legacy), 32, or 64");
   TORCH_CHECK(block_size == 0 || X.scalar_type() == at::ScalarType::Half,
@@ -3287,9 +3309,24 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
   }
   int64_t padded = (col + 512 - 1) / 512 * 512;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
-  auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
-  at::Tensor Y = torch::empty({tokens * top_k, row}, options);
-  Y.zero_();
+  TORCH_CHECK(
+      Y.is_cuda() && Y.device() == X.device() && Y.device() == W.device() &&
+          Y.scalar_type() == X.scalar_type() && Y.is_contiguous() &&
+          Y.dim() == 2 && Y.size(0) == tokens * top_k && Y.size(1) == row,
+      "GGUF MoE output must be contiguous [tokens * top_k, row] "
+      "with the input GPU and dtype");
+  TORCH_CHECK(W.scalar_type() == at::kByte && W.dim() == 3 &&
+                  W.size(1) == row && W.stride(2) == 1 &&
+                  W.stride(1) == W.size(2) && W.stride(0) > 0 &&
+                  W.stride(0) >= row * W.size(2) &&
+                  W.stride(0) <= std::numeric_limits<int>::max(),
+              "GGUF MoE requires contiguous packed rows per expert");
+  TORCH_CHECK(ggml_moe_output_disjoint(Y, W, true) &&
+                  ggml_moe_output_disjoint(Y, X) &&
+                  ggml_moe_output_disjoint(Y, sorted_token_ids) &&
+                  ggml_moe_output_disjoint(Y, expert_ids) &&
+                  ggml_moe_output_disjoint(Y, num_tokens_post_padded),
+              "GGUF MoE output must not overlap inputs or expert weights");
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   at::Tensor quant_X;
   if (quant_x.has_value()) {
@@ -3301,10 +3338,14 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
     TORCH_CHECK(quant_X.dim() == 2 && quant_X.size(0) == tokens &&
                     quant_X.size(1) == padded / 32 * 9,
                 "GGUF MoE quant_x has incorrect shape");
+    TORCH_CHECK(ggml_moe_output_disjoint(Y, quant_X),
+                "GGUF MoE output must not overlap quant_x");
   } else {
-    options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
+    auto options =
+        torch::TensorOptions().dtype(torch::kInt32).device(W.device());
     quant_X = torch::empty({tokens, padded / 32 * 9}, options);
   }
+  Y.zero_();
   VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_moe_a8", [&] {
     if (!quant_x.has_value()) {
       if (fused_silu) {
@@ -3468,6 +3509,19 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
         break;
     }
   });
+}
+
+torch::Tensor ggml_moe_a8(torch::Tensor X, torch::Tensor W,
+                          torch::Tensor sorted_token_ids,
+                          torch::Tensor expert_ids,
+                          torch::Tensor num_tokens_post_padded, int64_t type,
+                          int64_t row, int64_t top_k, int64_t tokens,
+                          int64_t block_size, bool fused_silu,
+                          std::optional<torch::Tensor> quant_x) {
+  auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
+  at::Tensor Y = torch::empty({tokens * top_k, row}, options);
+  ggml_moe_a8_out(X, W, sorted_token_ids, expert_ids, num_tokens_post_padded, Y,
+                  type, row, top_k, tokens, block_size, fused_silu, quant_x);
   return Y;
 }
 
