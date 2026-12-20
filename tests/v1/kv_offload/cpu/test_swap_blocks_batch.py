@@ -39,6 +39,32 @@ def test_swap_blocks_batch_default_stream():
     reason="swap_blocks_batch requires CUDA or ROCm",
 )
 def test_swap_blocks_batch_dedicated_stream():
-    # A dedicated non-default stream exercises the cuMemcpyBatchAsync fast path.
     with torch.cuda.stream(torch.cuda.Stream()):
         _run_batch([8, 4096, 8192])
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="swap_blocks_batch requires CUDA or ROCm",
+)
+def test_batch_after_async_slot_snapshot():
+    """A HiSparse slot snapshot and the following host mirrors must both finish."""
+    with torch.cuda.stream(torch.cuda.Stream()):
+        slots = torch.arange(8192, device="cuda", dtype=torch.int64)
+        snapshot = torch.empty_like(slots, device="cpu", pin_memory=True)
+        pages = torch.empty((8192, 2048), device="cuda", dtype=torch.uint8)
+        host = torch.empty_like(pages, device="cpu", pin_memory=True)
+        src = list(pages.split(1088))
+        dst = list(host.split(1088))
+        sizes = torch.tensor([page.nbytes for page in src], dtype=torch.int64)
+        src_ptrs, dst_ptrs = _addrs(src), _addrs(dst)
+        for step in range(8):
+            pages.fill_(step)
+            slots.add_(1)
+            snapshot.copy_(slots, non_blocking=True)
+            ops.swap_blocks_batch(src_ptrs, dst_ptrs, sizes)
+            torch.cuda.current_stream().synchronize()
+            assert snapshot[0].item() == step + 1
+            assert host[-1, -1].item() == step
+        assert torch.equal(snapshot, slots.cpu())
+        assert torch.equal(host, pages.cpu())
