@@ -279,6 +279,14 @@ def _resolve(
 class ROCmHiSparseBackend(TorchHiSparseBackend):
     stats_dtype = torch.int64
 
+    @property
+    def mirror_per_layer(self) -> bool:
+        from vllm.platforms.rocm import on_gfx906
+
+        # Batch the target layers at finish_forward to keep the DMA stream
+        # from interleaving host writes with the long gfx906 prefill stream.
+        return not on_gfx906()
+
     def check_available(self) -> None:
         if not HAS_TRITON or not hasattr(torch.ops._C_cache_ops, "swap_blocks_batch"):
             raise RuntimeError("ROCm HiSparse requires Triton and swap_blocks_batch.")

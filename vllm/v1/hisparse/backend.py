@@ -22,6 +22,10 @@ class HiSparseBackend:
     supports_shared_host_pool = False
     stats_dtype = torch.uint64
 
+    @property
+    def mirror_per_layer(self) -> bool:
+        return True
+
     def check_available(self) -> None:
         raise NotImplementedError
 

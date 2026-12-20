@@ -280,8 +280,13 @@ class _FakeEvent:
         pass
 
 
+@pytest.mark.parametrize(
+    "mirror_per_layer, sources", [(True, 1), (False, 2), (True, 2)]
+)
 @pytest.mark.parametrize("cg_mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
-def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
+def test_draft_layer_rows_mirrored_after_drafter(
+    monkeypatch, cg_mode, mirror_per_layer, sources
+):
     """Draft-layer host rows must hold the drafter's writes before page release.
 
     The drafter writes its layers' rows after the target forward. Mirroring
@@ -315,7 +320,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
         runtime = SimpleNamespace(
             is_group_leader=True,
             eager_host_mirror=True,
-            resident_source_index=0,
+            resident_source_index=sources - 1 if draft_layer else 0,
             host_cache=torch.zeros(4 * block_size, width),
             max_swap_rows=block_size,
             request_state_indices=request_state_indices,
@@ -342,6 +347,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
         MagicMock(),
     )
     monkeypatch.setattr(worker.backend, "swap_blocks_batch", swap_blocks_batch)
+    monkeypatch.setattr(type(worker.backend), "mirror_per_layer", mirror_per_layer)
     worker.initialize(
         handles,
         ["target", "draft"],
@@ -363,7 +369,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
                         SparseKVPageTransfer(
                             transfer_id=transfer_id,
                             host_block_id=host_block,
-                            resident_block_ids=(resident_block,),
+                            resident_block_ids=(resident_block,) * sources,
                         )
                     ]
                 ),
@@ -372,7 +378,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
                 {
                     "req": (
                         SparseKVRowMirror(
-                            source_starts=(resident_block * block_size,),
+                            source_starts=(resident_block * block_size,) * sources,
                             destination_start=host_block * block_size,
                             num_rows=block_size,
                         ),
@@ -403,6 +409,9 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
     target.view.cache[resident_block] = 1.0
     if cg_mode != CUDAGraphMode.FULL:
         target.finish_kv_update()
+        # Layers sharing a source wait until the whole source is ready.
+        early_dma = mirror_per_layer and sources > 1
+        assert any(kind == "dma" for kind, _ in log) == early_dma
     connector.finish_forward()
     enqueued_before_draft = list(worker._enqueued_transfer_ids)
 

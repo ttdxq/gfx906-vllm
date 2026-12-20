@@ -366,7 +366,7 @@ class HiSparseConnectorWorker:
         self._metrics_event = torch.Event()
         self._metrics_pending = False
         self._init_dma()
-        if self.is_host_writer:
+        if self.is_host_writer and self.backend.mirror_per_layer:
             for layer_index, handle in enumerate(cache_handles):
                 # Draft layers are mirrored once in the next start_step instead.
                 if not handle.draft_layer:
