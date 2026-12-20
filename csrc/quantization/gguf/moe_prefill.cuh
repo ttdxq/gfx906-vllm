@@ -156,7 +156,9 @@ static bool ggml_moe_prefill_launch(const GGUFMoePrefillArgs& args,
         std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
             .starts_with("gfx906")) {
       const bool large_batch = args.tokens * args.top_k >= 32768;
-      const bool down = args.cols == 512 && args.rows == 2048;
+      // Down projections can reuse the gate/up output in two 1024-row bands.
+      const bool down =
+          args.cols == 512 && (args.rows == 2048 || args.rows == 1024);
       const bool gate = args.cols == 2048 && args.rows == 1024;
       if (large_batch && args.type == 12 && gate) {
         ggml_moe_prefill_q4(args, TOKEN_TILE, stream);

@@ -1051,7 +1051,7 @@ def _gguf_moe_prefill_token_tile(
     # of the batch. Both projections can reuse the same route alignment.
     if routed_tokens >= max(32768, 192 * experts) and (
         (quant_type in (12, 13) and x.shape[1] == 2048 and rows == 1024)
-        or (quant_type in (13, 14) and x.shape[1] == 512 and rows == 2048)
+        or (quant_type in (13, 14) and x.shape[1] == 512 and rows in (1024, 2048))
     ):
         return 64
     # Q4/Q5 reuse packed blocks efficiently across 64 tokens. IQ/K loaders
@@ -2539,6 +2539,7 @@ def _fused_moe_gguf_impl(
             product_top_k,
             tokens,
             quant_x=None,
+            output=None,
         ):
             token_tile = _gguf_moe_prefill_token_tile(
                 inp, weight_type, topk_ids.numel(), E, weight.shape[1]
@@ -2548,7 +2549,6 @@ def _fused_moe_gguf_impl(
                 alignments[block_size] = timer.record(
                     "align", lambda: moe_align_block_size(topk_ids, block_size, E)
                 )
-            output = None
             if quant_x is not None and loan is not None:
                 shape = (tokens * product_top_k, weight.shape[1])
                 scratch = loan.borrow(w1, shape[0] * shape[1] * x.element_size())
@@ -2590,9 +2590,10 @@ def _fused_moe_gguf_impl(
             and _env_flag("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", True)
         )
         quant_x = None
+        down_rows = w2.shape[1]
+        band_rows = _gguf_moe_down_rows(x, down_rows, top_k) if w2_mmq else down_rows
+        band_output = None
         if w2_mmq:
-            # Down only consumes Q8_1. Free the floating routed gate/up
-            # activations before allocating the down output.
             if not fused_silu:
                 out = timer.record("act", lambda: act(out))
             input_cols = out.shape[1] // 2 if fused_silu else out.shape[1]
@@ -2615,11 +2616,30 @@ def _fused_moe_gguf_impl(
                 return ops.ggml_quantize_row_q8_1(out)
 
             quant_x = timer.record("quant_w2", quantize_down)
+            # Down consumes only Q8_1. Reuse the spent gate/up output on the
+            # same stream, reducing each band before the next overwrites it.
+            if (
+                fused_silu
+                and w1_mmq
+                and loan is None
+                and use_weighted_sum
+                and x.shape[1] == 2048
+                and N == 1024
+                and down_rows == 2048
+                and band_rows >= N
+                and topk_ids.numel() >= 32768
+                and qweight_type in (WeightType.Q4_K, WeightType.Q5_K)
+                and qweight_type2 in (WeightType.Q5_K, WeightType.Q6_K)
+                and _gguf_moe_prefill_token_tile(
+                    x, qweight_type, topk_ids.numel(), E, N
+                )
+                and hasattr(torch.ops._C, "ggml_moe_a8_out")
+            ):
+                band_output = out
+                band_rows = N
             out = x.new_empty((0, input_cols))
         else:
             out = timer.record("act", lambda: act(out))
-        down_rows = w2.shape[1]
-        band_rows = _gguf_moe_down_rows(x, down_rows, top_k) if w2_mmq else down_rows
         if band_rows < down_rows:
             staged = staging.stage(w2, w2_offloaded) if staging is not None else w2
             result = torch.empty_like(x)
@@ -2634,6 +2654,7 @@ def _fused_moe_gguf_impl(
                     1,
                     num_tokens * top_k,
                     quant_x=quant_x,
+                    output=band_output,
                 )
                 reduced = (
                     result[:, start : start + width]

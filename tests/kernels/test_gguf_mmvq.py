@@ -761,6 +761,48 @@ def test_large_kquant_moe_prefill_matches_smaller_batches(qtype, rows, cols, top
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "q1,q2,tokens", [(12, 13, 4095), (12, 13, 4096), (13, 14, 8192)]
+)
+@torch.inference_mode()
+def test_grouped_moe_prefill_reuses_gate_output(monkeypatch, q1, q2, tokens):
+    """Only large gfx906 prefills reuse the gate/up output for both down bands."""
+    experts, top_k = 13, 8
+    w1 = _packed_moe_test_weights(q1, experts, 1024, 2048)
+    w2 = _packed_moe_test_weights(q2, experts, 2048, 512)
+    torch.manual_seed(7319)
+    x = torch.randn(tokens, 2048, device="cuda", dtype=torch.half) * 0.001
+    ids = torch.randint(experts, (tokens, top_k), device="cuda", dtype=torch.int32)
+    ids[::3, :2] = 0
+    ids[::7, 0] = -1
+    gains = torch.softmax(torch.randn(tokens, top_k, device="cuda"), dim=-1)
+    args = x, w1, w2, gains, ids, q1, q2, "silu"
+    monkeypatch.setenv("VLLM_GGUF_MOE_WIDE_MMQ", "1")
+    monkeypatch.setenv("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", "0")
+    expected = gguf_layer.fused_moe_gguf(*args)
+    assert torch.isfinite(expected).all()
+    monkeypatch.setenv("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", "1")
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as p:
+        actual = gguf_layer.fused_moe_gguf(*args)
+        torch.accelerator.synchronize()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    reuse = False
+    if gguf_layer.current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        reuse = on_gfx906() and tokens >= 4096
+    counts = {e.key: e.count for e in p.key_averages()}
+    assert counts.get("_C::ggml_moe_a8_out", 0) == (2 if reuse else 0)
+    assert counts["_C::ggml_moe_a8"] == (1 if reuse else 2)
+    if reuse:
+        assert sum("moe_kquant_prefill" in e.name for e in p.events()) == 3
+
+
 @pytest.mark.parametrize("qtype", [12, 13, 14])
 @pytest.mark.parametrize("rows", [320, 384])
 def test_grouped_moe_prefill_k_tile_threshold(monkeypatch, qtype, rows):
