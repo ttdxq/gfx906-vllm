@@ -1107,6 +1107,25 @@ def test_small_planar_mmq_matches_full_tile(qtype):
             torch.testing.assert_close(actual, expected[:tokens], atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES[8:10])
+@torch.inference_mode()
+def test_planar_mmq_grid_swap_preserves_asymmetric_tiles(monkeypatch, qtype):
+    """Swapping the launch grid must also swap both planar tile coordinates."""
+    torch.manual_seed(432)
+    cols = 512
+    x = torch.randn(137, cols, device="cuda", dtype=torch.float16)
+    for rows in (512, 544):
+        raw = torch.tensor(_quantized_test_rows(qtype, rows, cols), device="cuda")
+        packed = torch.ops._C.ggml_planar_pack(raw, int(qtype), rows, cols)
+        _TEST_WEIGHT_STORAGE.extend([raw, packed])
+        for tokens in (9, 32, 33, 137):
+            monkeypatch.delenv("VLLM_GGUF_MMQ_GRIDSWAP", raising=False)
+            expected = ops.ggml_mul_mat_a8(packed, x[:tokens], int(qtype), rows)
+            monkeypatch.setenv("VLLM_GGUF_MMQ_GRIDSWAP", "1")
+            actual = ops.ggml_mul_mat_a8(packed, x[:tokens], int(qtype), rows)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @torch.inference_mode()
 def test_q8_0_mmq_overwrites_output_without_zero_fill(monkeypatch, dtype):
