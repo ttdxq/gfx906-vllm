@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
     HiSparseConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.hisparse import runtime as runtime_module
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -598,3 +599,88 @@ def test_residency_updates_persist_by_state_row():
 
     assert table[0, [0, 2]].tolist() == [[4, 5, 0, 0], [1, 0, 3, 6]]
     assert table[1, [0, 2]].tolist() == [[14, 15, 0, 0], [11, 0, 13, 16]]
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm hot row lookup")
+@pytest.mark.parametrize(("width", "capacity"), [(257, 771), (2051, 8204)])
+def test_hisparse_single_request_replay_matches_batch_lru(width, capacity):
+    """Repeated verification rows must preserve both the plan and future evictions."""
+    from vllm.platforms.rocm import on_gfx906
+    from vllm.v1.hisparse.rocm import ROCmCacheOps
+
+    if not on_gfx906():
+        pytest.skip("Single-request direct lookup requires gfx906")
+
+    page = 128
+    pages = 8 * capacity // page
+    host = torch.empty((pages * page, 16), dtype=torch.uint8, pin_memory=True)
+    ops = ROCmCacheOps(host)
+    assert ops.use_direct_lookup
+    with torch.device("cuda"):
+        num_blocks = (capacity + page - 1) // page
+        hot = torch.empty((num_blocks + 2, page, 16), dtype=torch.uint8)
+        table = torch.arange(num_blocks, 0, -1, dtype=torch.int32)[None]
+        source = torch.arange(1, pages, dtype=torch.int32)[None]
+        resident = torch.zeros_like(source)
+        resident[:, ::7] = num_blocks + 1
+        ids = torch.full((3, width), -1, dtype=torch.int32)
+        requests = torch.zeros(3, dtype=torch.int32)
+        valid = torch.tensor([3], dtype=torch.int32)
+        states = torch.tensor([0], dtype=torch.int32)
+        lengths = torch.empty_like(requests)
+        plan = dict(
+            gpu_rows=ids.clone(),
+            tags=torch.full((1, capacity), -1, dtype=torch.int32),
+            lru=torch.arange(capacity, dtype=torch.int32).short()[None],
+            stats=torch.zeros(2, dtype=torch.int64),
+            physical=ids.clone(),
+            swap_src=ids.clone(),
+            swap_dst=ids.clone(),
+            counts=requests.clone(),
+        )
+    old = {name: tensor.clone() for name, tensor in plan.items()}
+
+    def lookup(buffers, valid_counts):
+        ops.hisparse_resolve_residency(
+            host,
+            hot,
+            table,
+            ids,
+            states=states,
+            region_stride=capacity,
+            max_union_rows=ids.numel(),
+            attention_stride=2 * page,
+            requests=requests,
+            source=source,
+            block_size=page,
+            valid_counts=valid_counts,
+            resident=resident,
+            resident_block_size=page,
+            valid_rows=valid,
+            **buffers,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        lookup(plan, None)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            lookup(plan, None)
+    torch.cuda.current_stream().wait_stream(stream)
+    offsets = torch.arange(ids.numel(), device="cuda", dtype=torch.int32).view_as(ids)
+    for step, rows in enumerate((3, 2, 3, 0, 3, 3, 1)):
+        valid.fill_(rows)
+        states.fill_(-1 if step == 5 else 0)
+        ids.copy_((pages - 1) * page - 1 - (offsets + step * width))
+        ids[1, ::2] = ids[0, ::2]
+        ids[:, ::11] = -1
+        ids[0, 1] = (pages - 1) * page - 1
+        graph.replay()
+        # Requesting per-row valid counts exercises the generic stable sort.
+        lookup(old, lengths)
+        for name in ("gpu_rows", "tags", "lru", "stats", "physical", "counts"):
+            assert torch.equal(plan[name], old[name]), name
+        for row, count in enumerate(old["counts"].tolist()):
+            for name in ("swap_src", "swap_dst"):
+                assert torch.equal(plan[name][row, :count], old[name][row, :count])

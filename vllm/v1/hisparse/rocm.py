@@ -12,6 +12,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 from vllm.v1.core.sched.prefill_budget import PREFILL_RUNTIME_HEADROOM
 from vllm.v1.hisparse.backend import TorchHiSparseBackend
+from vllm.v1.hisparse.rocm_hot import MAX_HOST_ROWS, replace_single_request
 
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseRuntime
@@ -305,6 +306,8 @@ class ROCmHiSparseBackend(TorchHiSparseBackend):
 
 class ROCmCacheOps:
     def __init__(self, host_cache: torch.Tensor) -> None:
+        from vllm.platforms.rocm import on_gfx906
+
         # HIP checks the storage base for pinning. The page-aligned pool
         # can start past that base. Rebase the storage without copying:
         # the UVA helper would otherwise map a stale, private snapshot.
@@ -312,6 +315,7 @@ class ROCmCacheOps:
         if not registered.is_pinned():
             raise RuntimeError("HiSparse requires a live HIP mapping of the host pool.")
         self.host = get_accelerator_view_from_cpu_tensor(registered)
+        self.use_direct_lookup = on_gfx906() and 0 < self.host.shape[0] <= MAX_HOST_ROWS
 
     def hisparse_gather_plan(self, host, hot, source, target, mask):
         _gather(self.host, hot, source, target, mask=mask)
@@ -368,6 +372,32 @@ class ROCmCacheOps:
             self.host.shape[0],
             hot,
         )
+        # _resolve masks inactive and resident rows. With one state, all
+        # remaining references share one LRU, even during draft verification.
+        if (
+            self.use_direct_lookup
+            and states.numel() == tags.shape[0] == 1
+            and 0 < host_rows.numel() <= max_union_rows <= tags.shape[1] <= 32768
+            and valid_counts is None
+            and hot_table.stride(1) == 1
+            and physical.is_contiguous()
+        ):
+            replace_single_request(
+                host_rows,
+                gpu_rows,
+                hot_table,
+                tags,
+                lru,
+                stats,
+                physical,
+                attention_stride,
+                block_size,
+                swap_src,
+                swap_dst,
+                counts,
+                self.host.shape[0],
+            )
+            return
         _replace_rows(
             host_rows,
             gpu_rows,
