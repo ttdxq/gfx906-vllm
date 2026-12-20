@@ -651,4 +651,10 @@ class GGUFModelLoader(BaseModelLoader):
                 self.load_weights(model, model_config)
 
             process_weights_after_loading(model, model_config, target_device)
+        if model_config is vllm_config.model_config and model_config.is_moe:
+            from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
+                install_gguf_resident_workspace,
+            )
+
+            install_gguf_resident_workspace(model, vllm_config)
         return model

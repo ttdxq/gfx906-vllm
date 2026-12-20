@@ -8,10 +8,155 @@ import torch
 import vllm._custom_ops as ops
 from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
     GGUFMoEExpertCache,
+    GGUFResidentWorkspace,
+    install_gguf_resident_workspace,
 )
 from vllm.model_executor.layers.quantization.gguf_moe_staging import GGUFMoEStaging
 from vllm.model_executor.offloader import UVAOffloader
 from vllm.platforms import current_platform
+
+
+@torch.inference_mode()
+def test_expert_cache_workspace_reload_and_failure(tmp_path, monkeypatch):
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import CUDAGraphMode, DeviceConfig, ModelConfig, VllmConfig
+    from vllm.forward_context import (
+        ForwardContext,
+        get_forward_context,
+        override_forward_context,
+    )
+    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+    Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"], eos_token_id=1, ple_layer_ids=[]
+    ).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            dtype="half",
+            max_model_len=4096,
+            quantization="gguf",
+            enforce_eager=True,
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+
+    class MoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w13_qweight = torch.nn.Parameter(
+                torch.arange(16, dtype=torch.uint8), requires_grad=False
+            )
+
+        def load_weights(self, weights):
+            for name, tensor in weights:
+                param = self.get_parameter(name)
+                param.weight_loader(param, tensor)
+            return {"w13_qweight"}
+
+        def forward(self, during_loan=None):
+            kwargs = get_forward_context().additional_kwargs
+            workspace = kwargs.get("gguf_resident_workspace")
+            if workspace is None:
+                return False
+            scratch = workspace.borrow(self.w13_qweight, 8)
+            assert scratch is not None
+            scratch.zero_()
+            if during_loan is not None:
+                during_loan()
+            return True
+
+    model = MoE()
+    record_metadata_for_reloading(model)
+    weight = model.w13_qweight
+    monkeypatch.delenv("VLLM_GGUF_MOE_RESIDENT_WORKSPACE", raising=False)
+    install_gguf_resident_workspace(model, config)
+    with override_forward_context(ForwardContext({}, {}, {}, is_decode=False)):
+        assert not model()
+    GGUFResidentWorkspace(weight, weight[:8].clone()).install(model)
+    assert list(model.state_dict()) == ["w13_qweight"]
+
+    def reload(value, fail=False, checkpoint=False):
+        def updates():
+            yield "w13_qweight", torch.full_like(weight, value)
+            if fail:
+                raise ValueError("partial reload")
+
+        reload_weights(config, model, updates(), None, is_checkpoint_format=checkpoint)
+
+    context = ForwardContext({}, {}, {}, is_decode=False)
+    with override_forward_context(context):
+        reload(7)
+        assert model()
+        assert torch.equal(weight, torch.full_like(weight, 7))
+        with pytest.raises(RuntimeError, match="during a forward"):
+            model(lambda: reload(8))
+        assert not context.additional_kwargs
+        assert torch.equal(weight, torch.full_like(weight, 7))
+        with pytest.raises(ValueError, match="partial reload"):
+            reload(9, fail=True)
+        assert not model()
+        assert torch.equal(weight, torch.full_like(weight, 9))
+        reload(11, checkpoint=True)
+        assert model()
+        assert torch.equal(weight, torch.full_like(weight, 11))
+        context.cudagraph_runtime_mode = CUDAGraphMode.FULL
+        assert not model()
+        context.cudagraph_runtime_mode = CUDAGraphMode.NONE
+        context.is_decode = True
+        assert not model()
+        assert not context.additional_kwargs
+
+
+@torch.inference_mode()
+def test_expert_cache_workspace_survives_exception_and_graph_replay():
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.model_executor.layers.quantization import gguf as gg
+
+    torch.manual_seed(732)
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    experts, tokens, width, top_k = 8, 64, 256, 2
+    kind = gguf.GGMLQuantizationType.Q8_0
+
+    def weight(rows):
+        w = torch.randn(experts, rows, width) * 0.01
+        return torch.from_numpy(gguf.quantize(w.numpy(), kind)).to(device)
+
+    w1, w2 = weight(2 * width), weight(width)
+    original = w1.clone()
+    routes = torch.randint(experts, (tokens, top_k), dtype=torch.int32, device=device)
+    routes[::4, 0] = -1
+    gains = torch.full((tokens, top_k), 0.5, device=device)
+    x = torch.randn(tokens, width, dtype=torch.float16, device=device)
+
+    class MoE(torch.nn.Module):
+        def forward(self, rows, fail=False):
+            result = gg.fused_moe_gguf(
+                x[:rows], w1, w2, gains[:rows], routes[:rows], kind, kind, "silu"
+            )
+            if fail:
+                assert not torch.equal(w1, original)
+                raise ValueError("after down projection")
+            return result
+
+    model = MoE()
+    expected = model(tokens)
+    expected_decode = model(1).clone()
+    GGUFResidentWorkspace(w1, w1.cpu().flatten().pin_memory()).install(model)
+    with override_forward_context(ForwardContext({}, {}, {}, is_decode=False)):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            decoded = model(1)
+        with pytest.raises(ValueError, match="after down projection"):
+            model(tokens, fail=True)
+        assert torch.equal(w1, original)
+        actual = model(tokens)
+        graph.replay()
+        torch.testing.assert_close(decoded, expected_decode, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert torch.equal(w1, original)
 
 
 @pytest.mark.parametrize(
@@ -433,6 +578,16 @@ def test_decode_staging_widths(monkeypatch):
     assert _decode_staging_widths(True, 8) == (2, 3, 4)
 
 
+def test_staging_rejects_scratch_without_a_lease():
+    weights = torch.arange(1024, dtype=torch.uint8).view(4, 8, 32)
+    pool = GGUFMoEStaging(weights.device, weights.nbytes)
+    staged = pool.stage(weights, offloaded=True)
+    assert staged.data_ptr() != weights.data_ptr()
+    assert torch.equal(staged, weights)
+    assert pool.scratch_after(weights[:, :1], offloaded=True, size=256) is None
+    assert pool.scratch_after(weights, offloaded=False, size=256) is None
+
+
 def test_decode_staging_workspace_is_reserved_per_offloaded_projection():
     device = torch.device("cpu")
     cache = GGUFMoEExpertCache(device, GGUFMoEStaging(device, 1 << 20))
@@ -651,10 +806,21 @@ def test_prefill_reuses_uncovered_residents_and_refills_overwritten_slots(
                 routes, 8, compact=compact, cache=cache, scratch_bytes=scratch
             ):
                 assert pool.generation == generation
-                for weight in layer.parameters():
-                    staged = pool.stage(weight, True)
-                    expected = weight[torch.unique(routes)] if compact else weight
-                    torch.testing.assert_close(staged, expected, rtol=0, atol=0)
+                staged = pool.stage(layer.w1, True)
+                expected = layer.w1[torch.unique(routes)] if compact else layer.w1
+                torch.testing.assert_close(staged, expected, rtol=0, atol=0)
+                down_bytes = staged.shape[0] * layer.w2[0].nbytes
+                room = staged.nbytes - (down_bytes + 255) // 256 * 256
+                assert pool.scratch_after(layer.w2, True, room + 1) is None
+                activation = pool.scratch_after(layer.w2, True, room)
+                assert activation is not None
+                assert activation.data_ptr() == staged.data_ptr() + staged.nbytes - room
+                activation.fill_(93)
+                staged = pool.stage(layer.w2, True)
+                expected = layer.w2[torch.unique(routes)] if compact else layer.w2
+                torch.testing.assert_close(staged, expected, rtol=0, atol=0)
+                assert activation.eq(93).all()
+            assert pool.scratch_after(layer.w2, True, room) is None
     # A three-row compact write only touches the first three W1 slots.
     # A full write reaches the second layer's W1 slots as well.
     assert [entry.resident.sum().item() for entry in entries] == (

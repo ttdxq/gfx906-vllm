@@ -21,12 +21,15 @@ from math import gcd
 
 import torch
 
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
     _STAGING,
     GGUFMoEStaging,
     _stage_resident_experts,
 )
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
@@ -34,6 +37,142 @@ logger = init_logger(__name__)
 _REFRESH_BYTES_PER_STEP = 128 << 20
 _DECODE_MISS_MAX_ROUTES = 64
 _DECODE_MISS_MAX_EXPERTS = 2048
+
+
+class GGUFResidentWorkspace(torch.nn.Module, WeightReloadValidator):
+    """Loan a consumed gate/up matrix until the end of a target forward."""
+
+    def __init__(self, weight: torch.Tensor, backup: torch.Tensor):
+        super().__init__()
+        self.storage = weight.detach().view(-1)[: backup.numel()]
+        self.backup = backup
+        self.used = 0
+        self.stream: torch.cuda.Stream | torch.cpu.Stream | None = None
+        self.active = False
+        self.backup_valid = True
+
+    def install(self, model: torch.nn.Module) -> None:
+        model.add_module("gguf_resident_workspace", self)
+        model.register_forward_pre_hook(self.begin)
+        model.register_forward_hook(self.finish, always_call=True)
+
+    def validate_weight_reload(self) -> None:
+        if self.active:
+            raise RuntimeError("Cannot reload GGUF expert weights during a forward")
+        self.backup_valid = False
+        # A restore may still be queued on the previous model stream.
+        if self.stream is not None and self.storage.is_cuda:
+            self.stream.synchronize()
+        self.stream = None
+
+    def process_weights_after_loading(self) -> None:
+        # A failed or partial reload leaves borrowing disabled until finalization.
+        self.backup.copy_(self.storage)
+        self.backup_valid = True
+
+    def begin(self, module, args) -> None:
+        if not self.backup_valid or not is_forward_context_available():
+            return
+        context = get_forward_context()
+        if (
+            context.is_decode
+            or context.cudagraph_runtime_mode != CUDAGraphMode.NONE
+            or (self.storage.is_cuda and torch.cuda.is_current_stream_capturing())
+        ):
+            return
+        device = self.storage.device
+        stream = torch.get_device_module(device).current_stream(device)
+        if self.stream is not None and stream != self.stream:
+            return
+        self.stream = stream
+        self.active = True
+        context.additional_kwargs["gguf_resident_workspace"] = self
+
+    def borrow(self, w1: torch.Tensor, size: int) -> torch.Tensor | None:
+        # The first call follows the donor's gate/up kernel on the model stream.
+        if not self.used and w1.data_ptr() != self.storage.data_ptr():
+            return None
+        if not self.active or size > self.storage.nbytes:
+            return None
+        if self.stream != torch.get_device_module(w1.device).current_stream(w1.device):
+            return None
+        self.used = max(self.used, size)
+        return self.storage[:size]
+
+    def finish(self, module, args, output) -> None:
+        if not self.active:
+            return
+        if is_forward_context_available():
+            kwargs = get_forward_context().additional_kwargs
+            if kwargs.get("gguf_resident_workspace") is self:
+                del kwargs["gguf_resident_workspace"]
+        if self.used:
+            assert self.stream is not None
+            with torch.get_device_module(self.storage.device).stream(self.stream):
+                self.storage[: self.used].copy_(
+                    self.backup[: self.used], non_blocking=True
+                )
+            self.used = 0
+        self.active = False
+
+
+def install_gguf_resident_workspace(model: torch.nn.Module, config) -> None:
+    """Use one bounded host backup for sequential, fully resident GGUF experts."""
+    if os.getenv("VLLM_GGUF_MOE_RESIDENT_WORKSPACE", "0") != "1":
+        return
+
+    from vllm.model_executor.offloader.host_staging import (
+        host_staging_available,
+        stage_weight,
+    )
+    from vllm.platforms import current_platform
+
+    text = config.model_config.hf_text_config
+    parallel = config.parallel_config
+    if (
+        not current_platform.is_rocm()
+        or text.model_type not in ("qwen4_exp", "qwen4_exp_text")
+        or config.model_config.dtype != torch.float16
+        or config.model_config.enable_sleep_mode
+        or config.weight_transfer_config is not None
+        or parallel.world_size != 1
+        or parallel.use_ubatching
+        or parallel.enable_elastic_ep
+        or config.scheduler_config.max_num_seqs != 1
+        or config.offload_config.uva.cpu_offload_gb
+        or config.offload_config.prefetch.offload_group_size
+        or not hasattr(torch.ops._C, "ggml_moe_a8_out")
+    ):
+        return
+    from vllm.platforms.rocm import on_gfx906
+
+    if not on_gfx906() or not host_staging_available():
+        return
+    weights = [
+        p for name, p in model.named_parameters() if name.endswith(".w13_qweight")
+    ]
+    if len(weights) < 2:
+        return
+    donor = weights[0]
+    if (
+        not donor.is_cuda
+        or donor.dtype != torch.uint8
+        or not donor.is_contiguous()
+        or donor.nbytes != donor.untyped_storage().nbytes()
+        or getattr(donor, "_vllm_is_uva_offloaded", False)
+    ):
+        return
+    max_tokens = config.scheduler_config.max_num_batched_tokens
+    size = min(
+        donor.nbytes,
+        256 << 20,
+        max_tokens * text.num_experts_per_tok * text.hidden_size * 2,
+    )
+    staged = stage_weight(donor.detach().view(-1)[:size])
+    if staged is None:
+        return
+    GGUFResidentWorkspace(donor, staged[0]).install(model)
+    logger.info("GGUF resident expert workspace up to %.1f MiB", size / 2**20)
 
 
 def _cache_growth_target(

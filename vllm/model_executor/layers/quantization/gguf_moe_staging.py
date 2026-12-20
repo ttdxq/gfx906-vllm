@@ -202,7 +202,7 @@ class GGUFMoEStaging:
             if sources is None:
                 self.generation += 1
             self._resident_sources = sources or {}
-            self._scratch_bytes = scratch_bytes if sources is not None else 0
+            self._scratch_bytes = scratch_bytes
             try:
                 yield self
             finally:
@@ -237,6 +237,20 @@ class GGUFMoEStaging:
 
     def effective_expert_count(self, default: int) -> int:
         return self._route_count or default
+
+    def scratch_after(
+        self, weight: torch.Tensor, offloaded: bool, size: int
+    ) -> torch.Tensor | None:
+        """Borrow only the staging prefix already vacated by the previous GEMM."""
+        if self.buffer is None or not 0 < size <= self._scratch_bytes:
+            return None
+        offset = 0
+        if offloaded:
+            experts = self.effective_expert_count(weight.shape[0])
+            offset = (experts * weight[0].nbytes + 255) // 256 * 256
+        if offset + size > self._scratch_bytes:
+            return None
+        return self.buffer[offset : offset + size]
 
     def _ensure_capacity(self, size: int) -> bool:
         """Allocate only the current lease's matrix capacity, within the limit."""

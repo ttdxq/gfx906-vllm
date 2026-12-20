@@ -2525,6 +2525,11 @@ def _fused_moe_gguf_impl(
             qweight_type2,
         )
         alignments: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        loan = None
+        if w2_mmq and is_forward_context_available():
+            loan = get_forward_context().additional_kwargs.get(
+                "gguf_resident_workspace"
+            )
 
         def mmq(
             inp,
@@ -2543,6 +2548,12 @@ def _fused_moe_gguf_impl(
                 alignments[block_size] = timer.record(
                     "align", lambda: moe_align_block_size(topk_ids, block_size, E)
                 )
+            output = None
+            if quant_x is not None and loan is not None:
+                shape = (tokens * product_top_k, weight.shape[1])
+                scratch = loan.borrow(w1, shape[0] * shape[1] * x.element_size())
+                if scratch is not None:
+                    output = scratch.view(x.dtype).view(shape)
             return ops.ggml_moe_a8(
                 inp,
                 staging.stage(weight, offloaded) if staging is not None else weight,
@@ -2553,6 +2564,7 @@ def _fused_moe_gguf_impl(
                 tokens,
                 block_size=token_tile,
                 quant_x=quant_x,
+                output=output,
             )
 
         out = timer.record(
@@ -2581,17 +2593,28 @@ def _fused_moe_gguf_impl(
         if w2_mmq:
             # Down only consumes Q8_1. Free the floating routed gate/up
             # activations before allocating the down output.
-            if fused_silu:
-                quant_x = timer.record(
-                    "quant_w2", lambda: ops.ggml_silu_and_mul_quantize_row_q8_1(out)
-                )
-                input_cols = out.shape[1] // 2
-            else:
+            if not fused_silu:
                 out = timer.record("act", lambda: act(out))
-                quant_x = timer.record(
-                    "quant_w2", lambda: ops.ggml_quantize_row_q8_1(out)
-                )
-                input_cols = out.shape[1]
+            input_cols = out.shape[1] // 2 if fused_silu else out.shape[1]
+
+            def quantize_down():
+                if staging is not None:
+                    cols = _gguf_q8_1_packed_cols(input_cols)
+                    scratch = staging.scratch_after(
+                        w2, w2_offloaded, out.shape[0] * cols * 4
+                    )
+                    if scratch is not None:
+                        packed = scratch.view(torch.int32).view(out.shape[0], cols)
+                        if fused_silu:
+                            ops.ggml_silu_and_mul_quantize_row_q8_1_out(out, packed)
+                        else:
+                            ops.ggml_quantize_row_q8_1_out(out, packed)
+                        return packed
+                if fused_silu:
+                    return ops.ggml_silu_and_mul_quantize_row_q8_1(out)
+                return ops.ggml_quantize_row_q8_1(out)
+
+            quant_x = timer.record("quant_w2", quantize_down)
             out = x.new_empty((0, input_cols))
         else:
             out = timer.record("act", lambda: act(out))
