@@ -1727,6 +1727,32 @@ except AttributeError as error:
     raise error
 
 
+def _gguf_q8_qkv(
+    x: torch.Tensor, weight: torch.Tensor, sizes: list[int]
+) -> torch.Tensor:
+    # Decode uses one MMVQ. Keep the original per-shard dispatch on prefill:
+    # narrow K/V can use MMVQ while Q uses MMQ, with different rounding.
+    qtype = int(WeightType.Q8_0)
+    if 1 <= x.shape[0] <= min(4, _gguf_gfx906_mmvq_max_batch()):
+        return _fused_mul_mat_gguf(x, weight, qtype)
+    return torch.cat(
+        [_fused_mul_mat_gguf(x, w, qtype) for w in weight.split(sizes)], dim=1
+    )
+
+
+def _gguf_q8_qkv_fake(
+    x: torch.Tensor, weight: torch.Tensor, sizes: list[int]
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="_gguf_q8_qkv",
+    op_func=_gguf_q8_qkv,
+    fake_impl=_gguf_q8_qkv_fake,
+)
+
+
 def _gguf_gdn_projections(
     x: torch.Tensor, weights: list[torch.Tensor]
 ) -> list[torch.Tensor]:
@@ -3359,6 +3385,27 @@ class GGUFLinearMethod(LinearMethodBase):
             )
             # (dim0_start, dim0_end, dim1_size)
             shard_offset_map = dict[str, tuple[int, int, int]]()
+            # GGUF can deliver K before Q. Place uniform Q8 shards in logical
+            # order during the existing copy so one projection can read them.
+            reorder_qkv = (
+                len(shard_id) == len(data_container) == 3
+                and set(shard_id) == {"q", "k", "v"}
+                and [shard_id_map[key] for key in ("q", "k", "v")] != [0, 1, 2]
+                and len(packed_widths) == 1
+                and _gguf_gfx906_small_batch_mmvq_enabled()
+                and ENABLE_GGUF_GROUPED_SAME_TYPE_MMVQ
+                and not ENABLE_GGUF_SHARED_ACTIVATION
+                and not ENABLE_GGUF_FORCE_DEQUANT_MATMUL
+                and not ENABLE_GGUF_Q8_0_FAST_MMVQ
+                and all(
+                    layer.qweight_type.shard_weight_type.get(idx) == WeightType.Q8_0
+                    for idx in shard_id
+                )
+            )
+            if reorder_qkv:
+                ordered = _ordered_gguf_shard_ids(shard_id)
+                data_container[:] = [data_container[shard_id_map[i]] for i in ordered]
+                shard_id_map.update({idx: i for i, idx in enumerate(ordered)})
             for idx in shard_id:
                 id_in_container = shard_id_map[idx]
                 start = sum(x.size(0) for x in data_container[:id_in_container])
@@ -3368,6 +3415,10 @@ class GGUFLinearMethod(LinearMethodBase):
                     padded_data[start:end, :size], data_container[id_in_container]
                 )
                 shard_offset_map[idx] = (start, end, size)
+            if reorder_qkv:
+                set_weight_attrs(
+                    qweight, {"gguf_qkv_sizes": [w.size(0) for w in data_container]}
+                )
             qweight.data_container.clear()
             padded_param = Parameter(padded_data, requires_grad=False)
             set_weight_attrs(padded_param, vars(qweight))
@@ -3520,7 +3571,10 @@ class GGUFLinearMethod(LinearMethodBase):
 
         shard_id = getattr(layer.qweight, "shard_id", [])
 
-        if shard_id:
+        qkv_sizes = getattr(layer.qweight, "gguf_qkv_sizes", None)
+        if qkv_sizes is not None:
+            out = torch.ops.vllm._gguf_q8_qkv(x, layer.qweight, qkv_sizes)
+        elif shard_id:
             full_mmvq = getattr(layer, "_gguf_full_shard_mmvq", None)
             if full_mmvq is not None:
                 # Keep batch-dependent MMVQ/MMQ selection inside the custom

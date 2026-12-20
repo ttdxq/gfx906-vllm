@@ -3,6 +3,55 @@
 enum class MoeVecSchedule { Linear, Striped, StripedFull };
 
 #ifdef USE_ROCM
+  #include "wave_reduce.cuh"
+
+// Reuse the same activation words for two adjacent rows. Each row still
+// accumulates two full wave iterations in the original block order.
+template <typename Weight, int qi, int vdr, vec_dot_q_cuda_t dot>
+static __global__ void moe_vec_q_two_rows(const Weight* __restrict__ weights,
+                                          const int* __restrict__ quantized,
+                                          c10::Half* __restrict__ output,
+                                          const int* __restrict__ expert_ids,
+                                          int quant_stride) {
+  constexpr int rows = 1024;
+  constexpr int top_k = 8;
+  constexpr int lanes_per_block = qi / vdr;
+  constexpr int blocks_per_wave = 64 / lanes_per_block;
+  constexpr int blocks_per_row = 2 * blocks_per_wave;
+  constexpr int q8_per_block = QK_K / QK8_1;
+  const int tile = blockIdx.z * gridDim.x + blockIdx.x;
+  const int row = (tile * blockDim.y + threadIdx.y) * 2;
+  const int route = blockIdx.y;
+  const int expert = expert_ids[route];
+  float sums[2] = {};
+  if (expert >= 0) {
+    const int first = threadIdx.x / lanes_per_block;
+    const int iqs = vdr * (threadIdx.x % lanes_per_block);
+    const auto* x = reinterpret_cast<const block_q8_1*>(
+                        quantized + (route / top_k) * quant_stride) +
+                    first * q8_per_block;
+  #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const auto* w =
+          weights + (expert * rows + row + i) * blocks_per_row + first;
+      sums[i] += dot(w, x, iqs);
+      sums[i] +=
+          dot(w + blocks_per_wave, x + blocks_per_wave * q8_per_block, iqs);
+    }
+  #pragma unroll
+    for (int mask = 32; mask > 0; mask >>= 1) {
+  #pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        sums[i] += gguf_reduce_partner(sums[i], mask);
+      }
+    }
+  }
+  if (threadIdx.x == 0) {
+    output[route * rows + row] = sums[0];
+    output[route * rows + row + 1] = sums[1];
+  }
+}
+
 template <bool Indirect>
 bool try_moe_vec_striped(const void* weights, const void* quantized,
                          c10::Half* output, const int* expert_ids, int top_k,

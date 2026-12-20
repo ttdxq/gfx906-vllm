@@ -39,10 +39,23 @@ bool try_moe_vec_striped(const void* weights, const void* quantized,
                  .starts_with("gfx906")) {
           return false;
         }
+        const dim3 block(wave, rows_per_block);
+        if constexpr (!Indirect && (std::is_same_v<Weight, block_q4_K> ||
+                                    std::is_same_v<Weight, block_q5_K>)) {
+          if (tokens == 3 && top_k == 8 && rows == 1024 && cols == 2048) {
+            const dim3 grid(stripe / (2 * rows_per_block), tokens * top_k,
+                            rows / stripe);
+            moe_vec_q_two_rows<Weight, qi, vdr, dot>
+                <<<grid, block, 0, stream>>>(
+                    static_cast<const Weight*>(weights),
+                    static_cast<const int*>(quantized), output, expert_ids,
+                    quant_stride);
+            return true;
+          }
+        }
         constexpr auto schedule =
             iq2 || iq4 ? MoeVecSchedule::Striped : MoeVecSchedule::StripedFull;
         const dim3 grid(stripe / rows_per_block, tokens * top_k, rows / stripe);
-        const dim3 block(wave, rows_per_block);
         moe_vec_q<c10::Half, qk, qi, Weight, vdr, dot, schedule, wave, Indirect>
             <<<grid, block, 0, stream>>>(
                 weights, quantized, output, expert_ids, top_k, cols, rows,

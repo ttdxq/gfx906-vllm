@@ -12,6 +12,8 @@
 #include "moe_weighted_sum.h"
 
 #ifdef USE_ROCM
+  #include "wave_reduce.cuh"
+
 // Two K blocks fit in one wave (Q6_K) or half a wave (Q5_K). Keep two
 // independent routes in flight and accumulate their products in expert order.
 template <typename Weight, int Lanes, vec_dot_q_cuda_t Dot>
@@ -48,7 +50,7 @@ static __global__ void moe_vec_q_weighted_sum_pair(
     for (int mask = Lanes / 2; mask > 0; mask >>= 1) {
   #pragma unroll
       for (int i = 0; i < 2; ++i) {
-        partial[i] += VLLM_SHFL_XOR_SYNC(partial[i], mask);
+        partial[i] += gguf_reduce_partner(partial[i], mask);
       }
     }
   #pragma unroll
