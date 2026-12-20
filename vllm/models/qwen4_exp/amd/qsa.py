@@ -702,24 +702,27 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 metadata.prefill_row_bound,
                 16,
                 (self.num_heads, self.head_size + 4),
+                split_heads=True,
             )
         if workspace is not None:
             # The indexer emits complete groups in position order, followed
             # by a causal tail. Preserve the single-split 16-column reduction.
-            tile = workspace.state.shape[0]
+            tile, heads, _ = workspace.state.shape
+            kv = workspace.slots.unflatten(-1, (-1, 2 * self.head_size)).transpose(1, 2)
             for start in range(0, query.shape[0], tile):
                 part = slice(start, start + tile)
-                for rows, indices, bounds in stream_ordered_prefill(
+                for index, indices, bounds in stream_ordered_prefill(
                     cache, selected[part], requests[part], workspace, 16
                 ):
+                    head = slice(index * heads, (index + 1) * heads)
                     self._attend(
                         layer,
-                        query[part],
-                        self.kv_view(rows),
+                        query[part, head],
+                        kv,
                         indices,
                         table,
                         zero_req[part],
-                        output[part],
+                        output[part, head],
                         None,
                         window_bounds=bounds,
                         window_state=workspace.state[: indices.shape[0]],

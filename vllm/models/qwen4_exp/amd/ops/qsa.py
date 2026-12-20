@@ -1702,12 +1702,14 @@ def _is_window_device(device: torch.device) -> bool:
     )
 
 
-def supports_qsa_window(q: torch.Tensor, kv: torch.Tensor, kv_heads: int) -> bool:
+def supports_qsa_window(
+    q: torch.Tensor, kv: torch.Tensor, kv_heads: int, *, staged: bool = False
+) -> bool:
     return (
         q.ndim == 3
         and 1024 <= q.shape[0] <= 8192
-        and q.shape[1:] == (16, 256)
-        and kv_heads == 2
+        and (kv_heads == 2 or (staged and kv_heads == 1 and q.shape[0] > 4096))
+        and q.shape[1:] == (8 * kv_heads, 256)
         and q.dtype == kv.dtype == torch.float16
         and q.device == kv.device
         and _is_window_device(q.device)
@@ -1782,7 +1784,7 @@ def qsa_sparse_paged_attention(
             q, logical_indices, token_to_req, window_bounds, window_state
         )
         if (
-            not supports_qsa_window(q, k_cache, k_cache.shape[2])
+            not supports_qsa_window(q, k_cache, k_cache.shape[2], staged=True)
             or k_cache.shape[0] != 1
             or v_cache.dtype != q.dtype
             or v_cache.device != q.device
@@ -2099,6 +2101,8 @@ def qsa_sparse_paged_attention(
     if window_bounds is not None:
         if num_splits != 1 or block_n != 16 or group_size != block_m or transpose_pv:
             raise ValueError("QSA windows require one split and 16-column tiles")
+        if k_cache.shape[2] == 1:
+            launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
         launch_options["window_bounds"] = window_bounds
         launch_options["window_state"] = window_state
     partial_kernel = (

@@ -216,8 +216,46 @@ def test_ordered_prefill_budget(rows, monkeypatch):
     assert rocm.try_allocate_ordered_prefill(*args) is None
 
 
+@pytest.mark.parametrize(
+    "rows,width,tile,heads",
+    [
+        (4095, 2051, 4095, 16),
+        (4096, 2051, 4096, 16),
+        (4097, 2051, 4097, 8),
+        (7168, 2051, 7168, 8),
+        (8192, 2051, 8192, 8),
+        (8191, 3200, 4096, 16),
+        (8192, 8195, 0, 0),
+    ],
+)
+def test_ordered_prefill_head_pass_budget(rows, width, tile, heads, monkeypatch):
+    from vllm.v1.hisparse import rocm
+
+    host = torch.empty(1, 1024, device="meta", dtype=torch.float16)
+    indices = torch.empty(rows, width, device="meta", dtype=torch.int32)
+    args = host, indices, 1 << 20, 16, (16, 260)
+    workspace = rocm.try_allocate_ordered_prefill(*args, split_heads=True)
+    if tile == 0:
+        assert workspace is None
+        return
+    assert workspace is not None
+    assert workspace.state.shape == (tile, heads, 260)
+    assert workspace.physical.shape == (tile, width)
+    assert workspace.slots.shape[-1] == heads * 64
+    size = sum(t.nbytes for t in workspace)
+    assert size <= 384 << 20
+    if rows == 8192:
+        assert workspace.slots.shape[1] == 65536 + 16384 + rows * 16
+        limit = size + 2 * rocm._PREFILL_BUFFER_BYTES
+        monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", limit)
+        assert rocm.try_allocate_ordered_prefill(*args, split_heads=True) is not None
+        monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", limit - 1)
+        assert rocm.try_allocate_ordered_prefill(*args, split_heads=True) is None
+
+
+@pytest.mark.parametrize("split_heads", [False, True])
 @pytest.mark.parametrize("fail_at", range(1, 7))
-def test_ordered_prefill_allocation_failure(fail_at, monkeypatch):
+def test_ordered_prefill_allocation_failure(fail_at, split_heads, monkeypatch):
     import weakref
 
     from vllm.v1.hisparse import rocm
@@ -238,7 +276,7 @@ def test_ordered_prefill_allocation_failure(fail_at, monkeypatch):
 
     monkeypatch.setattr(torch, "empty", oom)
     args = host, selected, 1 << 20, 16, (16, 260)
-    assert rocm.try_allocate_ordered_prefill(*args) is None
+    assert rocm.try_allocate_ordered_prefill(*args, split_heads=split_heads) is None
     assert len(allocated) == fail_at - 1
     assert all(ref() is None for ref in allocated)
 
@@ -284,6 +322,9 @@ def test_ordered_prefill_device(arch, allocator, capturing, eligible, monkeypatc
         ((1023, 16, 256), 2, torch.float16, False),
         ((8193, 16, 256), 2, torch.float16, False),
         ((1024, 8, 256), 1, torch.float16, False),
+        ((4096, 8, 256), 1, torch.float16, False),
+        ((4097, 8, 256), 1, torch.float16, False),
+        ((8192, 8, 256), 1, torch.float16, False),
         ((1024, 16, 128), 2, torch.float16, False),
         ((1024, 16, 256), 1, torch.float16, False),
         ((1024, 16, 256), 2, torch.bfloat16, False),
@@ -297,6 +338,10 @@ def test_ordered_prefill_geometry(shape, kv_heads, dtype, eligible, monkeypatch)
     q = torch.empty(shape, device="meta", dtype=q_dtype)
     kv = torch.empty(1, 1, 1024, device="meta", dtype=dtype)
     assert qsa_ops.supports_qsa_window(q, kv, kv_heads) == eligible
+    head_pass = shape[1:] == (8, 256) and shape[0] > 4096 and kv_heads == 1
+    assert qsa_ops.supports_qsa_window(q, kv, kv_heads, staged=True) == (
+        eligible or head_pass
+    )
 
 
 @pytest.mark.parametrize("name", ["bounds", "state", "indices", "requests"])
@@ -355,17 +400,96 @@ def test_hisparse_ordered_prefill_preserves_reduction_groups(monkeypatch):
         assert workspace is not None
         actual = torch.full_like(indices, -2)
         columns = torch.arange(indices.shape[1], device="cuda") // 4
-        for rows, ids, bounds in rocm.stream_ordered_prefill(
+        for part, ids, bounds in rocm.stream_ordered_prefill(
             cache, indices, requests, workspace, 4
         ):
+            assert part == 0
             active = (columns >= bounds[0, :, None]) & (columns < bounds[1, :, None])
-            payload = torch.where(ids >= 0, rows[0, ids, 0].int(), -1)
+            payload = torch.where(ids >= 0, workspace.slots[0, ids, 0].int(), -1)
             actual = torch.where(active, payload, actual)
         expected = torch.tensor(
             [[4, 5, 6, 80, 80, 80, 14, 15, 19], [5, 7, 12, 14, 17, 18, -1, -1, -1]],
             dtype=torch.int32,
         )
         assert torch.equal(actual.cpu(), expected)
+    finally:
+        release_pinned_state([registered])
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("rows", [4096, 4097])
+def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
+    """Cross both shared and private overflow with distinct K/V heads."""
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
+    from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAHiSparseMetadata
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+    from vllm.v1.hisparse import rocm
+
+    pool, registered = allocate_pinned_host_pool(64 * 1024 * 2)
+    try:
+        set_random_seed(510)
+        host = pool.view(torch.float16).view(64, 1024).normal_()
+        requests = torch.zeros(rows, dtype=torch.int32, device="cuda")
+        cache = _tiered_cache(host, registered, requests[:2], stride=6)
+        cache.all_context_pages_resident = False
+        cache.view.cache[5].normal_()
+        # Only the selected logical pages need source payloads.
+        source = requests.new_zeros((1, 24576))
+        source[0, [0, 1, 16383, 16384, 20480, 20481]] = requests.new_tensor(
+            [1, 2, 3, 4, 5, 6]
+        )
+        cache.source_block_table = source
+        selected = requests.new_full((rows, 97), -1)
+        selected[:, :8] = torch.arange(8, device="cuda")
+        selected[:, 8:16] = torch.arange(65532, 65540, device="cuda")
+        selected[:, 16:20] = torch.arange(81924, 81928, device="cuda")
+        selected[1::2, 12:16] = torch.arange(81920, 81924, device="cuda")
+        selected[0].fill_(-1)
+        metadata = Qwen4ExpQSAHiSparseMetadata(
+            num_actual_tokens=rows,
+            max_query_len=rows,
+            block_table=source,
+            slot_mapping=requests.new_empty(0),
+            num_reqs=1,
+            num_decodes=0,
+            num_decode_tokens=0,
+            block_size=4,
+            req_id_per_token=requests,
+            query_start_loc=requests.new_tensor([0, rows]),
+            prefill=None,
+            prefill_row_bound=98304,
+        )
+        layer = torch.nn.Module()
+        layer.topk_indices_buffer = selected
+        layer.index_group = HiSparseMLAIndexGroup(
+            logical_topk_indices=selected,
+            physical_topk_indices=torch.empty_like(selected),
+            valid_topk_counts=requests[:1],
+            side_stream=cache.runtime.index_group.copy_stream,
+            logical_topk_ready=torch.Event(),
+            physical_topk_ready=torch.Event(),
+            has_indexer=True,
+            caches=[cache],
+            prefill_stream=torch.Stream(device="cuda"),
+        )
+        cache.prepare_group_for_batch(metadata)
+        impl = Qwen4ExpQSAImpl(16, 256, 256**-0.5, 2, "float16")
+        query = torch.randn(rows, 16, 256, device="cuda", dtype=torch.float16)
+
+        def run():
+            return impl.forward(
+                layer,
+                query,
+                host,
+                metadata,
+                torch.empty_like(query),
+                token_to_req=requests,
+            )
+
+        actual = run()
+        monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", 0)
+        expected = run()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     finally:
         release_pinned_state([registered])
 

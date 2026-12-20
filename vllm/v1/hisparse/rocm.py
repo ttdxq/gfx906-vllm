@@ -210,6 +210,7 @@ def _stage_selected(
     PAGE: tl.constexpr,
     WORDS: tl.constexpr,
     TILE: tl.constexpr,
+    SOURCE_WORDS: tl.constexpr = 0,
 ):
     index = tl.program_id(0)
     if first is None:
@@ -228,11 +229,12 @@ def _stage_selected(
         copy = dst == index
     if copy:
         cols = tl.arange(0, TILE)
+        stride: tl.constexpr = SOURCE_WORDS if SOURCE_WORDS else WORDS
         if key < host_rows:
-            data = tl.load(host + key.to(tl.int64) * WORDS + cols, cols < WORDS, 0)
+            data = tl.load(host + key.to(tl.int64) * stride + cols, cols < WORDS, 0)
         else:
             gpu = (key - host_rows).to(tl.int64)
-            start = (gpu // PAGE) * resident_stride + (gpu % PAGE) * WORDS
+            start = (gpu // PAGE) * resident_stride + (gpu % PAGE) * stride
             data = tl.load(resident + start + cols, cols < WORDS, 0)
         tl.store(staging + dst.to(tl.int64) * WORDS + cols, data, cols < WORDS)
 
@@ -576,6 +578,7 @@ def _partition_ordered(
     PAGE: tl.constexpr,
     WINDOW: tl.constexpr,
     GROUP: tl.constexpr,
+    OVERLAP: tl.constexpr,
 ):
     row = tl.program_id(0)
     cols = tl.program_id(1) * 256 + tl.arange(0, 256)
@@ -607,8 +610,10 @@ def _partition_ordered(
     window = tl.where(first >= 0, first // WINDOW, n_windows - 1)
     window = tl.minimum(window, n_windows - 1)
     local = pos - window * WINDOW
-    spill = WINDOW + row * GROUP + cols % GROUP
-    slot = tl.where((local >= 0) & (local < WINDOW), local, spill)
+    # Share nearby overflow positions across queries. A group can span
+    # arbitrarily distant positions, so keep the private spill for the rest.
+    spill = WINDOW + OVERLAP + row * GROUP + cols % GROUP
+    slot = tl.where((local >= 0) & (local < WINDOW + OVERLAP), local, spill)
     key = tl.where(gpu >= 0, host_rows + gpu, host)
     valid = (cols < K) & (key >= 0)
     tl.atomic_max(keys + window * capacity + slot, key, valid, sem="relaxed")
@@ -636,32 +641,47 @@ def try_allocate_ordered_prefill(
     row_bound: int,
     group: int,
     state_shape: tuple[int, int],
+    *,
+    split_heads: bool = False,
 ) -> OrderedPrefillWorkspace | None:
     """Reserve all tiles before submitting any work, including initialization."""
     rows, width = indices.shape
-    # Balance the two parts so the tail also uses the single-split kernel.
-    if rows > 4096:
-        rows = triton.cdiv(rows, 2)
     row_bytes = host.shape[-1] * host.element_size()
     window = 2 * _PREFILL_BUFFER_BYTES // row_bytes
     n_windows = triton.cdiv(row_bound, window)
-    capacity = window + rows * group
-    entries = n_windows * capacity + 2 * (n_windows + 1) * rows + rows * width
-    state_bytes = rows * state_shape[0] * state_shape[1] * torch.float32.itemsize
-    required = capacity * row_bytes + entries * torch.int32.itemsize + state_bytes
-    # Leave the usual double-buffer allowance for other live temporaries.
-    if required > PREFILL_RUNTIME_HEADROOM - 2 * _PREFILL_BUFFER_BYTES:
+    # For long chunks, stage one KV head at a time and share the mapping
+    # across all queries. Wide selections can still fit as two row tiles.
+    split = split_heads and rows > 4096 and row_bytes % 8 == state_shape[0] % 2 == 0
+    for parts in (2, 1) if split else (1,):
+        tile = rows if parts == 2 or rows <= 4096 else triton.cdiv(rows, 2)
+        overlap = window // 4 if parts == 2 else 0
+        capacity = window + overlap + tile * group
+        entries = n_windows * capacity + 2 * (n_windows + 1) * tile + tile * width
+        heads = state_shape[0] // parts
+        state_bytes = tile * heads * state_shape[1] * torch.float32.itemsize
+        required = (
+            capacity * (row_bytes // parts)
+            + entries * torch.int32.itemsize
+            + state_bytes
+        )
+        if required <= PREFILL_RUNTIME_HEADROOM - 2 * _PREFILL_BUFFER_BYTES:
+            break
+    else:
         return None
 
     device = indices.device
     try:
         return OrderedPrefillWorkspace(
-            torch.empty((1, capacity, host.shape[-1]), dtype=host.dtype, device=device),
+            torch.empty(
+                (1, capacity, host.shape[-1] // parts), dtype=host.dtype, device=device
+            ),
             torch.empty((n_windows, capacity), dtype=torch.int32, device=device),
-            torch.empty((n_windows + 1, rows), dtype=torch.int32, device=device),
-            torch.empty((n_windows + 1, rows), dtype=torch.int32, device=device),
-            torch.empty((rows, width), dtype=torch.int32, device=device),
-            torch.empty((rows, *state_shape), dtype=torch.float32, device=device),
+            torch.empty((n_windows + 1, tile), dtype=torch.int32, device=device),
+            torch.empty((n_windows + 1, tile), dtype=torch.int32, device=device),
+            torch.empty((tile, width), dtype=torch.int32, device=device),
+            torch.empty(
+                (tile, heads, state_shape[1]), dtype=torch.float32, device=device
+            ),
         )
     except torch.OutOfMemoryError:
         return None
@@ -678,7 +698,7 @@ def try_allocate_ordered_prefill(
 def stream_ordered_prefill(
     cache, indices, requests, workspace: OrderedPrefillWorkspace, group: int
 ):
-    """Stage an ordered single-request selection in logical position windows."""
+    """Populate workspace slots and yield the head pass, row IDs and tile bounds."""
     resident = cache.view.cache
     host = cache.runtime.cache_ops.host
     rows, width = indices.shape
@@ -686,6 +706,8 @@ def stream_ordered_prefill(
     slots, keys, counts, bounds, physical, _ = workspace
     n_windows, capacity = keys.shape
     window = 2 * _PREFILL_BUFFER_BYTES // row_bytes
+    parts = 2 if slots.shape[-1] < host.shape[-1] else 1
+    overlap = window // 4 if parts == 2 else 0
     if (
         indices.dtype != torch.int32
         or indices.stride(1) != 1
@@ -698,8 +720,8 @@ def stream_ordered_prefill(
         or width != physical.shape[1]
         or group <= 0
         or 256 % group
-        or capacity != window + physical.shape[0] * group
-        or slots.shape[-1] != host.shape[-1]
+        or capacity != window + overlap + physical.shape[0] * group
+        or slots.shape[-1] * parts != host.shape[-1]
         or slots.dtype != host.dtype
     ):
         raise ValueError("Invalid ordered prefill tile or workspace")
@@ -735,25 +757,30 @@ def stream_ordered_prefill(
         resident.shape[1],
         window,
         group,
+        overlap,
     )
     torch.cumsum(counts, 0, dtype=torch.int32, out=bounds)
-    words = row_bytes // 4
-    for i in range(n_windows):
-        _stage_selected[(capacity,)](
-            host.view(torch.int32),
-            resident.view(torch.int32),
-            slots.view(torch.int32),
-            keys[i],
-            None,
-            None,
-            host.shape[0],
-            resident.stride(0) * resident.element_size() // 4,
-            resident.shape[1],
-            words,
-            triton.next_power_of_2(words),
-            num_warps=2,
-        )
-        yield slots, physical, bounds[i : i + 2]
+    words = row_bytes // (4 * parts)
+    for part in range(parts):
+        src = host.view(torch.int32)[..., part * words :]
+        gpu = resident.view(torch.int32)[..., part * words :]
+        for i in range(n_windows):
+            _stage_selected[(capacity,)](
+                src,
+                gpu,
+                slots.view(torch.int32),
+                keys[i],
+                None,
+                None,
+                host.shape[0],
+                gpu.stride(0),
+                resident.shape[1],
+                words,
+                triton.next_power_of_2(words),
+                SOURCE_WORDS=row_bytes // 4,
+                num_warps=2,
+            )
+            yield part, physical, bounds[i : i + 2]
 
 
 def stream_prefill(cache, indices, requests, stream, row_bound: int):
