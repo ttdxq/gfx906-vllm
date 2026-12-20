@@ -484,9 +484,16 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
                 metadata,
                 torch.empty_like(query),
                 token_to_req=requests,
+                query_positions=requests.long() + 98303,
             )
 
         actual = run()
+        sample = torch.tensor([rows - 2], device="cuda")
+        impl.draft_rows = sample
+        draft = run()
+        torch.testing.assert_close(draft[sample], actual[sample], rtol=0, atol=0)
+        assert torch.count_nonzero(draft[-1]) == 0
+        impl.draft_rows = None
         monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", 0)
         expected = run()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -1660,6 +1667,29 @@ def test_qsa_skips_scoring_when_all_visible_groups_fit(monkeypatch):
     actual = qsa_ops.qsa_select_paged_tokens(*args, max_seq_len=19)
 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@requires_qsa_kernels
+def test_qsa_draft_selection_preserves_row_scoring(monkeypatch):
+    """Reproduce the sub-256-row logits slices of a long MTP prefill."""
+    set_random_seed(723)
+    rows, pages, page_size = 333, 17, 544
+    columns = pages * page_size
+    q = _indexer_tensor((rows, 4, 128), "fp16")
+    keys = _indexer_tensor((pages, page_size, 1, 128), "fp16")
+    table = torch.randperm(pages, dtype=torch.int32, device="cuda")[None]
+    reqs = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    positions = torch.arange(columns * 4 - rows, columns * 4, device="cuda")
+    lengths = table.new_tensor([columns * 4])
+    args = q, keys, table, reqs, positions, lengths, 2048, 4
+    monkeypatch.setattr(qsa_ops, "_LOGITS_WORKSPACE_BYTES", 127 * (columns + 16) * 4)
+    expected = qsa_ops.qsa_select_paged_tokens(*args)
+    sample = torch.tensor([rows - 3], device="cuda")
+    actual = torch.full_like(expected, -2)
+    qsa_ops.qsa_select_paged_tokens(*args, out=actual, draft_rows=sample)
+    torch.testing.assert_close(actual[sample], expected[sample], rtol=0, atol=0)
+    if on_gfx906():
+        assert torch.all(actual[-1] == -2)
 
 
 @requires_qsa_kernels

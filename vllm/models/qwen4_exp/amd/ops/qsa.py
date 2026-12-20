@@ -1509,8 +1509,9 @@ def qsa_select_paged_tokens(
     out: torch.Tensor | None = None,
     single_row_decode: bool = False,
     max_seq_len: int | None = None,
+    draft_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Score, select, and expand QSA indices without host synchronization."""
+    """Score and expand indices. Only the sampled row is valid in draft mode."""
     rows = q.shape[0]
     output_width = token_topk + compress_ratio - 1
     if out is None:
@@ -1542,13 +1543,31 @@ def qsa_select_paged_tokens(
             token_topk,
             out,
         )
-    _, logit_stride = _gfx906_prefill_score_layout(
+    tiled_shape, logit_stride = _gfx906_prefill_score_layout(
         q, k_cache, columns, single_row_decode
     )
     rows_per_chunk = max(
         1, _LOGITS_WORKSPACE_BYTES // (logit_stride * torch.float32.itemsize)
     )
     chunk_rows = min(rows, rows_per_chunk)
+    # A long context can make every score slice too short for tiled dots.
+    # Keep that row kernel's accumulation order when scoring just the MTP
+    # row, and leave the index at its original offset for the next draft.
+    sampled = None
+    if (
+        draft_rows is not None
+        and 0 < draft_rows.numel() < rows
+        and tiled_shape
+        and chunk_rows < 256
+        and page_table.shape[0] == 1
+    ):
+        sampled = draft_rows[:1]
+        q = q.index_select(0, sampled)
+        token_to_req = token_to_req.index_select(0, sampled)
+        query_positions = query_positions.index_select(0, sampled)
+        rows = chunk_rows = 1
+        draft_out = out
+        out = out.new_empty((1, output_width))
     blocks_buffer = torch.empty(
         (chunk_rows, block_topk), dtype=torch.int32, device=q.device
     )
@@ -1688,6 +1707,8 @@ def qsa_select_paged_tokens(
             token_topk,
             out[row_slice],
         )
+    if sampled is not None:
+        return draft_out.index_copy_(0, sampled, out)
     return out
 
 

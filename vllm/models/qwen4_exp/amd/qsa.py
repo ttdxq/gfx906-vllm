@@ -646,6 +646,25 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         assert cache.view is not None and cache.block_table is not None
         assert runtime.request_state_indices is not None
         requests = metadata.req_id_per_token[: query.shape[0]]
+        batch_rows = query.shape[0]
+        full_output = output
+        rows = self.draft_rows
+        if (
+            rows is not None
+            and positions is not None
+            and metadata.num_decode_tokens == 0
+            and batch_rows > rows.numel()
+        ):
+            # KV writes cover the full chunk. Only the sampled draft rows
+            # need host reads, with the original batch's reduction order.
+            rows = rows[: metadata.num_reqs]
+            query = query.index_select(0, rows)
+            selected = selected.index_select(0, rows)
+            requests = requests.index_select(0, rows)
+            positions = positions.index_select(0, rows)
+            output = torch.empty_like(query)
+        else:
+            rows = None
         if (
             cache.all_context_pages_resident
             and metadata.num_decode_tokens < query.shape[0]
@@ -660,7 +679,10 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 states,
                 output,
                 positions,
+                batch_rows=batch_rows,
             )
+            if rows is not None:
+                full_output.index_copy_(0, rows, output)
             return
 
         # Physical row IDs already include inter-layer padding. Present one
@@ -678,13 +700,14 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 zero_req[part],
                 output[part],
                 None,
-                batch_rows=query.shape[0],
+                batch_rows=batch_rows,
             )
 
         decodes = metadata.num_decode_tokens
         workspace = None
         if (
-            metadata.num_reqs == 1
+            rows is None
+            and metadata.num_reqs == 1
             and not decodes
             and 65536 < metadata.prefill_row_bound <= selected.numel() // 4
             and supports_qsa_window(query, cache.view.cache, self.num_kv_heads)
@@ -748,7 +771,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             attend_physical(slice(0, decodes), flat, physical)
         if decodes < query.shape[0]:
             assert group.prefill_stream is not None
-            for tile, rows, indices in stream_prefill(
+            for tile, payload, indices in stream_prefill(
                 cache,
                 selected[decodes:],
                 requests[decodes:],
@@ -756,8 +779,10 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 metadata.prefill_row_bound,
             ):
                 part = slice(decodes + tile.start, decodes + tile.stop)
-                attend_physical(part, rows, indices)
+                attend_physical(part, payload, indices)
                 self._kv_view_cache = None
+        if rows is not None:
+            full_output.index_copy_(0, rows, output)
 
     def _attend(
         self,
@@ -1183,6 +1208,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             slot_mapping=slot_mapping,
             main_kv_cache=main_kv_cache,
             gate_out=gate,
+            draft_rows=(
+                self.impl.draft_rows
+                if isinstance(main_metadata, Qwen4ExpQSAHiSparseMetadata)
+                and main_metadata.num_decode_tokens == 0
+                and main_metadata.num_reqs == 1
+                and indexer_metadata.num_prefills
+                else None
+            ),
         )
         if self.index_group is not None:
             self.index_group.set_logical_topk_ready(0)
