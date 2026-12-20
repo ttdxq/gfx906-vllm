@@ -272,6 +272,7 @@ class _FakeEvent:
         pass
 
     def record(self, stream=None) -> None:
+        self.stream = stream
         self.log.append(("event", self))
 
     def query(self) -> bool:
@@ -462,6 +463,13 @@ def test_draft_layer_rows_mirrored_after_drafter(
     draft_copy_event = next(
         entry[1] for entry in log[draft_copies[0] :] if entry[0] == "event"
     )
+    if not mirror_per_layer:
+        # Batched mirrors and page release must follow the drafter in order
+        # without a round trip through another hardware queue.
+        assert isinstance(draft_copy_event, _FakeEvent)
+        assert draft_copy_event.stream is compute_stream
+        assert completion_event.stream is compute_stream
+        compute_stream.wait_stream.assert_not_called()
     assert compute_stream.wait_event.call_args_list[0].args == (draft_copy_event,)
     assert isinstance(worker_meta, HiSparseConnectorWorkerMetadata)
     assert worker_meta.enqueued_transfer_counts == {transfer_id: 1}

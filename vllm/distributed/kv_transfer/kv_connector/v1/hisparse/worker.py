@@ -290,15 +290,23 @@ class HiSparseConnectorWorker:
         self.pinned_host_pools = pinned_host_pools
         self.shared_host_region = shared_host_region
         self.is_host_writer = is_host_writer
-        self.dma_stream = torch.Stream(device=device) if self.is_host_writer else None
+        self.dma_stream: torch.Stream | None = None
         self._slot_mapping_staging = None
         if self.is_host_writer:
+            if self.backend.mirror_per_layer:
+                self.dma_stream = torch.Stream(device=device)
+                staging_stream = torch.Stream(device=device)
+            else:
+                # Batched mirrors are immediately joined by the compute stream.
+                # Keep the slot snapshot, draft writeback and page release on
+                # that queue to avoid cross-stream waits at chunk boundaries.
+                self.dma_stream = staging_stream = torch.accelerator.current_stream()
             max_mirror_rows = (
                 self.vllm_config.scheduler_config.max_num_batched_tokens
                 + max_num_reqs * (self.vllm_config.num_lookahead_tokens + 1)
             )
             self._slot_mapping_staging = _SlotMappingStaging(
-                stream=torch.Stream(device=device),
+                stream=staging_stream,
                 event=torch.Event(),
                 slots=torch.empty(
                     max_mirror_rows,
@@ -484,7 +492,7 @@ class HiSparseConnectorWorker:
                 handle.prepare_group_for_batch(metadata)
 
     def _stage_row_mirror_mapping(self, num_tokens: int) -> None:
-        """Snapshot the rows this forward will write, off the compute stream.
+        """Snapshot the rows this forward will write.
 
         The resident slot mapping is a persistent view bound at registration
         time, so the rows are already staged by the time the forward launches.
@@ -504,7 +512,8 @@ class HiSparseConnectorWorker:
                 f"{end} > {state.slots.shape[0]}."
             )
         main_stream = torch.accelerator.current_stream()
-        state.stream.wait_stream(main_stream)
+        if state.stream != main_stream:
+            state.stream.wait_stream(main_stream)
         with state.stream:
             state.slots[start:end].copy_(
                 slots[:num_tokens],
@@ -617,10 +626,12 @@ class HiSparseConnectorWorker:
     ) -> None:
         stream = self.dma_stream
         assert stream is not None
-        if ready_event is None:
-            stream.wait_stream(torch.accelerator.current_stream())
-        else:
-            stream.wait_event(ready_event)
+        compute_stream = torch.accelerator.current_stream()
+        if stream != compute_stream:
+            if ready_event is None:
+                stream.wait_stream(compute_stream)
+            else:
+                stream.wait_event(ready_event)
         completion_event = torch.Event()
         with stream:
             self.backend.swap_blocks_batch(
