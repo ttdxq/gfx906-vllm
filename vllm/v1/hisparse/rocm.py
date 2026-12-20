@@ -4,12 +4,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+from vllm.v1.core.sched.prefill_budget import PREFILL_RUNTIME_HEADROOM
 from vllm.v1.hisparse.backend import TorchHiSparseBackend
 
 if TYPE_CHECKING:
@@ -210,7 +211,11 @@ def _stage_selected(
     TILE: tl.constexpr,
 ):
     index = tl.program_id(0)
-    if keys is None:
+    if first is None:
+        key = tl.load(keys + index)
+        dst = index
+        copy = key >= 0
+    elif keys is None:
         # With a bounded prefix the table holds compact staging offsets.
         key = index
         dst = tl.load(first + key)
@@ -515,6 +520,210 @@ def _commit_lru(tags, lru, new_tags, new_lru, live, states, SIZE: tl.constexpr):
 
 
 _PREFILL_BUFFER_BYTES = 64 << 20
+
+
+@triton.jit
+def _partition_ordered(
+    indices,
+    requests,
+    states,
+    source,
+    resident,
+    keys,
+    physical,
+    counts,
+    index_stride,
+    source_stride,
+    resident_stride,
+    source_width,
+    resident_width,
+    n_states,
+    host_rows,
+    gpu_rows,
+    n_windows,
+    capacity,
+    K: tl.constexpr,
+    PAGE: tl.constexpr,
+    WINDOW: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * 256 + tl.arange(0, 256)
+    host, gpu = _translate(
+        indices,
+        requests,
+        states,
+        source,
+        resident,
+        row,
+        cols,
+        True,
+        index_stride,
+        source_stride,
+        resident_stride,
+        source_width,
+        resident_width,
+        n_states,
+        host_rows,
+        gpu_rows,
+        K,
+        PAGE,
+    )
+    # Each reduction group follows its first position. Only the last group
+    # in a window can cross its boundary, so one spill group per row suffices.
+    positions = indices + row * index_stride
+    pos = tl.load(positions + cols, cols < K, -1)
+    first = tl.load(positions + cols // GROUP * GROUP, cols < K, -1)
+    window = tl.where(first >= 0, first // WINDOW, n_windows - 1)
+    window = tl.minimum(window, n_windows - 1)
+    local = pos - window * WINDOW
+    spill = WINDOW + row * GROUP + cols % GROUP
+    slot = tl.where((local >= 0) & (local < WINDOW), local, spill)
+    key = tl.where(gpu >= 0, host_rows + gpu, host)
+    valid = (cols < K) & (key >= 0)
+    tl.atomic_max(keys + window * capacity + slot, key, valid, sem="relaxed")
+    tl.store(physical + row * K + cols, tl.where(valid, slot, -1), cols < K)
+    tl.atomic_add(
+        counts + (window + 1) * tl.num_programs(0) + row,
+        1,
+        (cols < K) & (cols % GROUP == 0),
+        sem="relaxed",
+    )
+
+
+class OrderedPrefillWorkspace(NamedTuple):
+    slots: torch.Tensor
+    keys: torch.Tensor
+    counts: torch.Tensor
+    bounds: torch.Tensor
+    physical: torch.Tensor
+    state: torch.Tensor
+
+
+def try_allocate_ordered_prefill(
+    host: torch.Tensor,
+    indices: torch.Tensor,
+    row_bound: int,
+    group: int,
+    state_shape: tuple[int, int],
+) -> OrderedPrefillWorkspace | None:
+    """Reserve all tiles before submitting any work, including initialization."""
+    rows, width = indices.shape
+    # Balance the two parts so the tail also uses the single-split kernel.
+    if rows > 4096:
+        rows = triton.cdiv(rows, 2)
+    row_bytes = host.shape[-1] * host.element_size()
+    window = 2 * _PREFILL_BUFFER_BYTES // row_bytes
+    n_windows = triton.cdiv(row_bound, window)
+    capacity = window + rows * group
+    entries = n_windows * capacity + 2 * (n_windows + 1) * rows + rows * width
+    state_bytes = rows * state_shape[0] * state_shape[1] * torch.float32.itemsize
+    required = capacity * row_bytes + entries * torch.int32.itemsize + state_bytes
+    # Leave the usual double-buffer allowance for other live temporaries.
+    if required > PREFILL_RUNTIME_HEADROOM - 2 * _PREFILL_BUFFER_BYTES:
+        return None
+
+    device = indices.device
+    try:
+        return OrderedPrefillWorkspace(
+            torch.empty((1, capacity, host.shape[-1]), dtype=host.dtype, device=device),
+            torch.empty((n_windows, capacity), dtype=torch.int32, device=device),
+            torch.empty((n_windows + 1, rows), dtype=torch.int32, device=device),
+            torch.empty((n_windows + 1, rows), dtype=torch.int32, device=device),
+            torch.empty((rows, width), dtype=torch.int32, device=device),
+            torch.empty((rows, *state_shape), dtype=torch.float32, device=device),
+        )
+    except torch.OutOfMemoryError:
+        return None
+    except RuntimeError as exc:
+        if (
+            not str(exc)
+            .lower()
+            .startswith(("hip out of memory", "hip error: out of memory"))
+        ):
+            raise
+        return None
+
+
+def stream_ordered_prefill(
+    cache, indices, requests, workspace: OrderedPrefillWorkspace, group: int
+):
+    """Stage an ordered single-request selection in logical position windows."""
+    resident = cache.view.cache
+    host = cache.runtime.cache_ops.host
+    rows, width = indices.shape
+    row_bytes = host.shape[-1] * host.element_size()
+    slots, keys, counts, bounds, physical, _ = workspace
+    n_windows, capacity = keys.shape
+    window = 2 * _PREFILL_BUFFER_BYTES // row_bytes
+    if (
+        indices.dtype != torch.int32
+        or indices.stride(1) != 1
+        or requests.dtype != torch.int32
+        or requests.shape != (rows,)
+        or not requests.is_contiguous()
+        or requests.device != indices.device
+        or physical.device != indices.device
+        or rows > physical.shape[0]
+        or width != physical.shape[1]
+        or group <= 0
+        or 256 % group
+        or capacity != window + physical.shape[0] * group
+        or slots.shape[-1] != host.shape[-1]
+        or slots.dtype != host.dtype
+    ):
+        raise ValueError("Invalid ordered prefill tile or workspace")
+    # The last tile may have one fewer row. Keep the prefix sums dense.
+    size = (n_windows + 1) * rows
+    counts = counts.view(-1)[:size].view(n_windows + 1, rows)
+    bounds = bounds.view(-1)[:size].view(n_windows + 1, rows)
+    physical = physical[:rows]
+    keys.fill_(-1)
+    counts.zero_()
+    source = cache.source_block_table
+    states = cache.runtime.request_state_indices
+    _partition_ordered[(rows, triton.cdiv(width, 256))](
+        indices,
+        requests,
+        states,
+        source,
+        cache.block_table,
+        keys,
+        physical,
+        counts,
+        indices.stride(0),
+        source.stride(0),
+        cache.block_table.stride(0),
+        source.shape[1],
+        cache.block_table.shape[1],
+        states.numel(),
+        host.shape[0],
+        resident.shape[0] * resident.shape[1],
+        n_windows,
+        capacity,
+        width,
+        resident.shape[1],
+        window,
+        group,
+    )
+    torch.cumsum(counts, 0, dtype=torch.int32, out=bounds)
+    words = row_bytes // 4
+    for i in range(n_windows):
+        _stage_selected[(capacity,)](
+            host.view(torch.int32),
+            resident.view(torch.int32),
+            slots.view(torch.int32),
+            keys[i],
+            None,
+            None,
+            host.shape[0],
+            resident.stride(0) * resident.element_size() // 4,
+            resident.shape[1],
+            words,
+            triton.next_power_of_2(words),
+            num_warps=2,
+        )
+        yield slots, physical, bounds[i : i + 2]
 
 
 def stream_prefill(cache, indices, requests, stream, row_bound: int):

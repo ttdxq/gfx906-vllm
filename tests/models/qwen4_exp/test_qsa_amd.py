@@ -195,6 +195,181 @@ def test_hisparse_stream_prefill_reuses_two_buffers(monkeypatch):
         release_pinned_state([registered])
 
 
+@pytest.mark.parametrize("rows", [1024, 4095, 4096, 4097, 8192])
+def test_ordered_prefill_budget(rows, monkeypatch):
+    from vllm.v1.hisparse import rocm
+
+    host = torch.empty(1, 1024, device="meta", dtype=torch.float16)
+    selected = torch.empty(rows, 2051, device="meta", dtype=torch.int32)
+    args = host, selected, 1 << 20, 16, (16, 260)
+    workspace = rocm.try_allocate_ordered_prefill(*args)
+    assert workspace is not None
+    tile = workspace.state.shape[0]
+    assert 1024 <= tile <= 4096
+    assert rows == tile or rows - tile in (tile, tile - 1)
+    size = sum(t.nbytes for t in workspace)
+    assert size <= 384 << 20
+    limit = size + 2 * rocm._PREFILL_BUFFER_BYTES
+    monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", limit)
+    assert rocm.try_allocate_ordered_prefill(*args) is not None
+    monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", limit - 1)
+    assert rocm.try_allocate_ordered_prefill(*args) is None
+
+
+@pytest.mark.parametrize("fail_at", range(1, 7))
+def test_ordered_prefill_allocation_failure(fail_at, monkeypatch):
+    import weakref
+
+    from vllm.v1.hisparse import rocm
+
+    host = torch.empty(1, 1024, device="meta", dtype=torch.float16)
+    selected = torch.empty(8192, 2051, device="meta", dtype=torch.int32)
+    alloc = torch.empty
+    allocated: list[weakref.ReferenceType[torch.Tensor]] = []
+
+    def oom(*args, **kwargs):
+        if len(allocated) + 1 == fail_at:
+            if fail_at == 1:
+                raise RuntimeError("HIP out of memory")
+            raise torch.OutOfMemoryError("injected")
+        result = alloc(*args, **kwargs)
+        allocated.append(weakref.ref(result))
+        return result
+
+    monkeypatch.setattr(torch, "empty", oom)
+    args = host, selected, 1 << 20, 16, (16, 260)
+    assert rocm.try_allocate_ordered_prefill(*args) is None
+    assert len(allocated) == fail_at - 1
+    assert all(ref() is None for ref in allocated)
+
+
+def test_ordered_prefill_propagates_unrelated_errors(monkeypatch):
+    from vllm.v1.hisparse import rocm
+
+    host = torch.empty(1, 1024, device="meta", dtype=torch.float16)
+    selected = torch.empty(8192, 2051, device="meta", dtype=torch.int32)
+
+    def invalid(*args, **kwargs):
+        raise RuntimeError("invalid device")
+
+    monkeypatch.setattr(torch, "empty", invalid)
+    with pytest.raises(RuntimeError, match="invalid device"):
+        rocm.try_allocate_ordered_prefill(host, selected, 1 << 20, 16, (16, 260))
+
+
+@pytest.mark.parametrize(
+    "arch,allocator,capturing,eligible",
+    [
+        ("gfx906:sramecc+", "native", False, True),
+        ("gfx942", "native", False, False),
+        ("gfx906", "cudaMallocAsync", False, False),
+        ("gfx906", "native", True, False),
+    ],
+)
+def test_ordered_prefill_device(arch, allocator, capturing, eligible, monkeypatch):
+    monkeypatch.setattr(qsa_ops, "on_gfx906", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(gcnArchName=arch)
+    )
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: allocator)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    assert qsa_ops._is_window_device(torch.device("cuda:1")) == eligible
+
+
+@pytest.mark.parametrize(
+    "shape,kv_heads,dtype,eligible",
+    [
+        ((1024, 16, 256), 2, torch.float16, True),
+        ((8192, 16, 256), 2, torch.float16, True),
+        ((1023, 16, 256), 2, torch.float16, False),
+        ((8193, 16, 256), 2, torch.float16, False),
+        ((1024, 8, 256), 1, torch.float16, False),
+        ((1024, 16, 128), 2, torch.float16, False),
+        ((1024, 16, 256), 1, torch.float16, False),
+        ((1024, 16, 256), 2, torch.bfloat16, False),
+        ((1024, 16, 256), 2, torch.int8, False),
+        ((1024, 16, 256), 2, torch.uint8, False),
+    ],
+)
+def test_ordered_prefill_geometry(shape, kv_heads, dtype, eligible, monkeypatch):
+    monkeypatch.setattr(qsa_ops, "_is_window_device", lambda _: True)
+    q_dtype = torch.bfloat16 if dtype == torch.bfloat16 else torch.float16
+    q = torch.empty(shape, device="meta", dtype=q_dtype)
+    kv = torch.empty(1, 1, 1024, device="meta", dtype=dtype)
+    assert qsa_ops.supports_qsa_window(q, kv, kv_heads) == eligible
+
+
+@pytest.mark.parametrize("name", ["bounds", "state", "indices", "requests"])
+@pytest.mark.parametrize("problem", ["dtype", "shape", "strides", "device"])
+def test_ordered_prefill_invalid_metadata(name, problem):
+    rows = 1024
+    q = torch.empty(rows, 16, 256, dtype=torch.float16, device="meta")
+    data = dict(
+        indices=torch.empty(rows, 2051, dtype=torch.int32, device="meta"),
+        requests=torch.empty(rows, dtype=torch.int32, device="meta"),
+        bounds=torch.empty(2, rows, dtype=torch.int32, device="meta"),
+        state=torch.empty(rows, 16, 260, dtype=torch.float32, device="meta"),
+    )
+    value = data[name]
+    qsa_ops._validate_qsa_window(q, **data)
+    if problem == "dtype":
+        data[name] = value.half()
+    elif problem == "shape":
+        data[name] = value[:-1]
+    elif problem == "strides":
+        data[name] = torch.empty((*value.shape, 2), device="meta", dtype=value.dtype)[
+            ..., 0
+        ]
+    else:
+        data[name] = torch.empty_like(value, device="cpu")
+    with pytest.raises(ValueError, match="window"):
+        qsa_ops._validate_qsa_window(q, **data)
+
+
+@requires_qsa_kernels
+def test_hisparse_ordered_prefill_preserves_reduction_groups(monkeypatch):
+    """Mixed resident and host groups cross windows and skip empty intervals."""
+    from vllm.v1.hisparse import rocm
+
+    pool, registered = allocate_pinned_host_pool(64 * 64)
+    try:
+        host = pool.view(64, 64)
+        host.copy_(torch.arange(64).view(-1, 1))
+        cache = _tiered_cache(
+            host,
+            registered,
+            torch.tensor([1, 0], device="cuda", dtype=torch.int32),
+            stride=6,
+        )
+        cache.runtime.hot.cache[6].fill_(80)
+        indices = torch.tensor(
+            [[0, 1, 2, 5, 6, 7, 10, 11, 15], [1, 3, 8, 10, 13, 14, -1, -1, -1]],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        requests = torch.zeros(2, dtype=torch.int32, device="cuda")
+        monkeypatch.setattr(rocm, "_PREFILL_BUFFER_BYTES", 2 * 64)
+        workspace = rocm.try_allocate_ordered_prefill(
+            cache.runtime.cache_ops.host, indices, 16, 4, (1, 1)
+        )
+        assert workspace is not None
+        actual = torch.full_like(indices, -2)
+        columns = torch.arange(indices.shape[1], device="cuda") // 4
+        for rows, ids, bounds in rocm.stream_ordered_prefill(
+            cache, indices, requests, workspace, 4
+        ):
+            active = (columns >= bounds[0, :, None]) & (columns < bounds[1, :, None])
+            payload = torch.where(ids >= 0, rows[0, ids, 0].int(), -1)
+            actual = torch.where(active, payload, actual)
+        expected = torch.tensor(
+            [[4, 5, 6, 80, 80, 80, 14, 15, 19], [5, 7, 12, 14, 17, 18, -1, -1, -1]],
+            dtype=torch.int32,
+        )
+        assert torch.equal(actual.cpu(), expected)
+    finally:
+        release_pinned_state([registered])
+
+
 @requires_qsa_kernels
 @pytest.mark.parametrize("stride", [6, 8])
 def test_hisparse_qsa_strided_decode_and_prefill(stride):

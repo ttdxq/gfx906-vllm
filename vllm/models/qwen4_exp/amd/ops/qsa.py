@@ -640,11 +640,13 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     CACHE_WORD_OFFSETS: tl.constexpr = False,
     TRANSPOSE_PV: tl.constexpr = False,
     KV_HEADS_FIRST: tl.constexpr = False,
+    window_bounds=None,
+    window_state=None,
 ) -> None:
     row = tl.program_id(1) if KV_HEADS_FIRST else tl.program_id(0)
     kv_head = tl.program_id(0) if KV_HEADS_FIRST else tl.program_id(1)
     split_id = tl.program_id(2)
-    if not CACHE_WORD_OFFSETS:
+    if not CACHE_WORD_OFFSETS and window_bounds is None:
         request = tl.load(token_to_req_ptr + row)
         safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
 
@@ -691,6 +693,23 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # Dynamic bounds avoid padded main-loop iterations for uneven splits.
     split_tile_start = split_id * NUM_TILES // NUM_SPLITS
     split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
+    if window_bounds is not None:
+        tl.static_assert(NUM_SPLITS == 1 and BLOCK_N == 16)
+        split_tile_start = tl.load(window_bounds + row)
+        split_tile_end = tl.load(window_bounds + num_rows + row)
+        if (
+            (split_tile_start < 0)
+            | (split_tile_end > NUM_TILES)
+            | (split_tile_start >= split_tile_end)
+        ):
+            return
+        state_heads = row * NUM_QUERY_HEADS + first_head + head_offsets
+        state = window_state + state_heads * (HEAD_DIM + 4)
+        state_acc = state[:, None] + dim_offsets[None, :]
+        if split_tile_start > 0:
+            max_value = tl.load(state + HEAD_DIM)
+            normalizer = tl.load(state + HEAD_DIM + 1)
+            accumulator = tl.load(state_acc)
     if query_positions_ptr is not None:
         # The indexer packs complete causal groups and then the current tail.
         # No selected column can be at or beyond the visible prefix length.
@@ -709,6 +728,11 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             valid = logical_token >= 0
             k_offsets = word_offset * 4 + kv_head.to(tl.int64) * stride_k_head
             v_offsets = word_offset * 4 + kv_head.to(tl.int64) * stride_v_head
+        elif window_bounds is not None:
+            valid = (logical_token >= 0) & (logical_token < PAGE_SIZE)
+            safe_page = tl.full((BLOCK_N,), 0, tl.int32)
+            page_offset = tl.maximum(logical_token, 0)
+            cache_head = kv_head
         else:
             safe_token = tl.maximum(logical_token, 0)
             logical_page = safe_token // PAGE_SIZE
@@ -911,6 +935,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             normalizer = normalizer * alpha + tile_sum
         max_value = next_max
 
+    if window_bounds is not None:  # noqa: SIM102 - compile out state writes
+        if split_tile_end < NUM_TILES:
+            tl.store(state_acc, accumulator)
+            tl.store(state + HEAD_DIM, max_value)
+            tl.store(state + HEAD_DIM + 1, normalizer)
+            return
     if TRANSPOSE_PV:
         accumulator = tl.trans(accumulator)
     has_values = normalizer > 0
@@ -1661,6 +1691,56 @@ def qsa_select_paged_tokens(
     return out
 
 
+def _is_window_device(device: torch.device) -> bool:
+    if device.type != "cuda" or not on_gfx906():
+        return False
+    arch = torch.cuda.get_device_properties(device).gcnArchName
+    return (
+        arch.split(":")[0] == "gfx906"
+        and torch.cuda.get_allocator_backend() == "native"
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+def supports_qsa_window(q: torch.Tensor, kv: torch.Tensor, kv_heads: int) -> bool:
+    return (
+        q.ndim == 3
+        and 1024 <= q.shape[0] <= 8192
+        and q.shape[1:] == (16, 256)
+        and kv_heads == 2
+        and q.dtype == kv.dtype == torch.float16
+        and q.device == kv.device
+        and _is_window_device(q.device)
+    )
+
+
+def _validate_qsa_window(
+    q: torch.Tensor,
+    indices: torch.Tensor,
+    requests: torch.Tensor,
+    bounds: torch.Tensor | None,
+    state: torch.Tensor | None,
+) -> None:
+    rows, heads, dim = q.shape
+    if bounds is None or state is None:
+        raise ValueError("QSA window bounds and state must be supplied together")
+    for tensor, shape, dtype in (
+        (bounds, (2, rows), torch.int32),
+        (state, (rows, heads, dim + 4), torch.float32),
+        (indices, (rows, indices.shape[1]), torch.int32),
+        (requests, (rows,), torch.int32),
+    ):
+        if (
+            tensor.shape != shape
+            or tensor.dtype != dtype
+            or tensor.device != q.device
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                f"QSA window requires contiguous {dtype} {shape} on {q.device}"
+            )
+
+
 def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -1674,6 +1754,8 @@ def qsa_sparse_paged_attention(
     k_scale_cache: torch.Tensor | None = None,
     v_scale_cache: torch.Tensor | None = None,
     batch_rows: int | None = None,
+    window_bounds: torch.Tensor | None = None,
+    window_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA over paged K/V caches.
 
@@ -1695,6 +1777,24 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention cache and block table must be nonempty")
     if logical_indices.shape[1] <= 0:
         raise ValueError("QSA sparse attention requires a positive selection width")
+    if window_bounds is not None or window_state is not None:
+        _validate_qsa_window(
+            q, logical_indices, token_to_req, window_bounds, window_state
+        )
+        if (
+            not supports_qsa_window(q, k_cache, k_cache.shape[2])
+            or k_cache.shape[0] != 1
+            or v_cache.dtype != q.dtype
+            or v_cache.device != q.device
+            or block_table.shape != (1, 1)
+            or block_table.dtype != torch.int32
+            or block_table.device != q.device
+            or query_positions is not None
+            or batch_rows is not None
+            or k_scale_cache is not None
+            or v_scale_cache is not None
+        ):
+            raise ValueError("QSA windows require single-page gfx906 FP16 prefill")
     is_int4 = k_cache.dtype == torch.uint8
     packing = 2 if is_int4 else 1
     if q.shape[2] != packing * k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
@@ -1914,7 +2014,7 @@ def qsa_sparse_paged_attention(
         partial_warps = 4
         partial_stages = 2 if block_n == 16 else 1
     indices = logical_indices
-    launch_options = {}
+    launch_options: dict[str, object] = {}
     if use_word_offsets:
         rows, width = logical_indices.shape
         indices = torch.empty((rows, width), dtype=torch.int32, device=q.device)
@@ -1996,6 +2096,11 @@ def qsa_sparse_paged_attention(
         # Transposing PV avoids spills for packed INT8. Keep the FP16 dot layout.
         transpose_pv = packed_int8
         launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
+    if window_bounds is not None:
+        if num_splits != 1 or block_n != 16 or group_size != block_m or transpose_pv:
+            raise ValueError("QSA windows require one split and 16-column tiles")
+        launch_options["window_bounds"] = window_bounds
+        launch_options["window_state"] = window_state
     partial_kernel = (
         _qsa_sparse_paged_gqa_int8_gfx906_kernel
         if use_gfx906_int8 or (is_int4 and on_gfx906())

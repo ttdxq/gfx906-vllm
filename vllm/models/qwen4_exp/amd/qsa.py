@@ -632,7 +632,13 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         metadata: Qwen4ExpQSAHiSparseMetadata,
         positions: torch.Tensor | None,
     ) -> None:
-        from vllm.v1.hisparse.rocm import stream_prefill
+        from vllm.v1.hisparse.rocm import (
+            stream_ordered_prefill,
+            stream_prefill,
+            try_allocate_ordered_prefill,
+        )
+
+        from .ops.qsa import supports_qsa_window
 
         group = cast(HiSparseMLAIndexGroup, layer.index_group)
         cache = group.cache(0)
@@ -676,6 +682,49 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             )
 
         decodes = metadata.num_decode_tokens
+        workspace = None
+        if (
+            metadata.num_reqs == 1
+            and not decodes
+            and 65536 < metadata.prefill_row_bound <= selected.numel() // 4
+            and supports_qsa_window(query, cache.view.cache, self.num_kv_heads)
+            and selected.dtype == requests.dtype == torch.int32
+            and selected.device == requests.device == query.device
+            and selected.is_contiguous()
+            and requests.is_contiguous()
+            and selected.ndim == 2
+            and selected.shape[0] == query.shape[0]
+            and requests.shape == (query.shape[0],)
+        ):
+            workspace = try_allocate_ordered_prefill(
+                runtime.cache_ops.host,
+                selected,
+                metadata.prefill_row_bound,
+                16,
+                (self.num_heads, self.head_size + 4),
+            )
+        if workspace is not None:
+            # The indexer emits complete groups in position order, followed
+            # by a causal tail. Preserve the single-split 16-column reduction.
+            tile = workspace.state.shape[0]
+            for start in range(0, query.shape[0], tile):
+                part = slice(start, start + tile)
+                for rows, indices, bounds in stream_ordered_prefill(
+                    cache, selected[part], requests[part], workspace, 16
+                ):
+                    self._attend(
+                        layer,
+                        query[part],
+                        self.kv_view(rows),
+                        indices,
+                        table,
+                        zero_req[part],
+                        output[part],
+                        None,
+                        window_bounds=bounds,
+                        window_state=workspace.state[: indices.shape[0]],
+                    )
+            return
         if decodes:
             physical = group.convert_logical_to_physical_topk(
                 0,
@@ -719,6 +768,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         query_positions,
         *,
         batch_rows=None,
+        window_bounds=None,
+        window_state=None,
     ) -> None:
         k_scale_cache = v_scale_cache = None
         if self.kv_cache_dtype in ("int4_per_token_head", "int8_per_token_head"):
@@ -766,6 +817,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             k_scale_cache=k_scale_cache,
             v_scale_cache=v_scale_cache,
             batch_rows=batch_rows,
+            window_bounds=window_bounds,
+            window_state=window_state,
         )
 
 
