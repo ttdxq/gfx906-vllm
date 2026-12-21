@@ -443,10 +443,10 @@ def estimate_gguf_expert_offload_gib(
 
 
 def _compact_projection_weights(
-    model: nn.Module, suffix: str, dtype: torch.dtype
+    model: nn.Module, suffix: str | tuple[str, ...], dtype: torch.dtype
 ) -> None:
-    # A small down projection can pin an entire segment after the adjoining
-    # expert shards are repacked. Move them together before caching any views.
+    # A small projection can pin an entire segment after adjoining weights
+    # are repacked. Move them together before caching any views.
     weights = [
         p
         for name, p in model.named_parameters()
@@ -692,6 +692,19 @@ class GGUFModelLoader(BaseModelLoader):
                 )
                 _compact_projection_weights(
                     model, ".linear_attn.out_proj.qweight", torch.int8
+                )
+                # The HC projections and indexers share allocator segments.
+                # Moving only the HC weights leaves most of those segments
+                # pinned by the smaller index projections.
+                _compact_projection_weights(
+                    model,
+                    (
+                        ".input_mix_weight_up.weight",
+                        ".input_mix_weight_down_block_inject.weight",
+                        ".input_mix_weight_down.weight",
+                        ".self_attn.indexer.index_qk_proj.weight",
+                    ),
+                    torch.float16,
                 )
             process_weights_after_loading(model, model_config, target_device)
         if model_config is vllm_config.model_config and model_config.is_moe:
