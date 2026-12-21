@@ -447,23 +447,31 @@ def _compact_projection_weights(
 ) -> None:
     # A small projection can pin an entire segment after adjoining weights
     # are repacked. Move them together before caching any views.
-    weights = [
-        p
-        for name, p in model.named_parameters()
-        if name.endswith(suffix)
-        and p.is_cuda
-        and p.dtype == dtype
-        and not isinstance(p, nn.UninitializedParameter)
-        and p.is_contiguous()
-        and p.nbytes == p.untyped_storage().nbytes()
-        and not getattr(p, "_vllm_is_uva_offloaded", False)
-    ]
-    if len(weights) < 2:
-        return
-    packed = torch.cat([weight.view(-1) for weight in weights])
-    views = packed.split([weight.numel() for weight in weights])
-    for weight, view in zip(weights, views, strict=True):
-        weight.data = view.view_as(weight)
+    groups: dict[int | None, list[nn.Parameter]] = {}
+    for name, p in model.named_parameters():
+        if (
+            not name.endswith(suffix)
+            or isinstance(p, nn.UninitializedParameter)
+            or not p.is_cuda
+            or p.dtype != dtype
+            or not p.is_contiguous()
+            or p.nbytes != p.untyped_storage().nbytes()
+            or getattr(p, "_vllm_is_uva_offloaded", False)
+        ):
+            continue
+        # K-quants can be replaced by planar tensors during post-processing.
+        # Keep them separate so Q8 views cannot pin their old storage.
+        kind = None
+        if dtype == torch.uint8:
+            kind = model.get_parameter(name + "_type").weight_type
+        groups.setdefault(kind, []).append(p)
+    for weights in groups.values():
+        if len(weights) < 2:
+            continue
+        packed = torch.cat([weight.view(-1) for weight in weights])
+        views = packed.split([weight.numel() for weight in weights])
+        for weight, view in zip(weights, views, strict=True):
+            weight.data = view.view_as(weight)
 
 
 class GGUFModelLoader(BaseModelLoader):
@@ -688,7 +696,14 @@ class GGUFModelLoader(BaseModelLoader):
                 and expandable_segments_enabled()
             ):
                 _compact_projection_weights(
-                    model, ".shared_expert.down_proj.qweight", torch.uint8
+                    model,
+                    (
+                        ".shared_expert.down_proj.qweight",
+                        ".linear_attn.in_proj_z.qweight",
+                        ".self_attn.o_proj.qweight",
+                        ".eh_proj.qweight",
+                    ),
+                    torch.uint8,
                 )
                 _compact_projection_weights(
                     model, ".linear_attn.out_proj.qweight", torch.int8
