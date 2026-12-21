@@ -13,7 +13,7 @@ from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version, on_gfx906
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
-from .qsa_decode import launch_qsa, qsa_topk
+from .qsa_decode import launch_qsa, qsa_splitk_output, qsa_topk
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
@@ -2089,9 +2089,7 @@ def qsa_sparse_paged_attention(
     else:
         # FP32 partials preserve accuracy when merging independently normalized
         # splits.
-        partial_output = torch.empty(
-            (num_splits, *q.shape), dtype=torch.float32, device=q.device
-        )
+        partial_output = qsa_splitk_output(q, num_splits, logical_indices)
         partial_lse = torch.empty(
             (num_splits, q.shape[0], q.shape[1]),
             dtype=torch.float32,

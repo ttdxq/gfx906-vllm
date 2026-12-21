@@ -2062,6 +2062,40 @@ def test_qsa_sparse_paged_int8_attention_matches_reference(
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize("capacity", [3, 512])
+def test_native_qsa_reuses_inactive_index_rows(capacity: int) -> None:
+    """Rebinding a plan must move the scratch with the current top-k buffer."""
+    from vllm.models.qwen4_exp.amd.ops.qsa_decode import QSADecodePlans
+
+    set_random_seed(239)
+    plans = QSADecodePlans()
+    rows = 3
+    with torch.device("cuda"):
+        q = torch.randn(rows, 16, 256, dtype=torch.float16)
+        kv = torch.randn(4, 2, 128, 512, dtype=torch.float16)
+        table = torch.arange(4, dtype=torch.int32)[None]
+        reqs = torch.zeros(rows, dtype=torch.int32)
+        buffers = torch.zeros(2, capacity, 2051, dtype=torch.int32)
+    k, v = kv.transpose(1, 2).split(256, dim=-1)
+    for buffer in buffers:
+        indices = buffer[:rows]
+        indices.random_(-1, 512)
+        saved = indices.clone()
+        expected = qsa_ops.qsa_sparse_paged_attention(q, k, v, indices, table, reqs)
+        actual = torch.empty_like(q)
+
+        def attend(indices=indices, actual=actual):
+            qsa_ops.qsa_sparse_paged_attention(q, k, v, indices, table, reqs, actual)
+
+        plans.run([q, kv, buffer, table, reqs, actual], rows, attend)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert torch.equal(indices, saved)
+        if capacity > rows:
+            assert torch.count_nonzero(buffer[rows:]) > 0
+    assert plans.builds == plans.replays == 1
+
+
+@requires_qsa_kernels
 def test_draft_attention_reads_last_accepted_rows_on_replay() -> None:
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
     from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
