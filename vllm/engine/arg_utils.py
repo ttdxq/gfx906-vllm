@@ -3052,6 +3052,24 @@ class EngineArgs:
                         fallback,
                     )
 
+            elif (
+                gfx906_qwen4_exp
+                and model_config.original_max_model_len == -1
+                and not model_config.enforce_eager
+                and parallel_config.world_size
+                == parallel_config.data_parallel_size
+                == 1
+                and scheduler_config.max_num_seqs == 1
+                and scheduler_config.auto_prefill_chunk_size
+                and speculative_config is not None
+                and speculative_config.method == "mtp"
+            ):
+                from vllm.config import CUDAGraphMode
+
+                # Piecewise prefill graph pools pin the largest HC activations.
+                # Keep the compiled prefill and capture only decode batches.
+                compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+
         offload_config = OffloadConfig(
             offload_backend=self.offload_backend,
             uva=UVAOffloadConfig(

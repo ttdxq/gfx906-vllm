@@ -14,7 +14,10 @@ import torch.nn as nn
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
-from vllm.device_allocator.alloc_conf import non_expandable_allocations
+from vllm.device_allocator.alloc_conf import (
+    expandable_segments_enabled,
+    non_expandable_allocations,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.gguf_adapters import (
@@ -439,6 +442,28 @@ def estimate_gguf_expert_offload_gib(
     return offload / GiB_bytes
 
 
+def _compact_shared_expert_weights(model: nn.Module) -> None:
+    # A small down projection can pin an entire segment after the adjoining
+    # expert shards are repacked. Move them together before caching any views.
+    weights = [
+        p
+        for name, p in model.named_parameters()
+        if name.endswith(".shared_expert.down_proj.qweight")
+        and p.is_cuda
+        and p.dtype == torch.uint8
+        and not isinstance(p, nn.UninitializedParameter)
+        and p.is_contiguous()
+        and p.nbytes == p.untyped_storage().nbytes()
+        and not getattr(p, "_vllm_is_uva_offloaded", False)
+    ]
+    if len(weights) < 2:
+        return
+    packed = torch.cat([weight.view(-1) for weight in weights])
+    views = packed.split([weight.numel() for weight in weights])
+    for weight, view in zip(weights, views, strict=True):
+        weight.data = view.view_as(weight)
+
+
 class GGUFModelLoader(BaseModelLoader):
     """Model loader that can load GGUF files. This is useful for loading models
     that are quantized with GGUF and saved in the GGUF format. This loader
@@ -650,6 +675,17 @@ class GGUFModelLoader(BaseModelLoader):
                     )
                 self.load_weights(model, model_config)
 
+            if (
+                current_platform.is_rocm()
+                and model_config.hf_text_config.model_type
+                in ("qwen4_exp", "qwen4_exp_text")
+                and model_config.original_max_model_len == -1
+                and vllm_config.parallel_config.world_size == 1
+                and not model_config.enable_sleep_mode
+                and vllm_config.weight_transfer_config is None
+                and expandable_segments_enabled()
+            ):
+                _compact_shared_expert_weights(model)
             process_weights_after_loading(model, model_config, target_device)
         if model_config is vllm_config.model_config and model_config.is_moe:
             from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (
