@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import struct
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,15 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.model_executor.layers import linear
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    RoutingMethodType,
+)
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.gguf import (
     GGUFConfig,
     GGUFUninitializedParameter,
@@ -31,6 +41,251 @@ from vllm.transformers_utils.gguf_utils import (
     qwen35_gguf_config_dict,
 )
 from vllm.transformers_utils.utils import is_remote_gguf
+from vllm.utils.mem_constants import GiB_bytes
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@pytest.mark.parametrize("fused", [True, False])
+def test_gguf_qkv_whole_kv_heads(monkeypatch, tp, fused):
+    for rank in range(tp):
+        monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: tp)
+        monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda r=rank: r)
+        layer = linear.QKVParallelLinear(
+            32, 8, 16, 2, v_head_size=4, bias=False, quant_config=GGUFConfig()
+        )
+        widths = [128, 16, 8]
+        weights = torch.arange(sum(widths) * 34).view(-1, 34).byte()
+        parts = weights.split(widths)
+        if fused:
+            layer.weight_loader(layer.qweight_type, torch.tensor(8))
+            layer.weight_loader(layer.qweight, weights)
+        else:
+            for i, key in enumerate(layer.shard_ids):
+                layer.weight_loader(layer.qweight_type, torch.tensor(8), key)
+                layer.weight_loader(layer.qweight, parts[i], key)
+        assert layer.qweight_type.tolist() == [8, 8, 8]
+        for i, part in enumerate(parts):
+            groups = tp if i == 0 else min(tp, 2)
+            expected = part.chunk(groups)[rank * groups // tp]
+            assert torch.equal(layer.qweight.data_container[i], expected)
+
+
+def test_single_projection_expert_mapping():
+    mapping = RoutedExperts.build_expert_params_mapping("up_proj", "down_proj", None, 3)
+    assert len(mapping) == 6
+    assert {shard for _, _, _, shard in mapping} == {"w1", "w2"}
+
+
+def test_gguf_expert_rejects_mixed_gate_up_encoding(default_vllm_config):
+    layer = _gguf_experts(0, 1, 512)
+    weight_type = layer.w13_qweight_type
+    layer.weight_loader(
+        weight_type,
+        torch.tensor(gguf.GGMLQuantizationType.Q8_0),
+        "w13_qweight_type",
+        "w1",
+        0,
+    )
+    with pytest.raises(ValueError, match="fused gate/up expert weights"):
+        layer.weight_loader(
+            weight_type,
+            torch.tensor(gguf.GGMLQuantizationType.Q4_0),
+            "w13_qweight_type",
+            "w3",
+            0,
+        )
+
+
+def _gguf_experts(rank, size, width, ep=False):
+    parallel = FusedMoEParallelConfig.make_no_parallel()
+    if ep:
+        parallel.use_ep = True
+        parallel.ep_size, parallel.ep_rank = size, rank
+    else:
+        parallel.tp_size, parallel.tp_rank = size, rank
+    manager = ExpertMapManager(64, 2, 9, 0, None, parallel, "linear", False)
+    config = FusedMoEConfig(
+        num_experts=9,
+        num_logical_experts=9,
+        num_local_experts=manager.local_num_experts,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=width,
+        activation=MoEActivation.SILU,
+        device="cpu",
+        routing_method=RoutingMethodType.Default,
+        moe_parallel_config=parallel,
+        in_dtype=torch.float16,
+        allow_uneven_intermediate_size=True,
+    )
+    return RoutedExperts(
+        "model.layers.0.mlp.experts", torch.float16, config, GGUFConfig(), manager
+    )
+
+
+@pytest.mark.parametrize(
+    "tp, width, encoding, ep",
+    [
+        (2, 640, "Q8_0", False),
+        (8, 640, "IQ4_NL", False),
+        (4, 512, "Q6_K", False),
+        (2, 512, "Q5_K", True),
+        (3, 640, "Q8_0", False),
+        (10, 512, "Q6_K", False),  # More ranks than experts.
+    ],
+)
+def test_gguf_expert_shards(default_vllm_config, tp, width, encoding, ep):
+    kind = gguf.GGMLQuantizationType[encoding]
+    block, nbytes = gguf.GGML_QUANT_SIZES[kind]
+    gate = torch.arange(9 * width * 272).reshape(9, width, 272).byte()
+    down = torch.arange(9 * 256 * (width // block * nbytes)).reshape(9, 256, -1).byte()
+    gates, ups, downs = [], [], []
+    for rank in range(tp):
+        layer = _gguf_experts(rank, tp, width, ep)
+        projections = [
+            ("w1", "w13", gate, 8),
+            ("w3", "w13", gate + 1, 8),
+            ("w2", "w2", down, kind),
+        ]
+        for shard, proj, _, qtype in projections:
+            name = proj + "_qweight"
+            layer.weight_loader(
+                getattr(layer, name + "_type"),
+                torch.tensor(qtype),
+                name + "_type",
+                shard,
+                0,
+                False,
+            )
+        for shard, proj, source, _ in projections:
+            name = proj + "_qweight"
+            layer.weight_loader(getattr(layer, name), source, name, shard, 0, False)
+        left, right = layer.w13_qweight.chunk(2, dim=1)
+        assert layer.w13_qweight.tensor_shape == (left.size(0), 2 * left.size(1), 256)
+        assert layer.w2_qweight.tensor_shape == (left.size(0), left.size(1), 256)
+        assert layer.moe_config.intermediate_size_per_partition_unpadded == left.size(1)
+        assert left.size(1) % block == 0
+        assert layer.w2_qweight.size(2) == left.size(1) // block * nbytes
+        gates.append(left)
+        ups.append(right)
+        downs.append(layer.w2_qweight)
+    whole = ep or width // block < tp
+    assert torch.equal(torch.cat(gates, 0 if whole else 1), gate)
+    assert torch.equal(torch.cat(ups, 0 if whole else 1), gate + 1)
+    assert torch.equal(torch.cat(downs, 0 if whole else 2), down)
+
+
+@pytest.mark.parametrize(
+    ("free", "host", "kv", "expected"),
+    [
+        ([32, 32], 64, None, 0),  # Fully resident even with a large probe target.
+        ([32, 25], 64, 4, 7),  # Only the second rank needs room for fixed KV.
+        ([27, 32], 10, 4, 2.5),  # PLE is sharded, leave room for the last parameter.
+        ([26, 32], 10, None, 0),  # Minimum probe fits without offload.
+        ([25, 32], 10, None, 2.5),  # 1 GiB cannot hold the probe and headroom.
+        ([25, 32], 4, 4, 4.125),  # Even minimum workspace exceeds host headroom.
+        ([4, 32], 64, 4, 20),  # Non-experts and fixed KV alone exceed VRAM.
+        ([32, 27, 32], 13, 4, 2.5),
+    ],
+)
+def test_gguf_expert_budget(free, host, kv, expected):
+    """Only the optional probe workspace may yield to host pressure."""
+    offload = gguf_loader._gguf_expert_offload_bytes(
+        experts=20 * GiB_bytes,
+        largest_expert_param=GiB_bytes // 2,
+        other=4 * GiB_bytes,
+        host_ple=4 * GiB_bytes,
+        host_available=host * GiB_bytes,
+        budgets=[n * GiB_bytes for n in free],
+        fixed_kv=kv * GiB_bytes if kv else None,
+        probe_tokens=6144,
+        minimum_tokens=256,
+    )
+    assert offload == expected * GiB_bytes
+
+
+def test_gguf_ple_budget_reserves_experts_and_host_memory(tmp_path, monkeypatch):
+    from vllm.config import EngramConfig
+    from vllm.utils import cpu_resource_utils
+
+    model = SimpleNamespace(model=str(tmp_path / "ple.gguf"))
+    qtype = gguf.GGMLQuantizationType.Q4_0
+    packed = gguf.quantize(np.zeros((16, 32), dtype=np.float32), qtype)
+    _write_qwen4_exp_gguf(
+        model.model, {"per_layer_token_embd.weight": packed}, qtype=qtype
+    )
+    available = 9 * GiB_bytes + packed.nbytes
+    monkeypatch.setattr(cpu_resource_utils, "get_available_memory", lambda: available)
+    engram = EngramConfig()
+    gguf_loader.resolve_gguf_ple_disk_offload(model, engram, GiB_bytes)
+    assert not engram.disk_offload
+    gguf_loader.resolve_gguf_ple_disk_offload(model, engram, GiB_bytes + 1)
+    assert engram.disk_offload
+    for engram in (
+        EngramConfig(cpu_offload=False),
+        EngramConfig(auto_disk_offload=False),
+    ):
+        gguf_loader.resolve_gguf_ple_disk_offload(model, engram, 2 * GiB_bytes)
+        assert not engram.disk_offload
+
+
+def test_gguf_auto_kv_keeps_worker_headroom_when_offloading():
+    """Driver and communication allocations must not displace the KV target."""
+    from vllm.v1.core.sched.prefill_budget import KV_CACHE_NON_TORCH_RESERVE_BYTES
+
+    offload = gguf_loader._gguf_expert_offload_bytes(
+        experts=28 * GiB_bytes,
+        largest_expert_param=GiB_bytes // 2,
+        other=4 * GiB_bytes,
+        host_ple=24 * GiB_bytes,
+        host_available=64 * GiB_bytes,
+        budgets=[32 * GiB_bytes] * 2,
+        fixed_kv=None,
+        probe_tokens=12288,
+        minimum_tokens=256,
+    )
+    assert offload == 8 * GiB_bytes + KV_CACHE_NON_TORCH_RESERVE_BYTES
+
+
+def test_gguf_replicated_hc_budget_uses_unpacked_size(tmp_path):
+    from vllm.config import ModelConfig
+
+    path = tmp_path / "hc.gguf"
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    matrix = np.zeros((32, 32), dtype=np.float32)
+    packed = gguf.quants.quantize(matrix, qtype)
+    experts = np.stack([packed, packed])
+    _write_qwen4_exp_gguf(
+        path,
+        {
+            "blk.0.ffn_gate_exps.weight": experts,
+            "blk.0.ffn_up_exps.weight": experts,
+            "blk.0.ffn_down_exps.weight": experts,
+            "blk.0.hc_ffn_down_inject.weight": packed,
+            "blk.0.attn_qkv_gate.weight": packed,
+            "blk.1.attn_q.weight": packed,
+        },
+        _qwen4_exp_gguf_metadata(),
+        qtype,
+    )
+    target = ModelConfig(
+        model=str(path), tokenizer=str(tmp_path), dtype="half", skip_tokenizer_init=True
+    )
+    assert gguf_loader._gguf_placement_bytes(target, host_ple=True, tp=2) == (
+        3 * packed.nbytes,
+        matrix.size * torch.float16.itemsize + packed.nbytes,
+        0,
+        experts.nbytes,
+    )
+    stages = [
+        gguf_loader._gguf_placement_bytes(
+            target, host_ple=True, tp=2, pp=2, stage=stage, ep=True, rank=1
+        )
+        for stage in range(2)
+    ]
+    assert stages[0][0] == 3 * packed.nbytes
+    assert stages[1][0] == 0
+    assert sum(stage[1] for stage in stages) == matrix.size * 2 + packed.nbytes
 
 
 def test_q2_0_dependency_is_checked_when_loading(tmp_path):
@@ -143,8 +398,8 @@ def _encoder_weight_fixture():
     model.visual = torch.nn.Linear(4, 2)
     model.visual.weight = _DeviceWeight(model.visual.weight.detach(), False)
     model.visual.quant_method = UnquantizedLinearMethod()
-    model.visual.quant_method._gemm_impl = (
-        lambda layer, x, weight, bias: torch.nn.functional.linear(x, weight, bias)
+    model.visual.quant_method._gemm_impl = lambda layer, x, weight, bias: (
+        torch.nn.functional.linear(x, weight, bias)
     )
     return model
 
@@ -230,10 +485,10 @@ def test_host_staging_handles_insufficient_host_memory(monkeypatch, host_bytes):
 
 
 @pytest.fixture
-def qwen4_exp_vision_gguf(tmp_path):
+def qwen4_exp_vision_gguf(tmp_path, request):
     """A local checkpoint with an intentionally non-default vision width."""
     from tokenizers import Tokenizer, models
-    from transformers import PreTrainedTokenizerFast, Qwen4ExpConfig
+    from transformers import Qwen4ExpConfig, TokenizersBackend
 
     repo = tmp_path / "tokenizer"
     vocab = {
@@ -244,7 +499,7 @@ def qwen4_exp_vision_gguf(tmp_path):
         "<|vision_end|>": 4,
         "test": 5,
     }
-    PreTrainedTokenizerFast(
+    TokenizersBackend(
         tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="<unk>")),
         unk_token="<unk>",
         additional_special_tokens=list(vocab)[1:5],
@@ -281,9 +536,10 @@ def qwen4_exp_vision_gguf(tmp_path):
     writer.close()
     mmproj = tmp_path / "mmproj-tiny-F16.gguf"
     writer = gguf.GGUFWriter(mmproj, "clip")
+    patch_size = getattr(request, "param", 2)
     for key, value in {
-        "clip.vision.image_size": 32,
-        "clip.vision.patch_size": 2,
+        "clip.vision.image_size": 16 * patch_size,
+        "clip.vision.patch_size": patch_size,
         "clip.vision.embedding_length": 16,
         "clip.vision.feed_forward_length": 32,
         "clip.vision.block_count": 1,
@@ -297,7 +553,9 @@ def qwen4_exp_vision_gguf(tmp_path):
     writer.add_array("clip.vision.image_mean", [0.5] * 3)
     writer.add_array("clip.vision.image_std", [0.5] * 3)
     writer.add_array("clip.vision.is_deepstack_layers", [False])
-    patch = np.arange(16 * 3 * 2 * 2, dtype=np.float32).reshape(16, 3, 2, 2)
+    patch = np.arange(16 * 3 * patch_size**2, dtype=np.float32).reshape(
+        16, 3, patch_size, patch_size
+    )
     writer.add_tensor("v.patch_embd.weight", patch)
     writer.add_tensor("v.patch_embd.weight.1", patch + 1000)
     writer.add_tensor("v.position_embd.weight", np.zeros((256, 16), dtype=np.float32))
@@ -363,10 +621,14 @@ def test_qwen4_exp_gguf_vision_config_and_patch_layout(qwen4_exp_vision_gguf):
     assert gguf_loader._gguf_placement_bytes(config, host_ple=True) == (
         0,
         text_bytes + vision_bytes,
+        0,
+        0,
     )
     assert gguf_loader._gguf_placement_bytes(text_config, host_ple=True) == (
         0,
         text_bytes,
+        0,
+        0,
     )
 
 
@@ -399,6 +661,39 @@ def test_qwen4_exp_gguf_processor_preserves_patch_tokens_and_normalization(
     assert norm.image_mean == list(processor.image_processor.image_mean)
     assert norm.image_std == list(processor.image_processor.image_std)
     assert norm.rescale_factor == processor.image_processor.rescale_factor
+
+
+@pytest.mark.parametrize("qwen4_exp_vision_gguf", [16], indirect=True)
+def test_qwen4_exp_gguf_processor_image_budget(qwen4_exp_vision_gguf):
+    """Refresh older image configs and keep the default large-image token cap."""
+    from PIL import Image
+    from transformers import Qwen3VLProcessor
+
+    from vllm.transformers_utils.gguf_utils import _write_qwen4exp_gguf_processor
+
+    model, repo, _, _ = qwen4_exp_vision_gguf
+    image_config = repo / "preprocessor_config.json"
+    image_config.write_text('{"image_processor_type":"Qwen2VLImageProcessor"}')
+    _write_qwen4exp_gguf_processor(str(model), repo)
+    assert json.loads(image_config.read_text())["size"] == {
+        "shortest_edge": 65_536,
+        "longest_edge": 1_003_520,
+    }
+    video_config = repo / "video_preprocessor_config.json"
+    assert "size" not in json.loads(video_config.read_text())
+
+    processor = Qwen3VLProcessor.from_pretrained(repo)
+    for size, grid, tokens in [
+        ((400, 80), [1, 8, 36], 72),
+        ((2240, 1792), [1, 56, 70], 980),
+    ]:
+        result = processor(
+            text="<|vision_start|><|image_pad|><|vision_end|>",
+            images=Image.new("RGB", size),
+            return_tensors="pt",
+        )
+        assert result["image_grid_thw"].tolist() == [grid]
+        assert (result["input_ids"] == processor.image_token_id).sum().item() == tokens
 
 
 def _write_qwen4_exp_gguf(path, tensors, metadata=None, qtype=None):
@@ -450,7 +745,7 @@ def _qwen4_exp_gguf_metadata(**overrides):
 
 
 def test_qwen4_exp_gguf_metadata_reads_ple_and_mtp_across_shards(tmp_path):
-    from vllm.config import SpeculativeConfig
+    from vllm.config import ModelConfig, SpeculativeConfig
     from vllm.transformers_utils.config import get_config
 
     model = tmp_path / "model-00001-of-00002.gguf"
@@ -495,6 +790,37 @@ def test_qwen4_exp_gguf_metadata_reads_ple_and_mtp_across_shards(tmp_path):
     assert text.ple_head_offsets == [0]
     assert text.ple_layer_multipliers == [3, 5]
     assert (text.ple_eos_token_id, text.eos_token_id) == (2, 3)
+    target = ModelConfig(
+        model=str(model),
+        tokenizer=str(tmp_path),
+        dtype="half",
+        skip_tokenizer_init=True,
+    )
+    _, device, host, _ = gguf_loader._gguf_placement_bytes(target, host_ple=True)
+    assert host == 16 * 32 * np.dtype(np.float16).itemsize
+    assert gguf_loader._gguf_placement_bytes(target, host_ple=False) == (
+        0,
+        device + host,
+        0,
+        0,
+    )
+    assert gguf_loader._gguf_placement_bytes(target, host_ple=True, tp=2) == (
+        0,
+        device // 2,
+        host,
+        0,
+    )
+    draft = ModelConfig(
+        model=str(model),
+        tokenizer=str(tmp_path),
+        runner="draft",
+        hf_overrides=SpeculativeConfig.hf_config_override,
+        dtype="half",
+        skip_tokenizer_init=True,
+    )
+    assert gguf_loader._gguf_placement_bytes(
+        draft, host_ple=True, shared_with=target
+    ) == (0, 2 * matrix.nbytes, 0, 0)
     assert SpeculativeConfig.hf_config_override(config).n_predict == 1
 
     second.rename(tmp_path / "other.gguf")

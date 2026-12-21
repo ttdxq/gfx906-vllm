@@ -250,6 +250,11 @@ torch::Tensor ggml_mul_mat_vec_a8(torch::Tensor W, torch::Tensor X,
                                   int64_t type, int64_t row);
 
 torch::Tensor ggml_quantize_row_q8_1(torch::Tensor X);
+
+#ifdef USE_ROCM
+std::vector<torch::Tensor> ggml_mul_mat_vec_a8_q8_0_group(
+    at::TensorList weights, torch::Tensor X);
+#endif
 void ggml_quantize_row_q8_1_out(torch::Tensor X, torch::Tensor quant_X);
 
 torch::Tensor ggml_silu_and_mul_quantize_row_q8_1(torch::Tensor X);
@@ -315,6 +320,12 @@ torch::Tensor ggml_moe_a8(torch::Tensor X, torch::Tensor W,
                           int64_t row, int64_t top_k, int64_t tokens,
                           int64_t block_size, bool fused_silu,
                           std::optional<torch::Tensor> quant_x);
+void ggml_moe_a8_out(torch::Tensor X, torch::Tensor W,
+                     torch::Tensor sorted_token_ids, torch::Tensor expert_ids,
+                     torch::Tensor num_tokens_post_padded, torch::Tensor Y,
+                     int64_t type, int64_t row, int64_t top_k, int64_t tokens,
+                     int64_t block_size, bool fused_silu,
+                     std::optional<torch::Tensor> quant_x);
 
 torch::Tensor ggml_moe_a8_vec(torch::Tensor X, torch::Tensor W,
                               torch::Tensor topk_ids, int64_t top_k,

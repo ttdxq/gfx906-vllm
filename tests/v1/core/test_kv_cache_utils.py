@@ -182,6 +182,11 @@ def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():
     assert get_max_concurrency_for_kv_cache_config(
         config, kv_cache_config
     ) == pytest.approx(64 / 24)
+    # A chunked prefill pins two tail pages while allocating its next window.
+    config.max_in_flight_tokens = 4 * block_size
+    assert (
+        kv_cache_config.kv_cache_groups[2].max_allocated_blocks_per_request(config) == 6
+    )
 
 
 @pytest.mark.parametrize("extra_blocks,ok", [(1, False), (2, True)])

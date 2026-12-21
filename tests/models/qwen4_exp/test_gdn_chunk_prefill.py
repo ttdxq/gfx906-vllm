@@ -28,8 +28,14 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize(
-    "k,v,heads,kv_state",
-    [(64, 32, 3, False), (128, 128, 8, False), (128, 128, 8, True)],
+    "k,v,heads,kv_state,lengths",
+    [
+        (64, 32, 3, False, (129, 257)),
+        (128, 128, 8, False, (129, 257)),
+        (128, 128, 8, True, (129, 257)),
+        # Both the full input and the remainder use the long prefill grid.
+        (128, 128, 8, False, (519, 799)),
+    ],
 )
 @pytest.mark.parametrize("decode_tokens", [1, 2])
 @pytest.mark.parametrize("normalize_decode", [False, True])
@@ -41,13 +47,13 @@ def test_gdn_chunk_varlen_state_and_continuation(
     v,
     heads,
     kv_state,
+    lengths,
     decode_tokens,
     normalize_decode,
 ):
     """Preserve adjacent GQA, both cache layouts, reset masks and continuation."""
     torch.manual_seed(7319)
     hv = heads * 3
-    lengths = [129, 257]
     total = sum(lengths)
     config = Qwen3NextConfig(
         hidden_size=64,
@@ -114,11 +120,13 @@ def test_gdn_chunk_varlen_state_and_continuation(
     ]
     first_cu = cu.new_tensor([0, split[0], sum(split)])
     rest_cu = cu.new_tensor([0, lengths[0] - split[0], total - sum(split)])
+    q1, k1, v1, g1, beta1 = first
     first_out, state = layer._forward_chunk_prefill_gfx906(
-        *first, cached.clone(), mask, first_cu
+        q1, k1, v1, g1, beta1, cached.clone(), mask, first_cu
     )
+    q2, k2, v2, g2, beta2 = rest
     rest_out, state = layer._forward_chunk_prefill_gfx906(
-        *rest, state, torch.ones_like(mask), rest_cu
+        q2, k2, v2, g2, beta2, state, torch.ones_like(mask), rest_cu
     )
     reconstructed = torch.cat(
         [

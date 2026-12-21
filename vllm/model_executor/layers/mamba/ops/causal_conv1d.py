@@ -13,11 +13,10 @@ import torch.nn.functional as F
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
-
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.tile import use_gfx906_inner_grid
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
-
 
 # gfx906 escape hatch: set VLLM_GFX906_TRITON_CAUSAL_CONV1D=0 to keep
 # routing prefill causal-conv1d through the per-sequence PyTorch fallback.
@@ -265,6 +264,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     launch_pdl: tl.constexpr,
+    CHANNELS_FIRST: tl.constexpr = False,
 ):
     conv_states_ptr = initial_states_ptr
     conv_state_indices_ptr = cache_indices_ptr
@@ -282,11 +282,13 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     # rather than mixing sequences - to make updating initial_states across sequences efficiently
 
     # single-sequence id
-    idx_seq = tl.load(batch_ptr + tl.program_id(0)).to(tl.int64)
-    chunk_offset = tl.load(token_chunk_offset_ptr + tl.program_id(0))
+    chunk = tl.program_id(1) if CHANNELS_FIRST else tl.program_id(0)
+    channel = tl.program_id(0) if CHANNELS_FIRST else tl.program_id(1)
+    idx_seq = tl.load(batch_ptr + chunk).to(tl.int64)
+    chunk_offset = tl.load(token_chunk_offset_ptr + chunk)
 
     # BLOCK_N elements along the feature-dimension (channel)
-    idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    idx_feats = channel * BLOCK_N + tl.arange(0, BLOCK_N)
 
     if idx_seq == pad_slot_id:
         if launch_pdl:
@@ -941,11 +943,16 @@ def causal_conv1d_fn(
                     META["token_chunk_offset_ptr"][0:mlist_len].copy_(offsetlist)
             return tot
 
+    channels_first = (
+        is_channel_last
+        and x.dtype == torch.float16
+        and use_gfx906_inner_grid(cu_seqlen)
+    )
+
     def grid(META):
-        return (
-            num_program(META, args),
-            triton.cdiv(dim, META["BLOCK_N"]),
-        )
+        chunks = num_program(META, args)
+        channels = triton.cdiv(dim, META["BLOCK_N"])
+        return (channels, chunks) if channels_first else (chunks, channels)
 
     if batch_ptr.device != x.device:
         batch_ptr = batch_ptr.to(x.device)
@@ -991,6 +998,7 @@ def causal_conv1d_fn(
         # launch_cooperative_grid=True
         BLOCK_M=BLOCK_M,
         BLOCK_N=256,
+        CHANNELS_FIRST=channels_first,
         num_stages=2,
         launch_pdl=current_platform.is_arch_support_pdl(),
     )

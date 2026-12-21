@@ -1,6 +1,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
@@ -24,6 +25,11 @@
 #include "moe.cuh"
 #include "moe_prefill.h"
 #include "moe_vec.cuh"
+#include "moe_weighted_sum.h"
+#ifdef USE_ROCM
+  #include "q8_prefill.h"
+  #include "small_planar_mmq.h"
+#endif
 
 // Q8 gemv
 template <typename scalar_t, bool PREPARED = false, bool DUAL = false>
@@ -1281,7 +1287,7 @@ static bool try_mul_mat_vec_iq_lut(
 }
 
 template <typename scalar_t>
-static void ggml_mul_mat_vec_q8_dispatch(
+static void ggml_mul_mat_vec_q8_tile(
     const void* W, const void* quant_X, scalar_t* dst, int col, int row,
     int vecs, int64_t type, cudaStream_t stream, int dst_stride) {
   if (try_mul_mat_vec_k45_planar_wide(
@@ -1850,6 +1856,39 @@ static void ggml_mul_mat_vec_q8_dispatch(
     default:
       TORCH_CHECK(false, "Unsupported GGUF MMVQ weight type: ", type);
   }
+}
+
+template <typename scalar_t>
+static void ggml_mul_mat_vec_q8_dispatch(
+    const void* W, const void* quant_X, scalar_t* dst, int col, int row,
+    int vecs, int64_t type, cudaStream_t stream, int dst_stride) {
+  // Planar kernels consume at most four vectors. Keep the original weight
+  // pointer (layout registry key) and advance the padded Q8_1 input and
+  // the full output stride, including for shards of a merged projection.
+  if (vecs > 4) {
+    const bool planar = type >= 12 && type <= 14 && planar_k_enabled() &&
+                        gguf_planar_is_planar(W);
+    bool tile_iq = false;
+#if defined(USE_ROCM)
+    if (vecs <= 8 && ((type >= 16 && type <= 23) || type == 29)) {
+      const auto* props = at::cuda::getCurrentDeviceProperties();
+      tile_iq = std::string(props->gcnArchName).find("gfx906") == 0;
+    }
+#endif
+    if (planar || tile_iq) {
+      const int blocks = ((col + 511) / 512 * 512) / QK8_1;
+      const auto* input = static_cast<const block_q8_1*>(quant_X);
+      for (int start = 0; start < vecs; start += 4) {
+        ggml_mul_mat_vec_q8_tile(W, input + start * blocks,
+                                dst + start * dst_stride, col, row,
+                                std::min(4, vecs - start), type, stream,
+                                dst_stride);
+      }
+      return;
+    }
+  }
+  ggml_mul_mat_vec_q8_tile(W, quant_X, dst, col, row, vecs, type, stream,
+                          dst_stride);
 }
 
 static bool gguf_sharded_group_same_type_enabled() {
@@ -2644,6 +2683,85 @@ void ggml_mul_mat_vec_q8_out(torch::Tensor W, torch::Tensor quant_X,
   });
 }
 
+#ifdef USE_ROCM
+namespace {
+constexpr int kGroupSize = 4;
+constexpr int kRowsPerWave = 4;
+
+struct Q8ProjectionGroup {
+  const void* weights[kGroupSize];
+  c10::Half* outputs[kGroupSize];
+  int rows[kGroupSize];
+};
+
+// All lanes in a wave select the same projection. Write each result with
+// its own stride so consumers need no copies after a multi-token verify.
+__global__ void mul_mat_vec_q8_0_group(Q8ProjectionGroup group,
+                                       const void* quant_x, int cols,
+                                       int vecs) {
+  int first_row = blockIdx.x * kRowsPerWave;
+  int index = 0;
+  #pragma unroll
+  for (int i = 0; i < kGroupSize - 1; ++i) {
+    if (first_row < group.rows[i]) break;
+    first_row -= group.rows[i];
+    ++index;
+  }
+  compute_q8_0_q8_1_row_tile<c10::Half, kRowsPerWave>(
+      group.weights[index], quant_x, group.outputs[index], cols,
+      group.rows[index], vecs, group.rows[index], first_row);
+}
+}  // namespace
+
+std::vector<torch::Tensor> ggml_mul_mat_vec_a8_q8_0_group(
+    at::TensorList weights, torch::Tensor X) {
+  TORCH_CHECK(weights.size() == kGroupSize, "Expected four Q8_0 weights");
+  TORCH_CHECK(X.is_cuda() && X.is_contiguous() && X.dim() == 2 &&
+                  X.scalar_type() == at::kHalf,
+              "Expected a contiguous FP16 GPU matrix");
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
+  TORCH_CHECK(
+      std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
+          .starts_with("gfx906"),
+      "Grouped Q8_0 projection requires gfx906");
+  constexpr auto max_index = std::numeric_limits<int>::max();
+  const auto vecs = X.size(0);
+  const auto cols = X.size(1);
+  TORCH_CHECK(vecs >= 1 && vecs <= 4 && cols > 0 && cols % QK8_0 == 0 &&
+                  cols <= max_index / vecs - 511,
+              "Invalid grouped Q8_0 input shape");
+  const auto blocks = cols / QK8_0;
+  Q8ProjectionGroup group;
+  std::vector<torch::Tensor> outputs;
+  outputs.reserve(kGroupSize);
+  int64_t total_rows = 0;
+  for (int i = 0; i < kGroupSize; ++i) {
+    const auto& weight = weights[i];
+    TORCH_CHECK(weight.device() == X.device() && weight.is_contiguous() &&
+                    weight.dim() == 2 && weight.scalar_type() == at::kByte &&
+                    weight.size(1) == blocks * sizeof(block_q8_0) &&
+                    weight.storage_offset() % alignof(block_q8_0) == 0,
+                "Invalid Q8_0 projection weight at index ", i);
+    const auto rows = weight.size(0);
+    TORCH_CHECK(rows > 0 && rows % kRowsPerWave == 0 &&
+                    rows <= max_index / blocks && rows <= max_index / vecs &&
+                    rows <= max_index - total_rows,
+                "Invalid Q8_0 projection row count at index ", i);
+    total_rows += rows;
+    outputs.push_back(torch::empty({vecs, rows}, X.options()));
+    group.rows[i] = rows;
+    group.weights[i] = weight.data_ptr();
+    group.outputs[i] = outputs.back().data_ptr<c10::Half>();
+  }
+  const auto quant_x = ggml_quantize_row_q8_1(X);
+  const auto stream = at::cuda::getCurrentCUDAStream().stream();
+  mul_mat_vec_q8_0_group<<<total_rows / kRowsPerWave, WARP_SIZE, 0, stream>>>(
+      group, quant_x.data_ptr(), cols, vecs);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return outputs;
+}
+#endif
+
 torch::Tensor ggml_mul_mat_vec_q8_0_fast(torch::Tensor W, torch::Tensor quant_X,
                                          int64_t row, int64_t col,
                                          at::ScalarType dtype) {
@@ -3008,7 +3126,12 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
   auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
   at::Tensor Y = torch::empty({batch, row}, options);
-  Y.zero_();
+  const char* force_q8_0_mmq_zero =
+      std::getenv("VLLM_GGUF_Q8_0_MMQ_ZERO_OUTPUT");
+  if (type != 8 ||
+      (force_q8_0_mmq_zero != nullptr && force_q8_0_mmq_zero[0] == '1')) {
+    Y.zero_();
+  }
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
   at::Tensor quant_X = torch::empty({batch, padded / 32 * 9}, options);
@@ -3016,6 +3139,18 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
     quantize_row_q8_1_cuda((scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(),
                            col, batch, stream);
 
+#ifdef USE_ROCM
+    if (type >= 12 && type <= 14 && X.scalar_type() == at::kHalf &&
+        batch > 8 && batch <= 32 && row >= 512 && row <= 8192 &&
+        row % 32 == 0 && col == padded && col > 0 &&
+        !gguf_mmq_gridswap_enabled() && gguf_planar_is_planar(W.data_ptr()) &&
+        std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
+            .starts_with("gfx906")) {
+      ggml_small_planar_mmq(W.data_ptr(), quant_X.data_ptr(), Y.data_ptr(),
+                            type, batch, row, col, stream);
+      return;
+    }
+#endif
     switch (type) {
       case 2:
         ggml_mul_mat_q4_0_q8_1_cuda(
@@ -3038,6 +3173,18 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
             (scalar_t*)Y.data_ptr(), col, row, batch, padded, row, stream);
         break;
       case 8:
+#ifdef USE_ROCM
+        if (X.scalar_type() == at::kHalf && batch >= 4096 && batch <= 8192 &&
+            batch % 64 == 0 && row >= 512 && row % 128 == 0 && col == padded &&
+            col > 0 &&
+            std::string_view(
+                at::cuda::getCurrentDeviceProperties()->gcnArchName)
+                .starts_with("gfx906")) {
+          ggml_q8_prefill(W.data_ptr(), quant_X.data_ptr(), Y.data_ptr(), batch,
+                          row, col, stream);
+          break;
+        }
+#endif
         ggml_mul_mat_q8_0_q8_1_cuda(
             (void*)W.data_ptr(), (void*)quant_X.data_ptr(),
             (scalar_t*)Y.data_ptr(), col, row, batch, padded, row, stream);
@@ -3119,14 +3266,35 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
   return Y;
 }
 
-torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
-                          torch::Tensor W,  // expert weights
-                          torch::Tensor sorted_token_ids,
-                          torch::Tensor expert_ids,
-                          torch::Tensor num_tokens_post_padded, int64_t type,
-                          int64_t row, int64_t top_k, int64_t tokens,
-                          int64_t block_size, bool fused_silu,
-                          std::optional<torch::Tensor> quant_x) {
+// The contiguous output can occupy a gap between two expert bands. ATen's
+// generic overlap check returns TooHard for these strided weight views.
+static bool ggml_moe_output_disjoint(const at::Tensor& output,
+                                     const at::Tensor& input,
+                                     bool expert_bands = false) {
+  if (output.numel() == 0 || input.numel() == 0) return true;
+  if (!expert_bands && !input.is_contiguous()) return false;
+  const auto dst = reinterpret_cast<uintptr_t>(output.data_ptr());
+  const auto src = reinterpret_cast<uintptr_t>(input.data_ptr());
+  if (dst < src) return output.nbytes() <= src - dst;
+  const auto offset = dst - src;
+  if (!expert_bands) return offset >= input.nbytes();
+
+  const size_t stride = input.stride(0);
+  const size_t expert = offset / stride;
+  if (expert >= static_cast<size_t>(input.size(0))) return true;
+  const size_t within = offset % stride;
+  const size_t band_bytes = input.nbytes() / input.size(0);
+  if (within < band_bytes) return false;
+  return expert + 1 == static_cast<size_t>(input.size(0)) ||
+         output.nbytes() <= stride - within;
+}
+
+void ggml_moe_a8_out(torch::Tensor X, torch::Tensor W,
+                     torch::Tensor sorted_token_ids, torch::Tensor expert_ids,
+                     torch::Tensor num_tokens_post_padded, torch::Tensor Y,
+                     int64_t type, int64_t row, int64_t top_k, int64_t tokens,
+                     int64_t block_size, bool fused_silu,
+                     std::optional<torch::Tensor> quant_x) {
   TORCH_CHECK(block_size == 0 || block_size == 32 || block_size == 64,
               "GGUF MoE block_size must be 0 (legacy), 32, or 64");
   TORCH_CHECK(block_size == 0 || X.scalar_type() == at::ScalarType::Half,
@@ -3141,9 +3309,24 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
   }
   int64_t padded = (col + 512 - 1) / 512 * 512;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
-  auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
-  at::Tensor Y = torch::empty({tokens * top_k, row}, options);
-  Y.zero_();
+  TORCH_CHECK(
+      Y.is_cuda() && Y.device() == X.device() && Y.device() == W.device() &&
+          Y.scalar_type() == X.scalar_type() && Y.is_contiguous() &&
+          Y.dim() == 2 && Y.size(0) == tokens * top_k && Y.size(1) == row,
+      "GGUF MoE output must be contiguous [tokens * top_k, row] "
+      "with the input GPU and dtype");
+  TORCH_CHECK(W.scalar_type() == at::kByte && W.dim() == 3 &&
+                  W.size(1) == row && W.stride(2) == 1 &&
+                  W.stride(1) == W.size(2) && W.stride(0) > 0 &&
+                  W.stride(0) >= row * W.size(2) &&
+                  W.stride(0) <= std::numeric_limits<int>::max(),
+              "GGUF MoE requires contiguous packed rows per expert");
+  TORCH_CHECK(ggml_moe_output_disjoint(Y, W, true) &&
+                  ggml_moe_output_disjoint(Y, X) &&
+                  ggml_moe_output_disjoint(Y, sorted_token_ids) &&
+                  ggml_moe_output_disjoint(Y, expert_ids) &&
+                  ggml_moe_output_disjoint(Y, num_tokens_post_padded),
+              "GGUF MoE output must not overlap inputs or expert weights");
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   at::Tensor quant_X;
   if (quant_x.has_value()) {
@@ -3155,10 +3338,14 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
     TORCH_CHECK(quant_X.dim() == 2 && quant_X.size(0) == tokens &&
                     quant_X.size(1) == padded / 32 * 9,
                 "GGUF MoE quant_x has incorrect shape");
+    TORCH_CHECK(ggml_moe_output_disjoint(Y, quant_X),
+                "GGUF MoE output must not overlap quant_x");
   } else {
-    options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
+    auto options =
+        torch::TensorOptions().dtype(torch::kInt32).device(W.device());
     quant_X = torch::empty({tokens, padded / 32 * 9}, options);
   }
+  Y.zero_();
   VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_moe_a8", [&] {
     if (!quant_x.has_value()) {
       if (fused_silu) {
@@ -3322,6 +3509,19 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
         break;
     }
   });
+}
+
+torch::Tensor ggml_moe_a8(torch::Tensor X, torch::Tensor W,
+                          torch::Tensor sorted_token_ids,
+                          torch::Tensor expert_ids,
+                          torch::Tensor num_tokens_post_padded, int64_t type,
+                          int64_t row, int64_t top_k, int64_t tokens,
+                          int64_t block_size, bool fused_silu,
+                          std::optional<torch::Tensor> quant_x) {
+  auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
+  at::Tensor Y = torch::empty({tokens * top_k, row}, options);
+  ggml_moe_a8_out(X, W, sorted_token_ids, expert_ids, num_tokens_post_padded, Y,
+                  type, row, top_k, tokens, block_size, fused_silu, quant_x);
   return Y;
 }
 
@@ -3330,6 +3530,16 @@ static void launch_gguf_moe_vec(
     const void* weights, const void* quantized, scalar_t* output,
     const int* expert_ids, int top_k, int tokens, int cols, int rows,
     int quant_stride, cudaStream_t stream, int64_t type) {
+#ifdef USE_ROCM
+  if constexpr (std::is_same_v<scalar_t, c10::Half>) {
+    if (tokens >= 1 && tokens <= 4 && top_k > 1 && tokens * top_k <= 64 &&
+        try_moe_vec_striped<Indirect>(weights, quantized, output, expert_ids,
+                                      top_k, tokens, cols, rows, quant_stride,
+                                      stream, type)) {
+      return;
+    }
+  }
+#endif
   switch (type) {
     case 2:
       moe_vec_q4_0_q8_1_cuda<scalar_t, Indirect>(
@@ -3548,222 +3758,6 @@ torch::Tensor ggml_moe_q8_vec(torch::Tensor quant_X,  // input
         tokens, col, row, quant_X.stride(0), stream, type);
   });
   return Y;
-}
-
-template <typename scalar_t, typename weight_t, int qk, int qi,
-          typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
-static __global__ void moe_vec_q_weighted_sum(
-    const void* __restrict__ vx, const void* __restrict__ vy,
-    const weight_t* __restrict__ weights, scalar_t* __restrict__ dst,
-    const int* __restrict__ topk_ids, const int topk, const int ncols,
-    const int nrows, const int token_stride) {
-  const int row = blockIdx.x * blockDim.y + threadIdx.y;
-  const int token = blockIdx.z;
-
-  if (row >= nrows) {
-    return;
-  }
-
-  const int blocks_per_row = ncols / qk;
-  const int blocks_per_warp = vdr * WARP_SIZE / qi;
-  scalar_t total = static_cast<scalar_t>(0.0f);
-
-  for (int k = 0; k < topk; ++k) {
-    const int flat_idx = token * topk + k;
-    const int expert = topk_ids[flat_idx];
-    if (expert < 0) {
-      continue;
-    }
-    const block_q_t* x =
-        ((const block_q_t*)vx) + expert * nrows * blocks_per_row;
-    const block_q8_1* y =
-        (const block_q8_1*)(((const int*)vy) + flat_idx * token_stride);
-
-    float partial = 0.0f;
-    for (int i = threadIdx.x / (qi / vdr); i < blocks_per_row;
-         i += blocks_per_warp) {
-      const int ibx = row * blocks_per_row + i;
-      const int iby = i * (qk / QK8_1);
-      const int iqs = vdr * (threadIdx.x % (qi / vdr));
-      partial += vec_dot_q_cuda(&x[ibx], &y[iby], iqs);
-    }
-
-#pragma unroll
-    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
-      partial += VLLM_SHFL_XOR_SYNC(partial, mask);
-    }
-
-    const scalar_t value = static_cast<scalar_t>(partial);
-    const float weight = static_cast<float>(weights[flat_idx]);
-    const scalar_t product =
-        static_cast<scalar_t>(static_cast<float>(value) * weight);
-    total += product;
-  }
-
-  if (threadIdx.x == 0) {
-    dst[token * nrows + row] = total;
-  }
-}
-
-template <typename scalar_t, typename weight_t, int qk, int qi,
-          typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
-static void moe_vec_q_weighted_sum_cuda(
-    const void* vx, const void* vy, const weight_t* weights, scalar_t* dst,
-    const int* topk_ids, const int top_k, const int tokens, const int ncols,
-    const int nrows, const int token_stride, cudaStream_t stream) {
-  const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
-  const dim3 block_nums(block_num_y, 1, tokens);
-  const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
-  moe_vec_q_weighted_sum<scalar_t, weight_t, qk, qi, block_q_t, vdr,
-                         vec_dot_q_cuda>
-      <<<block_nums, block_dims, 0, stream>>>(
-          vx, vy, weights, dst, topk_ids, top_k, ncols, nrows, token_stride);
-}
-
-template <typename scalar_t, typename weight_t>
-static void ggml_moe_q8_vec_weighted_sum_dispatch(
-    const void* W, const void* quant_X, const weight_t* weights, scalar_t* dst,
-    const int* topk_ids, int top_k, int tokens, int64_t type, int row, int col,
-    int token_stride, cudaStream_t stream) {
-  switch (type) {
-    case 2:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK4_0, QI4_0,
-                                  block_q4_0, VDR_Q4_0_Q8_1_MMVQ,
-                                  vec_dot_q4_0_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 3:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK4_0, QI4_1,
-                                  block_q4_1, VDR_Q4_1_Q8_1_MMVQ,
-                                  vec_dot_q4_1_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 6:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK5_0, QI5_0,
-                                  block_q5_0, VDR_Q5_0_Q8_1_MMVQ,
-                                  vec_dot_q5_0_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 7:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK5_1, QI5_1,
-                                  block_q5_1, VDR_Q5_1_Q8_1_MMVQ,
-                                  vec_dot_q5_1_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 8:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK8_0, QI8_0,
-                                  block_q8_0, VDR_Q8_0_Q8_1_MMVQ,
-                                  vec_dot_q8_0_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 10:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI2_K,
-                                  block_q2_K, VDR_Q2_K_Q8_1_MMVQ,
-                                  vec_dot_q2_K_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 11:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI3_K,
-                                  block_q3_K, VDR_Q3_K_Q8_1_MMVQ,
-                                  vec_dot_q3_K_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 12:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI4_K,
-                                  block_q4_K, VDR_Q4_K_Q8_1_MMVQ,
-                                  vec_dot_q4_K_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 13:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI5_K,
-                                  block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
-                                  vec_dot_q5_K_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 14:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI6_K,
-                                  block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
-                                  vec_dot_q6_K_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 16:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI2_XXS,
-                                  block_iq2_xxs, 1, vec_dot_iq2_xxs_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 17:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI2_XS,
-                                  block_iq2_xs, 1, vec_dot_iq2_xs_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 18:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI3_XXS,
-                                  block_iq3_xxs, 1, vec_dot_iq3_xxs_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 19:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI1_S,
-                                  block_iq1_s, 1, vec_dot_iq1_s_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 20:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK4_NL, QI4_NL,
-                                  block_iq4_nl, VDR_Q4_0_Q8_1_MMVQ,
-                                  vec_dot_iq4_nl_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 21:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI3_XS,
-                                  block_iq3_s, 1, vec_dot_iq3_s_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 22:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI2_S,
-                                  block_iq2_s, 1, vec_dot_iq2_s_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 23:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI4_XS,
-                                  block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ,
-                                  vec_dot_iq4_xs_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 29:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK_K, QI1_M,
-                                  block_iq1_m, 1, vec_dot_iq1_m_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    case 42:
-      moe_vec_q_weighted_sum_cuda<scalar_t, weight_t, QK2_0, QI2_0,
-                                  block_q2_0, VDR_Q2_0_Q8_1_MMVQ,
-                                  vec_dot_q2_0_q8_1>(
-          W, quant_X, weights, dst, topk_ids, top_k, tokens, col, row,
-          token_stride, stream);
-      break;
-    default:
-      TORCH_CHECK(false,
-                  "Unsupported GGUF MoE weighted MMVQ quantization type: ",
-                  type);
-  }
 }
 
 torch::Tensor ggml_moe_q8_vec_weighted_sum(

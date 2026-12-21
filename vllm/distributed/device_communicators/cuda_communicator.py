@@ -34,6 +34,8 @@ NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
+    use_process_group_all_reduce = False
+
     def __init__(
         self,
         cpu_group: ProcessGroup,
@@ -188,6 +190,28 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 ),
                 register_graph_buffers=register,
             )
+
+        if (
+            is_tp
+            and self.world_size > 1
+            and current_platform.is_rocm()
+            and tcp_store_group is None
+            and self.device_group is not None
+        ):
+            # Custom all-reduce handles the supported small-message fast path.
+            # Use RCCL PG for the fallback on gfx906 because PyNccl all-reduce
+            # can stall across gfx906 group sizes and message sizes.
+            arch = torch.cuda.get_device_properties(self.device).gcnArchName
+            use_pg = (
+                self.pynccl_comm is None
+                or self.pynccl_comm.disabled
+                or arch.partition(":")[0] == "gfx906"
+            )
+            flag = torch.tensor(int(use_pg), dtype=torch.int32, device="cpu")
+            torch.distributed.all_reduce(
+                flag, op=torch.distributed.ReduceOp.MAX, group=self.cpu_group
+            )
+            self.use_process_group_all_reduce = bool(flag.item())
 
         # AITER custom all-gather/reduce-scatter DP-attention dispatch/combine.
         # AITER requires a torch.distributed-registered group and exchanges IPC
@@ -358,6 +382,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "CUSTOM",
             "SYMM_MEM",
             "PYNCCL",
+            "TORCH_PG",
         ]
         enabled_ar_backends: list[str] = []
         if (
@@ -403,7 +428,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("CUSTOM")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
             enabled_ar_backends.append("SYMM_MEM")
-        if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
+        if self.use_process_group_all_reduce:
+            enabled_ar_backends.append("TORCH_PG")
+        elif self.pynccl_comm is not None and not self.pynccl_comm.disabled:
             enabled_ar_backends.append("PYNCCL")
 
         logger.info_once(
@@ -490,7 +517,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             assert out is not None
             return out
         pynccl_comm = self.pynccl_comm
-        if pynccl_comm is None or pynccl_comm.disabled:
+        if (
+            self.use_process_group_all_reduce
+            or pynccl_comm is None
+            or pynccl_comm.disabled
+        ):
             out = input_.clone()
             torch.distributed.all_reduce(out, group=self.device_group)
             return out

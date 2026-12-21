@@ -30,8 +30,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     LinearBase,
     LinearMethodBase,
+    MergedColumnParallelLinear,
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization import QuantizationMethods
@@ -45,6 +47,7 @@ from vllm.model_executor.layers.quantization.gguf_moe_staging import (
     get_gguf_moe_staging,
     use_gfx906_gguf_expert_cache,
 )
+from vllm.model_executor.layers.utils import use_gfx906_prefill_gemv
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
@@ -246,7 +249,9 @@ def _gguf_repack_iq4_xs_to_q8_0_enabled() -> bool:
 
 @lru_cache(maxsize=1)
 def _gguf_moe_mmq_min_tokens() -> int:
-    return max(1, _env_int("VLLM_GGUF_MOE_MMQ_MIN_TOKENS", 5))
+    # Sparse decode routes leave most grouped MMQ tiles empty.
+    default = 9 if _gguf_gfx906_small_batch_mmvq_enabled() else 5
+    return max(1, _env_int("VLLM_GGUF_MOE_MMQ_MIN_TOKENS", default))
 
 
 @lru_cache(maxsize=1)
@@ -844,6 +849,7 @@ class GGUFConfig(QuantizationConfig):
     def __init__(self, unquantized_modules: list[str] | None = None) -> None:
         super().__init__()
         self.unquantized_modules = unquantized_modules or []
+        self.shared_expert_blocks: dict[int, int] = {}
 
     def __repr__(self) -> str:
         return "GGUFConfig()"
@@ -1028,9 +1034,8 @@ def _gguf_moe_prefill_token_tile(
 
     if not on_gfx906() or routed_tokens < 24 * experts:
         return 0
-    # Padding dominates sparse groups. Q4_K keeps its faster original tile;
-    # Q8_0 also retains it until a wider shape has a measured advantage.
-    if quant_type in (8, 12):
+    # Q4_K gains from wider tiles only with full 128-row output groups.
+    if quant_type == WeightType.Q8_0 or (quant_type == WeightType.Q4_K and rows % 128):
         return 0
     # The shared Q8 value/scale load makes the 32-token IQ4_NL tile
     # faster on short projections even with fewer routes per expert.
@@ -1040,13 +1045,44 @@ def _gguf_moe_prefill_token_tile(
         and routed_tokens >= 32 * experts
     ):
         return 32
-    if quant_type in (2, 3, 10, 13, 14, 20, 23) and routed_tokens < 48 * experts:
+    if quant_type in (2, 3, 10, 12, 13, 14, 20, 23) and routed_tokens < 48 * experts:
         return 0
+    # Amortize unpacking across 64 routes when padding is a small fraction
+    # of the batch. Both projections can reuse the same route alignment.
+    if routed_tokens >= max(32768, 192 * experts) and (
+        (quant_type in (12, 13) and x.shape[1] == 2048 and rows == 1024)
+        or (quant_type in (13, 14) and x.shape[1] == 512 and rows in (1024, 2048))
+    ):
+        return 64
     # Q4/Q5 reuse packed blocks efficiently across 64 tokens. IQ/K loaders
     # expand blocks in LDS and favor 32 tokens under uneven expert routing.
     if quant_type in (2, 3, 6, 7):
         return 64
     return 32
+
+
+def _pad_gfx906_prefill_input(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # Dense GDN output projections have 8 KiB rows on both sides of the
+    # GEMM. Offset the activation pitch by a cache line for large prefills.
+    if (
+        x.ndim == 2
+        and 4096 <= x.shape[0] <= 8192
+        and weight.shape == (2048, 4096)
+        and x.dtype == weight.dtype == torch.float16
+        and x.is_cuda
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and current_platform.is_rocm()
+    ):
+        from vllm.platforms.rocm import on_gfx906
+
+        if on_gfx906():
+            from vllm.model_executor.layers.utils import cache_aliasing_pad_elems
+
+            pad = cache_aliasing_pad_elems(x.shape[1], x.element_size())
+            padded = x.new_empty((x.shape[0], x.shape[1] + pad))
+            return padded[:, : x.shape[1]].copy_(x)
+    return x
 
 
 def _iq_mmq_beats_dequant(
@@ -1069,6 +1105,24 @@ def _iq_mmq_beats_dequant(
     return x.shape[1] > qweight.shape[0]
 
 
+def _use_gfx906_prefill_mmvq(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    # A 64-token MMQ tile underfills the GPU for short, narrow projections.
+    rows = weight.shape[0]
+    return (
+        8 < x.shape[0] <= (64 if rows <= 512 else 32)
+        and 32 <= rows <= 1024
+        and x.shape[1] == 2048
+        and x.dtype == torch.float16
+        and x.is_cuda
+        and x.device == weight.device
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and _gguf_gfx906_small_batch_mmvq_enabled()
+        and _gguf_gfx906_mmvq_max_batch() == 8
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
 def _fused_mul_mat_gguf(
     x: torch.Tensor, qweight: torch.Tensor, qweight_type: int
 ) -> torch.Tensor:
@@ -1083,8 +1137,11 @@ def _fused_mul_mat_gguf(
             envs.VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV
             and current_platform.is_rocm()
             and x.ndim == 2
-            and x.shape[0] <= 4
-            and qweight.shape in ((2560, 3072), (2048, 4096))
+            and x.shape[0] <= 32
+            and qweight.ndim == 2
+            and 1024 <= qweight.shape[0] <= 8192
+            and 512 <= qweight.shape[1] <= 8192
+            and qweight.shape[1] % 8 == 0
             and x.shape[1] == qweight.shape[1]
             and x.dtype == qweight.dtype == torch.float16
             and x.device == qweight.device
@@ -1093,7 +1150,15 @@ def _fused_mul_mat_gguf(
         ):
             from vllm.platforms.rocm import on_gfx906
 
-            if on_gfx906():
+            if on_gfx906() and (
+                x.shape[0] <= 8
+                or (
+                    not envs.VLLM_BATCH_INVARIANT
+                    and use_gfx906_prefill_gemv(
+                        x.shape[0], qweight.shape[0], qweight.shape[1]
+                    )
+                )
+            ):
                 if (
                     not torch.compiler.is_compiling()
                     and type(x) is torch.Tensor
@@ -1105,7 +1170,7 @@ def _fused_mul_mat_gguf(
                 return torch.ops.vllm.qwen4_exp_gemv_gfx906(x, qweight)
         if ENABLE_GGUF_LINEAR_PROFILE:
             _gguf_linear_profile_hit("single_unquantized", x, [qweight], [qweight_type])
-        return x @ qweight.T
+        return _pad_gfx906_prefill_input(x, qweight) @ qweight.T
     if ENABLE_GGUF_FORCE_DEQUANT_MATMUL:
         if ENABLE_GGUF_LINEAR_PROFILE:
             _gguf_linear_profile_hit(
@@ -1130,6 +1195,10 @@ def _fused_mul_mat_gguf(
             )
         else:
             y = ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
+    elif qweight_type == WeightType.Q8_0 and _use_gfx906_prefill_mmvq(x, qweight):
+        if ENABLE_GGUF_LINEAR_PROFILE:
+            _gguf_linear_profile_hit("prefill_mmvq", x, [qweight], [qweight_type])
+        y = ops.ggml_mul_mat_vec_a8(qweight, x, qweight_type, qweight.shape[0])
     # Use MMQ Kernel if it's available (standard + k-quants); the shape-gated
     # i-quant kernels fall back to dequantize on shapes where the fp16 GEMM
     # path is faster
@@ -1284,14 +1353,21 @@ except AttributeError as error:
 
 
 def _mmvq_safe_batch(qweight: torch.Tensor, qweight_type: int) -> int:
-    # the planar MMVQ kernels only accept up to 4 activation rows; larger
-    # batches must fall through to the MMQ path, otherwise a packed weight
-    # would be read by an original-layout kernel and silently corrupt outputs
+    # The native dispatcher tiles planar inputs into groups of four and
+    # preserves the packed layout for the second tile.
     planar_cap = (
         _gguf_planar_k_enabled() and int(qweight_type) in _gguf_planar_k_types()
     )
     if qweight_type in IMATRIX_QUANT_TYPES:
         cap = 8 if qweight.shape[0] > 5120 else 16
+    elif (
+        planar_cap or qweight_type == WeightType.Q8_0
+    ) and _gguf_gfx906_small_batch_mmvq_enabled():
+        # TP shrinks the local projection, but up to eight rows still benefit
+        # from MMVQ on gfx906 even below the large-output threshold.
+        if planar_cap:
+            return min(8, _gguf_gfx906_mmvq_max_batch())
+        cap = _gguf_gfx906_mmvq_max_batch()
     elif qweight.shape[0] > 5120:
         if qweight_type in MMQ_QUANT_TYPES and _gguf_gfx906_small_batch_mmvq_enabled():
             if qweight_type in {WeightType.Q4_0, WeightType.Q4_1, WeightType.Q4_K}:
@@ -1649,6 +1725,116 @@ try:
 
 except AttributeError as error:
     raise error
+
+
+def _gguf_q8_qkv(
+    x: torch.Tensor, weight: torch.Tensor, sizes: list[int]
+) -> torch.Tensor:
+    # Decode uses one MMVQ. Keep the original per-shard dispatch on prefill:
+    # narrow K/V can use MMVQ while Q uses MMQ, with different rounding.
+    qtype = int(WeightType.Q8_0)
+    if 1 <= x.shape[0] <= min(4, _gguf_gfx906_mmvq_max_batch()):
+        return _fused_mul_mat_gguf(x, weight, qtype)
+    return torch.cat(
+        [_fused_mul_mat_gguf(x, w, qtype) for w in weight.split(sizes)], dim=1
+    )
+
+
+def _gguf_q8_qkv_fake(
+    x: torch.Tensor, weight: torch.Tensor, sizes: list[int]
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="_gguf_q8_qkv",
+    op_func=_gguf_q8_qkv,
+    fake_impl=_gguf_q8_qkv_fake,
+)
+
+
+def _gguf_gdn_projections(
+    x: torch.Tensor, weights: list[torch.Tensor]
+) -> list[torch.Tensor]:
+    # Keep the row-count decision inside the op. Prefill and verification
+    # share a compiled graph, but only verification fits in one wave tile.
+    if (
+        1 <= x.shape[0] <= min(4, _gguf_gfx906_mmvq_max_batch())
+        and x.is_contiguous()
+        and all(w.storage_offset() % 2 == 0 for w in weights)
+    ):
+        return torch.ops._C.ggml_mul_mat_vec_a8_q8_0_group(weights, x)
+    return [_fused_mul_mat_gguf(x, w, int(WeightType.Q8_0)) for w in weights]
+
+
+def _gguf_gdn_projections_fake(
+    x: torch.Tensor, weights: list[torch.Tensor]
+) -> list[torch.Tensor]:
+    return [x.new_empty((x.shape[0], w.shape[0])) for w in weights]
+
+
+direct_register_custom_op(
+    op_name="_gguf_gdn_projections",
+    op_func=_gguf_gdn_projections,
+    fake_impl=_gguf_gdn_projections_fake,
+)
+
+
+def try_gguf_gdn_projections(
+    x: torch.Tensor, layers: list[torch.nn.Module]
+) -> list[torch.Tensor] | None:
+    if not current_platform.is_rocm():
+        return None
+    from vllm.platforms.rocm import on_gfx906
+
+    if (
+        len(layers) != 4
+        or x.ndim != 2
+        or x.dtype != torch.float16
+        or not x.is_cuda
+        or not on_gfx906()
+        or not ENABLE_GGUF_GFX906_SMALL_BATCH_MMVQ
+        or not ENABLE_GGUF_GROUPED_SAME_TYPE_MMVQ
+        or ENABLE_GGUF_FORCE_DEQUANT_MATMUL
+        or ENABLE_GGUF_SINGLE_MMVQ_Q8_CACHE
+        or ENABLE_GGUF_Q8_0_FAST_MMVQ
+        or ENABLE_GGUF_SHARED_ACTIVATION
+        or ENABLE_GGUF_LINEAR_PROFILE
+        or _env_int("VLLM_GGUF_Q8_0_ROW_TILE", 4) != 4
+        or _env_int("VLLM_GGUF_Q8_0_ROW_TILE_MIN_ROWS", 2048) != 2048
+        or not hasattr(torch.ops._C, "ggml_mul_mat_vec_a8_q8_0_group")
+    ):
+        return None
+
+    block_size, type_size = gguf.GGML_QUANT_SIZES[WeightType.Q8_0]
+    weights = []
+    for layer in layers:
+        # Only bypass plain, local linears with a fully packed single type.
+        # Wrappers (e.g. LoRA), bias and TP gathers need their own forward.
+        if (
+            type(layer) not in (ColumnParallelLinear, MergedColumnParallelLinear)
+            or type(layer.quant_method) is not GGUFLinearMethod
+            or layer.bias is not None
+            or layer.gather_output
+            or getattr(layer, "use_dense_gguf_fallback", False)
+        ):
+            return None
+        desc = getattr(layer, "_gguf_eager_mmvq", None)
+        if desc is None or desc[1] != WeightType.Q8_0:
+            return None
+        weight = desc[0]
+        if (
+            weight is not layer.qweight
+            or weight.device != x.device
+            or weight.dtype != torch.uint8
+            or not weight.is_contiguous()
+            or weight.shape[0] % 4
+            or weight.shape[0] == 0
+            or weight.shape[1] * block_size != x.shape[1] * type_size
+        ):
+            return None
+        weights.append(weight)
+    return torch.ops.vllm._gguf_gdn_projections(x, weights)
 
 
 def _get_grouped_gguf_mmvq_plan(
@@ -2062,6 +2248,15 @@ def try_gguf_sigmoid_gated_out_proj_mmvq(
     return out
 
 
+def _decode_staging_widths(auto: bool, decode_limit: int) -> tuple[int, ...]:
+    flag = "VLLM_GGUF_MOE_DECODE_STAGING"
+    if flag not in os.environ:
+        return (3,) if auto and decode_limit >= 3 else ()
+    if _env_flag(flag, False):
+        return tuple(range(2, min(4, decode_limit) + 1))
+    return ()
+
+
 def _fused_moe_gguf(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -2145,6 +2340,10 @@ def _fused_moe_gguf(
                     )
                 ):
                     expert_cache = get_gguf_expert_cache(x.device)
+                    staging_widths = _decode_staging_widths(
+                        expert_cache_auto_staging, expert_cache_decode_tokens
+                    )
+                    expert_cache.decode_staging_widths.update(staging_widths)
                     entry = expert_cache.observe(
                         w1,
                         w2,
@@ -2162,11 +2361,9 @@ def _fused_moe_gguf(
                     ):
                         pointers = entry.pointers
                         assert expert_cache is not None
-                        if num_tokens > 1 and _env_flag(
-                            "VLLM_GGUF_MOE_DECODE_STAGING",
-                            expert_cache_auto_staging
-                            and num_tokens == 3
-                            and expert_cache.prefers_decode_staging(),
+                        if num_tokens in staging_widths and (
+                            "VLLM_GGUF_MOE_DECODE_STAGING" in os.environ
+                            or expert_cache.prefers_decode_staging()
                         ):
                             pointers = expert_cache.stage_decode_misses(entry, topk_ids)
                         return torch.ops._C.ggml_moe_decode_silu(
@@ -2354,6 +2551,11 @@ def _fused_moe_gguf_impl(
             qweight_type2,
         )
         alignments: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        loan = None
+        if w2_mmq and is_forward_context_available():
+            loan = get_forward_context().additional_kwargs.get(
+                "gguf_resident_workspace"
+            )
 
         def mmq(
             inp,
@@ -2363,6 +2565,7 @@ def _fused_moe_gguf_impl(
             product_top_k,
             tokens,
             quant_x=None,
+            output=None,
         ):
             token_tile = _gguf_moe_prefill_token_tile(
                 inp, weight_type, topk_ids.numel(), E, weight.shape[1]
@@ -2372,6 +2575,11 @@ def _fused_moe_gguf_impl(
                 alignments[block_size] = timer.record(
                     "align", lambda: moe_align_block_size(topk_ids, block_size, E)
                 )
+            if quant_x is not None and loan is not None:
+                shape = (tokens * product_top_k, weight.shape[1])
+                scratch = loan.borrow(w1, shape[0] * shape[1] * x.element_size())
+                if scratch is not None:
+                    output = scratch.view(x.dtype).view(shape)
             return ops.ggml_moe_a8(
                 inp,
                 staging.stage(weight, offloaded) if staging is not None else weight,
@@ -2382,6 +2590,7 @@ def _fused_moe_gguf_impl(
                 tokens,
                 block_size=token_tile,
                 quant_x=quant_x,
+                output=output,
             )
 
         out = timer.record(
@@ -2407,25 +2616,56 @@ def _fused_moe_gguf_impl(
             and _env_flag("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", True)
         )
         quant_x = None
+        down_rows = w2.shape[1]
+        band_rows = _gguf_moe_down_rows(x, down_rows, top_k) if w2_mmq else down_rows
+        band_output = None
         if w2_mmq:
-            # Down only consumes Q8_1. Free the floating routed gate/up
-            # activations before allocating the down output.
-            if fused_silu:
-                quant_x = timer.record(
-                    "quant_w2", lambda: ops.ggml_silu_and_mul_quantize_row_q8_1(out)
-                )
-                input_cols = out.shape[1] // 2
-            else:
+            if not fused_silu:
                 out = timer.record("act", lambda: act(out))
-                quant_x = timer.record(
-                    "quant_w2", lambda: ops.ggml_quantize_row_q8_1(out)
+            input_cols = out.shape[1] // 2 if fused_silu else out.shape[1]
+
+            def quantize_down():
+                if staging is not None:
+                    cols = _gguf_q8_1_packed_cols(input_cols)
+                    scratch = staging.scratch_after(
+                        w2, w2_offloaded, out.shape[0] * cols * 4
+                    )
+                    if scratch is not None:
+                        packed = scratch.view(torch.int32).view(out.shape[0], cols)
+                        if fused_silu:
+                            ops.ggml_silu_and_mul_quantize_row_q8_1_out(out, packed)
+                        else:
+                            ops.ggml_quantize_row_q8_1_out(out, packed)
+                        return packed
+                if fused_silu:
+                    return ops.ggml_silu_and_mul_quantize_row_q8_1(out)
+                return ops.ggml_quantize_row_q8_1(out)
+
+            quant_x = timer.record("quant_w2", quantize_down)
+            # Down consumes only Q8_1. Reuse the spent gate/up output on the
+            # same stream, reducing each band before the next overwrites it.
+            if (
+                fused_silu
+                and w1_mmq
+                and loan is None
+                and use_weighted_sum
+                and x.shape[1] == 2048
+                and N == 1024
+                and down_rows == 2048
+                and band_rows >= N
+                and topk_ids.numel() >= 32768
+                and qweight_type in (WeightType.Q4_K, WeightType.Q5_K)
+                and qweight_type2 in (WeightType.Q5_K, WeightType.Q6_K)
+                and _gguf_moe_prefill_token_tile(
+                    x, qweight_type, topk_ids.numel(), E, N
                 )
-                input_cols = out.shape[1]
+                and hasattr(torch.ops._C, "ggml_moe_a8_out")
+            ):
+                band_output = out
+                band_rows = N
             out = x.new_empty((0, input_cols))
         else:
             out = timer.record("act", lambda: act(out))
-        down_rows = w2.shape[1]
-        band_rows = _gguf_moe_down_rows(x, down_rows, top_k) if w2_mmq else down_rows
         if band_rows < down_rows:
             staged = staging.stage(w2, w2_offloaded) if staging is not None else w2
             result = torch.empty_like(x)
@@ -2440,6 +2680,7 @@ def _fused_moe_gguf_impl(
                     1,
                     num_tokens * top_k,
                     quant_x=quant_x,
+                    output=band_output,
                 )
                 reduced = (
                     result[:, start : start + width]
@@ -3144,6 +3385,27 @@ class GGUFLinearMethod(LinearMethodBase):
             )
             # (dim0_start, dim0_end, dim1_size)
             shard_offset_map = dict[str, tuple[int, int, int]]()
+            # GGUF can deliver K before Q. Place uniform Q8 shards in logical
+            # order during the existing copy so one projection can read them.
+            reorder_qkv = (
+                len(shard_id) == len(data_container) == 3
+                and set(shard_id) == {"q", "k", "v"}
+                and [shard_id_map[key] for key in ("q", "k", "v")] != [0, 1, 2]
+                and len(packed_widths) == 1
+                and _gguf_gfx906_small_batch_mmvq_enabled()
+                and ENABLE_GGUF_GROUPED_SAME_TYPE_MMVQ
+                and not ENABLE_GGUF_SHARED_ACTIVATION
+                and not ENABLE_GGUF_FORCE_DEQUANT_MATMUL
+                and not ENABLE_GGUF_Q8_0_FAST_MMVQ
+                and all(
+                    layer.qweight_type.shard_weight_type.get(idx) == WeightType.Q8_0
+                    for idx in shard_id
+                )
+            )
+            if reorder_qkv:
+                ordered = _ordered_gguf_shard_ids(shard_id)
+                data_container[:] = [data_container[shard_id_map[i]] for i in ordered]
+                shard_id_map.update({idx: i for i, idx in enumerate(ordered)})
             for idx in shard_id:
                 id_in_container = shard_id_map[idx]
                 start = sum(x.size(0) for x in data_container[:id_in_container])
@@ -3153,6 +3415,10 @@ class GGUFLinearMethod(LinearMethodBase):
                     padded_data[start:end, :size], data_container[id_in_container]
                 )
                 shard_offset_map[idx] = (start, end, size)
+            if reorder_qkv:
+                set_weight_attrs(
+                    qweight, {"gguf_qkv_sizes": [w.size(0) for w in data_container]}
+                )
             qweight.data_container.clear()
             padded_param = Parameter(padded_data, requires_grad=False)
             set_weight_attrs(padded_param, vars(qweight))
@@ -3305,7 +3571,10 @@ class GGUFLinearMethod(LinearMethodBase):
 
         shard_id = getattr(layer.qweight, "shard_id", [])
 
-        if shard_id:
+        qkv_sizes = getattr(layer.qweight, "gguf_qkv_sizes", None)
+        if qkv_sizes is not None:
+            out = torch.ops.vllm._gguf_q8_qkv(x, layer.qweight, qkv_sizes)
+        elif shard_id:
             full_mmvq = getattr(layer, "_gguf_full_shard_mmvq", None)
             if full_mmvq is not None:
                 # Keep batch-dependent MMVQ/MMQ selection inside the custom
@@ -3369,6 +3638,98 @@ class GGUFLinearMethod(LinearMethodBase):
         if bias is not None:
             out.add_(bias)
         return out
+
+
+def load_gguf_row_shard(layer: LinearBase, weight: torch.Tensor) -> torch.Tensor:
+    """Decode the enclosing blocks once if a TP boundary cuts a packed row."""
+    kind = layer.qweight_type.weight_type
+    width = layer.input_size // layer.tp_size
+    block, stride = gguf.GGML_QUANT_SIZES[kind]
+    if kind in UNQUANTIZED_TYPES or width % block == 0:
+        return weight
+    start = layer.tp_rank * width
+    first = start // block
+    end = (start + width + block - 1) // block
+    packed = weight[:, first * stride : end * stride].contiguous()
+    dense = _dequantize_gguf_weight(
+        packed.to(layer.qweight.device), kind, layer.params_dtype
+    )
+    dense_type = {
+        torch.float16: WeightType.F16,
+        torch.bfloat16: WeightType.BF16,
+        torch.float32: WeightType.F32,
+    }[layer.params_dtype]
+    layer.qweight_type.weight_type = int(dense_type)
+    layer.qweight_type.data.fill_(dense_type)
+    return dense.narrow(1, start % block, width).contiguous()
+
+
+def load_gguf_expert_weight(
+    layer: RoutedExperts, param: Parameter, weight: torch.Tensor, shard_id: str
+) -> None:
+    from .gguf_sharding import expert_shard, gguf_layer_index
+
+    config = layer.moe_config
+    parallel = config.moe_parallel_config
+    width = config.intermediate_size
+    down_type = layer.w2_qweight_type.weight_type
+    if shard_id not in ("w1", "w2", "w3") or weight.ndim != 3:
+        raise ValueError(f"Invalid GGUF expert stack {shard_id}: {weight.shape}")
+    if weight.shape[0] != config.num_experts or (
+        not down_type and (shard_id == "w2" or parallel.tp_size > 1)
+    ):
+        raise ValueError(
+            f"Missing GGUF experts or down encoding for {layer.layer_name}"
+        )
+    # An unsharded gate/up can arrive before down's type in streaming loaders.
+    # F32 has a one-element block and only the complete row range is used.
+    plan = expert_shard(
+        width,
+        config.num_experts,
+        down_type or WeightType.F32,
+        parallel.ep_size if parallel.use_ep else parallel.tp_size,
+        parallel.ep_rank if parallel.use_ep else parallel.tp_rank,
+        gguf_layer_index(layer.layer_name),
+        ep=parallel.use_ep,
+        round_robin=parallel.use_ep
+        and layer.expert_placement_strategy == "round_robin",
+    )
+    if shard_id == "w2":
+        block, stride = gguf.GGML_QUANT_SIZES[down_type]
+        if weight.size(2) != width // block * stride:
+            raise ValueError(f"Invalid packed down width for {layer.layer_name}")
+        source = weight[plan.experts, :, plan.down_bytes]
+    else:
+        if weight.size(1) != width:
+            raise ValueError(f"Invalid {shard_id} width for {layer.layer_name}")
+        source = weight[plan.experts, plan.rows, :]
+    if isinstance(param, UninitializedParameter):
+        shape = list(source.shape)
+        if shard_id != "w2":
+            shape[1] *= 2
+        param.materialize(shape, dtype=source.dtype)
+        param.tensor_shape = (
+            plan.local_experts,
+            plan.local_width * (1 if shard_id == "w2" else 2),
+            config.hidden_dim,
+        )
+        layer.intermediate_size_per_partition = plan.local_width
+        config.intermediate_size_per_partition = plan.local_width
+        config.intermediate_size_per_partition_unpadded = plan.local_width
+        if plan.whole_experts and not parallel.use_ep and shard_id == "w2":
+            mapping = torch.full(
+                (config.num_experts,), -1, dtype=torch.int32, device=param.device
+            )
+            mapping[plan.experts] = torch.arange(
+                plan.local_experts, device=param.device, dtype=mapping.dtype
+            )
+            layer.register_buffer("gguf_expert_map", mapping, persistent=False)
+    destination = param.data
+    if shard_id != "w2":
+        destination = destination.chunk(2, dim=1)[int(shard_id == "w3")]
+    if destination.shape != source.shape:
+        raise ValueError(f"Inconsistent GGUF {shard_id} shape for {layer.layer_name}")
+    copy_weight_(destination, source)
 
 
 class GGUFMoEMethod(FusedMoEMethodBase):
@@ -3494,6 +3855,14 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         assert activation is not None, (
             f"Unsupported MoE activation: {self.moe.activation}"
         )
+        if layer.w2_qweight.size(0) == 0:
+            return torch.zeros_like(x)
+        mapping = getattr(layer, "gguf_expert_map", layer.expert_map)
+        if mapping is not None:
+            # MMVQ zeros negative routes and MMQ excludes them during alignment.
+            # Preserve padding instead of routing remote rows to local expert 0.
+            local = mapping[topk_ids.clamp_min(0).long()]
+            topk_ids = local.masked_fill(topk_ids < 0, -1)
         execute = fused_moe_gguf if torch.compiler.is_compiling() else _fused_moe_gguf
         return execute(
             x,

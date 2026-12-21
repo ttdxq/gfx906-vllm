@@ -27,6 +27,14 @@ from vllm.platforms import current_platform
 from vllm.platforms.rocm import on_gfx906
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.hisparse.runtime import (
+    HiSparseCacheHandle,
+    HiSparseRuntime,
+    HiSparseSlotInvalidator,
+    ResolvedHiSparseConfig,
+    allocate_pinned_host_pool,
+    release_pinned_state,
+)
 from vllm.v1.kv_cache_interface import KVQuantMode
 
 pytestmark = pytest.mark.skipif(
@@ -38,6 +46,522 @@ requires_qsa_kernels = pytest.mark.skipif(
     not HAS_TRITON,
     reason="AMD QSA kernels require Triton",
 )
+
+
+def _tiered_cache(host, registered, states, group=None, stride=8):
+    runtime = HiSparseRuntime(
+        ResolvedHiSparseConfig(top_k=4, device_buffer_size=8, max_union_rows=8),
+        max_num_reqs=2,
+        row_width=host.shape[1],
+        kv_dtype=host.dtype,
+        device="cuda",
+        max_swap_rows=4,
+        index_group=group,
+    )
+    runtime.request_state_indices = states
+    runtime.bind_source_cache(host, registered_host_pool=registered)
+    handle = HiSparseCacheHandle(runtime)
+    # Resident and hot pages interleave with a second layer in the same slab.
+    backing = torch.zeros(
+        8 * stride * host.stride(0) * host.element_size(),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    layout = dict(
+        byte_offset=0, block_stride=backing.numel() // 8, num_blocks=8, block_size=4
+    )
+    runtime.bind_hot_cache(
+        backing,
+        **layout,
+        block_table=torch.tensor([[2, 1], [4, 3]], device="cuda", dtype=torch.int32),
+    )
+    handle.bind_cache(
+        backing,
+        **layout,
+        block_table=torch.tensor(
+            [[0, 5, 0, 0], [0, 6, 0, 0]], device="cuda", dtype=torch.int32
+        ),
+        slot_mapping=torch.empty(0, device="cuda", dtype=torch.long),
+    )
+    handle.source_block_table = torch.tensor(
+        [[1, 2, 3, 4], [5, 6, 7, 8]], device="cuda", dtype=torch.int32
+    )
+    return handle
+
+
+@requires_qsa_kernels
+def test_hisparse_verify_union_prefetch_and_rewrite():
+    """Two layers share a plan but must fetch their own live host payloads."""
+    pool, registered = allocate_pinned_host_pool(3 * 4096)
+    try:
+        states = torch.tensor([1, 0], dtype=torch.int32, device="cuda")
+        host = pool[4096:].view(2, 64, 64)
+        leader = _tiered_cache(host[0], registered, states)
+        group = leader.runtime.index_group
+        follower = _tiered_cache(host[1], registered, states, group)
+        # Populate only after binding: a copied UVA view would see stale bytes.
+        host.copy_(torch.arange(128, dtype=torch.int8).view(2, 64, 1))
+        leader.prefetch_decode_group = True
+        for i, handle in enumerate((leader, follower)):
+            handle.runtime.hot.cache[5:7].fill_(50 + 64 * i)
+        reqs = torch.tensor([0, 0, 1, 1], device="cuda", dtype=torch.int32)
+        valid = torch.tensor([3], device="cuda", dtype=torch.int32)
+
+        def verify(selected, expected):
+            indices = torch.tensor(selected, device="cuda", dtype=torch.int32)
+            for i, handle in enumerate((leader, follower)):
+                handle.runtime.begin_forward()
+                physical, counts = handle.swap_in(
+                    reqs,
+                    handle.source_block_table,
+                    indices,
+                    block_size=4,
+                    num_valid_rows=valid,
+                    return_valid_counts=True,
+                )
+                rows = handle.runtime.hot.attention_cache.flatten(0, 1)
+                actual = rows[physical].cpu()
+                expected_ids = torch.tensor(expected)
+                assert torch.equal(physical.cpu() < 0, expected_ids < 0)
+                assert torch.equal(counts.cpu(), (expected_ids >= 0).sum(1))
+                reference = (expected_ids + i * 64).to(torch.int8)
+                mask = expected_ids >= 0
+                assert torch.equal(
+                    actual[mask], reference[mask][:, None].expand(-1, 64)
+                )
+
+        first = [[0, 0, 4, -1], [0, 1, 2, 3], [0, 1, 4, -1], [1, 2, 3, 4]]
+        expected = [[4, 4, 50, -1], [4, 5, 6, 7], [20, 21, 50, -1], [-1] * 4]
+        verify(first, expected)
+        assert group.swap_stats.tolist() == [0, 6]
+        verify(first, expected)
+        assert group.swap_stats.tolist() == [6, 6]
+        # Force replacement with a protected hit spanning both verification rows.
+        verify(
+            [[0, 8, 9, 10], [11, 12, 13, 14], *first[2:]],
+            [[4, 12, 13, 14], [15, 16, 17, 18], *expected[2:]],
+        )
+        assert group.swap_stats.tolist() == [9, 13]
+        HiSparseSlotInvalidator(states)(
+            [leader.runtime], torch.tensor([4], device="cuda"), reqs[:1]
+        )
+        host[:, 4].add_(1)
+        verify(first, [[5, 5, 50, -1], [5, 5, 6, 7], *expected[2:]])
+        assert group.swap_stats.tolist() == [11, 17]
+    finally:
+        release_pinned_state([registered])
+
+
+@requires_qsa_kernels
+def test_hisparse_stream_prefill_reuses_two_buffers(monkeypatch):
+    """Alternate tiles on a side stream while attention consumes the previous one."""
+    from vllm.v1.hisparse import rocm
+
+    pool, registered = allocate_pinned_host_pool(4096)
+    try:
+        states = torch.tensor([1, 0], dtype=torch.int32, device="cuda")
+        host = pool.view(64, 64)
+        host.copy_(torch.arange(64).view(64, 1))
+        cache = _tiered_cache(host, registered, states)
+        cache.runtime.hot.cache[5].fill_(80)
+        cache.runtime.hot.cache[6].fill_(81)
+        requests = torch.tensor([0, 0, 0, 1, 1], device="cuda", dtype=torch.int32)
+        indices = torch.tensor(
+            [[i, 4, i, -1] for i in [0, 1, 2, 8, 9]], device="cuda", dtype=torch.int32
+        )
+        # Two full tiles followed by a one-row tail reusing the first buffer.
+        monkeypatch.setattr(rocm, "_PREFILL_BUFFER_BYTES", 2 * 4 * 64)
+        stream = torch.Stream(device="cuda")
+        addresses = []
+        actual = []
+        for part, rows, ids in rocm.stream_prefill(
+            cache, indices, requests, stream, 32
+        ):
+            addresses.append(rows.data_ptr())
+            assert ids.shape == indices[part].shape
+            payload = rows[0, ids.clamp_min(0)].int()
+            actual.append(torch.where(ids[..., None] >= 0, payload, -1))
+        assert len(addresses) == 3 and addresses[0] == addresses[2] != addresses[1]
+        expected = torch.tensor(
+            [
+                [i, resident, i, -1]
+                for i, resident in [(4, 81), (5, 81), (6, 81), (28, 80), (29, 80)]
+            ]
+        )
+        assert torch.equal(
+            torch.cat(actual).cpu(), expected[..., None].expand(-1, -1, 64)
+        )
+    finally:
+        release_pinned_state([registered])
+
+
+@pytest.mark.parametrize("rows", [1024, 4095, 4096, 4097, 8192])
+def test_ordered_prefill_budget(rows, monkeypatch):
+    from vllm.v1.hisparse import rocm
+
+    host = torch.empty(1, 1024, device="meta", dtype=torch.float16)
+    selected = torch.empty(rows, 2051, device="meta", dtype=torch.int32)
+    args = host, selected, 1 << 20, 16, (16, 260)
+    workspace = rocm.try_allocate_ordered_prefill(*args)
+    assert workspace is not None
+    tile = workspace.state.shape[0]
+    assert 1024 <= tile <= 4096
+    assert rows == tile or rows - tile in (tile, tile - 1)
+    size = sum(t.nbytes for t in workspace)
+    assert size <= 384 << 20
+    limit = size + 2 * rocm._PREFILL_BUFFER_BYTES
+    monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", limit)
+    assert rocm.try_allocate_ordered_prefill(*args) is not None
+    monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", limit - 1)
+    assert rocm.try_allocate_ordered_prefill(*args) is None
+
+
+@pytest.mark.parametrize(
+    "rows,width,tile,heads",
+    [
+        (4095, 2051, 4095, 16),
+        (4096, 2051, 4096, 16),
+        (4097, 2051, 4097, 8),
+        (7168, 2051, 7168, 8),
+        (8192, 2051, 8192, 8),
+        (8191, 3200, 4096, 16),
+        (8192, 8195, 0, 0),
+    ],
+)
+def test_ordered_prefill_head_pass_budget(rows, width, tile, heads, monkeypatch):
+    from vllm.v1.hisparse import rocm
+
+    host = torch.empty(1, 1024, device="meta", dtype=torch.float16)
+    indices = torch.empty(rows, width, device="meta", dtype=torch.int32)
+    args = host, indices, 1 << 20, 16, (16, 260)
+    workspace = rocm.try_allocate_ordered_prefill(*args, split_heads=True)
+    if tile == 0:
+        assert workspace is None
+        return
+    assert workspace is not None
+    assert workspace.state.shape == (tile, heads, 260)
+    assert workspace.physical.shape == (tile, width)
+    assert workspace.slots.shape[-1] == heads * 64
+    size = sum(t.nbytes for t in workspace)
+    assert size <= 384 << 20
+    if rows == 8192:
+        assert workspace.slots.shape[1] == 65536 + 16384 + rows * 16
+        limit = size + 2 * rocm._PREFILL_BUFFER_BYTES
+        monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", limit)
+        assert rocm.try_allocate_ordered_prefill(*args, split_heads=True) is not None
+        monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", limit - 1)
+        assert rocm.try_allocate_ordered_prefill(*args, split_heads=True) is None
+
+
+@pytest.mark.parametrize("split_heads", [False, True])
+@pytest.mark.parametrize("fail_at", range(1, 7))
+def test_ordered_prefill_allocation_failure(fail_at, split_heads, monkeypatch):
+    import weakref
+
+    from vllm.v1.hisparse import rocm
+
+    host = torch.empty(1, 1024, device="meta", dtype=torch.float16)
+    selected = torch.empty(8192, 2051, device="meta", dtype=torch.int32)
+    alloc = torch.empty
+    allocated: list[weakref.ReferenceType[torch.Tensor]] = []
+
+    def oom(*args, **kwargs):
+        if len(allocated) + 1 == fail_at:
+            if fail_at == 1:
+                raise RuntimeError("HIP out of memory")
+            raise torch.OutOfMemoryError("injected")
+        result = alloc(*args, **kwargs)
+        allocated.append(weakref.ref(result))
+        return result
+
+    monkeypatch.setattr(torch, "empty", oom)
+    args = host, selected, 1 << 20, 16, (16, 260)
+    assert rocm.try_allocate_ordered_prefill(*args, split_heads=split_heads) is None
+    assert len(allocated) == fail_at - 1
+    assert all(ref() is None for ref in allocated)
+
+
+def test_ordered_prefill_propagates_unrelated_errors(monkeypatch):
+    from vllm.v1.hisparse import rocm
+
+    host = torch.empty(1, 1024, device="meta", dtype=torch.float16)
+    selected = torch.empty(8192, 2051, device="meta", dtype=torch.int32)
+
+    def invalid(*args, **kwargs):
+        raise RuntimeError("invalid device")
+
+    monkeypatch.setattr(torch, "empty", invalid)
+    with pytest.raises(RuntimeError, match="invalid device"):
+        rocm.try_allocate_ordered_prefill(host, selected, 1 << 20, 16, (16, 260))
+
+
+@pytest.mark.parametrize(
+    "arch,allocator,capturing,eligible",
+    [
+        ("gfx906:sramecc+", "native", False, True),
+        ("gfx942", "native", False, False),
+        ("gfx906", "cudaMallocAsync", False, False),
+        ("gfx906", "native", True, False),
+    ],
+)
+def test_ordered_prefill_device(arch, allocator, capturing, eligible, monkeypatch):
+    monkeypatch.setattr(qsa_ops, "on_gfx906", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(gcnArchName=arch)
+    )
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: allocator)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    assert qsa_ops._is_window_device(torch.device("cuda:1")) == eligible
+
+
+@pytest.mark.parametrize(
+    "shape,kv_heads,dtype,eligible",
+    [
+        ((1024, 16, 256), 2, torch.float16, True),
+        ((8192, 16, 256), 2, torch.float16, True),
+        ((1023, 16, 256), 2, torch.float16, False),
+        ((8193, 16, 256), 2, torch.float16, False),
+        ((1024, 8, 256), 1, torch.float16, False),
+        ((4096, 8, 256), 1, torch.float16, False),
+        ((4097, 8, 256), 1, torch.float16, False),
+        ((8192, 8, 256), 1, torch.float16, False),
+        ((1024, 16, 128), 2, torch.float16, False),
+        ((1024, 16, 256), 1, torch.float16, False),
+        ((1024, 16, 256), 2, torch.bfloat16, False),
+        ((1024, 16, 256), 2, torch.int8, False),
+        ((1024, 16, 256), 2, torch.uint8, False),
+    ],
+)
+def test_ordered_prefill_geometry(shape, kv_heads, dtype, eligible, monkeypatch):
+    monkeypatch.setattr(qsa_ops, "_is_window_device", lambda _: True)
+    q_dtype = torch.bfloat16 if dtype == torch.bfloat16 else torch.float16
+    q = torch.empty(shape, device="meta", dtype=q_dtype)
+    kv = torch.empty(1, 1, 1024, device="meta", dtype=dtype)
+    assert qsa_ops.supports_qsa_window(q, kv, kv_heads) == eligible
+    head_pass = shape[1:] == (8, 256) and shape[0] > 4096 and kv_heads == 1
+    assert qsa_ops.supports_qsa_window(q, kv, kv_heads, staged=True) == (
+        eligible or head_pass
+    )
+
+
+@pytest.mark.parametrize("name", ["bounds", "state", "indices", "requests"])
+@pytest.mark.parametrize("problem", ["dtype", "shape", "strides", "device"])
+def test_ordered_prefill_invalid_metadata(name, problem):
+    rows = 1024
+    q = torch.empty(rows, 16, 256, dtype=torch.float16, device="meta")
+    data = dict(
+        indices=torch.empty(rows, 2051, dtype=torch.int32, device="meta"),
+        requests=torch.empty(rows, dtype=torch.int32, device="meta"),
+        bounds=torch.empty(2, rows, dtype=torch.int32, device="meta"),
+        state=torch.empty(rows, 16, 260, dtype=torch.float32, device="meta"),
+    )
+    value = data[name]
+    qsa_ops._validate_qsa_window(q, **data)
+    if problem == "dtype":
+        data[name] = value.half()
+    elif problem == "shape":
+        data[name] = value[:-1]
+    elif problem == "strides":
+        data[name] = torch.empty((*value.shape, 2), device="meta", dtype=value.dtype)[
+            ..., 0
+        ]
+    else:
+        data[name] = torch.empty_like(value, device="cpu")
+    with pytest.raises(ValueError, match="window"):
+        qsa_ops._validate_qsa_window(q, **data)
+
+
+@requires_qsa_kernels
+def test_hisparse_ordered_prefill_preserves_reduction_groups(monkeypatch):
+    """Mixed resident and host groups cross windows and skip empty intervals."""
+    from vllm.v1.hisparse import rocm
+
+    pool, registered = allocate_pinned_host_pool(64 * 64)
+    try:
+        host = pool.view(64, 64)
+        host.copy_(torch.arange(64).view(-1, 1))
+        cache = _tiered_cache(
+            host,
+            registered,
+            torch.tensor([1, 0], device="cuda", dtype=torch.int32),
+            stride=6,
+        )
+        cache.runtime.hot.cache[6].fill_(80)
+        indices = torch.tensor(
+            [[0, 1, 2, 5, 6, 7, 10, 11, 15], [1, 3, 8, 10, 13, 14, -1, -1, -1]],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        requests = torch.zeros(2, dtype=torch.int32, device="cuda")
+        monkeypatch.setattr(rocm, "_PREFILL_BUFFER_BYTES", 2 * 64)
+        workspace = rocm.try_allocate_ordered_prefill(
+            cache.runtime.cache_ops.host, indices, 16, 4, (1, 1)
+        )
+        assert workspace is not None
+        actual = torch.full_like(indices, -2)
+        columns = torch.arange(indices.shape[1], device="cuda") // 4
+        for part, ids, bounds in rocm.stream_ordered_prefill(
+            cache, indices, requests, workspace, 4
+        ):
+            assert part == 0
+            active = (columns >= bounds[0, :, None]) & (columns < bounds[1, :, None])
+            payload = torch.where(ids >= 0, workspace.slots[0, ids, 0].int(), -1)
+            actual = torch.where(active, payload, actual)
+        expected = torch.tensor(
+            [[4, 5, 6, 80, 80, 80, 14, 15, 19], [5, 7, 12, 14, 17, 18, -1, -1, -1]],
+            dtype=torch.int32,
+        )
+        assert torch.equal(actual.cpu(), expected)
+    finally:
+        release_pinned_state([registered])
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("rows", [4096, 4097])
+def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
+    """Cross both shared and private overflow with distinct K/V heads."""
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
+    from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAHiSparseMetadata
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+    from vllm.v1.hisparse import rocm
+
+    pool, registered = allocate_pinned_host_pool(64 * 1024 * 2)
+    try:
+        set_random_seed(510)
+        host = pool.view(torch.float16).view(64, 1024).normal_()
+        requests = torch.zeros(rows, dtype=torch.int32, device="cuda")
+        cache = _tiered_cache(host, registered, requests[:2], stride=6)
+        cache.all_context_pages_resident = False
+        cache.view.cache[5].normal_()
+        # Only the selected logical pages need source payloads.
+        source = requests.new_zeros((1, 24576))
+        source[0, [0, 1, 16383, 16384, 20480, 20481]] = requests.new_tensor(
+            [1, 2, 3, 4, 5, 6]
+        )
+        cache.source_block_table = source
+        selected = requests.new_full((rows, 97), -1)
+        selected[:, :8] = torch.arange(8, device="cuda")
+        selected[:, 8:16] = torch.arange(65532, 65540, device="cuda")
+        selected[:, 16:20] = torch.arange(81924, 81928, device="cuda")
+        selected[1::2, 12:16] = torch.arange(81920, 81924, device="cuda")
+        selected[0].fill_(-1)
+        metadata = Qwen4ExpQSAHiSparseMetadata(
+            num_actual_tokens=rows,
+            max_query_len=rows,
+            block_table=source,
+            slot_mapping=requests.new_empty(0),
+            num_reqs=1,
+            num_decodes=0,
+            num_decode_tokens=0,
+            block_size=4,
+            req_id_per_token=requests,
+            query_start_loc=requests.new_tensor([0, rows]),
+            prefill=None,
+            prefill_row_bound=98304,
+        )
+        layer = torch.nn.Module()
+        layer.topk_indices_buffer = selected
+        layer.index_group = HiSparseMLAIndexGroup(
+            logical_topk_indices=selected,
+            physical_topk_indices=torch.empty_like(selected),
+            valid_topk_counts=requests[:1],
+            side_stream=cache.runtime.index_group.copy_stream,
+            logical_topk_ready=torch.Event(),
+            physical_topk_ready=torch.Event(),
+            has_indexer=True,
+            caches=[cache],
+            prefill_stream=torch.Stream(device="cuda"),
+        )
+        cache.prepare_group_for_batch(metadata)
+        impl = Qwen4ExpQSAImpl(16, 256, 256**-0.5, 2, "float16")
+        query = torch.randn(rows, 16, 256, device="cuda", dtype=torch.float16)
+
+        def run():
+            return impl.forward(
+                layer,
+                query,
+                host,
+                metadata,
+                torch.empty_like(query),
+                token_to_req=requests,
+                query_positions=requests.long() + 98303,
+            )
+
+        actual = run()
+        sample = torch.tensor([rows - 2], device="cuda")
+        impl.draft_rows = sample
+        draft = run()
+        torch.testing.assert_close(draft[sample], actual[sample], rtol=0, atol=0)
+        assert torch.count_nonzero(draft[-1]) == 0
+        impl.draft_rows = None
+        monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", 0)
+        expected = run()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        release_pinned_state([registered])
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("stride", [6, 8])
+def test_hisparse_qsa_strided_decode_and_prefill(stride):
+    """Physical IDs include inter-page padding, even a fraction of a page."""
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
+    from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAHiSparseMetadata
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+
+    pool, registered = allocate_pinned_host_pool(64 * 128 * 2)
+    try:
+
+        def ints(data):
+            return torch.tensor(data, dtype=torch.int32, device="cuda")
+
+        host = pool.view(torch.float16).view(64, 128)
+        host.copy_(torch.arange(64).view(64, 1))
+        cache = _tiered_cache(host, registered, ints([1, 0]), stride=stride)
+        cache.all_context_pages_resident = False
+        cache.runtime.hot.cache[5:7].fill_(80)
+        # One decode request and a three-row prefill with different residency.
+        selected = ints(
+            [[4, -1, -1, -1], [0, -1, -1, -1], [5, -1, -1, -1], [9, -1, -1, -1]]
+        )
+        requests = ints([0, 1, 1, 1])
+        metadata = Qwen4ExpQSAHiSparseMetadata(
+            num_actual_tokens=4,
+            max_query_len=3,
+            block_table=cache.source_block_table,
+            slot_mapping=ints([]),
+            num_reqs=2,
+            num_decodes=1,
+            num_decode_tokens=1,
+            block_size=4,
+            req_id_per_token=requests,
+            query_start_loc=ints([0, 1, 4]),
+            prefill=None,
+            prefill_row_bound=10,
+        )
+        layer = torch.nn.Module()
+        layer.topk_indices_buffer = selected
+        layer.index_group = HiSparseMLAIndexGroup(
+            logical_topk_indices=selected,
+            physical_topk_indices=torch.empty_like(selected),
+            valid_topk_counts=ints([0]),
+            side_stream=cache.runtime.index_group.copy_stream,
+            logical_topk_ready=torch.Event(),
+            physical_topk_ready=torch.Event(),
+            has_indexer=True,
+            caches=[cache],
+            prefill_stream=torch.Stream(device="cuda"),
+        )
+        cache.prepare_group_for_batch(metadata)
+        impl = Qwen4ExpQSAImpl(8, 64, 64**-0.5, 1, "float16")
+        q = torch.zeros(4, 8, 64, device="cuda", dtype=torch.float16)
+        out = impl.forward(
+            layer, q, host, metadata, torch.empty_like(q), token_to_req=requests
+        )
+        expected = q.new_tensor([80, 20, 80, 29])[:, None, None].expand_as(q)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    finally:
+        release_pinned_state([registered])
 
 
 @pytest.fixture
@@ -742,6 +1266,43 @@ def test_ordered_qsa_groups(k: int, have_topk: bool):
     torch.testing.assert_close(result.cpu(), expected)
 
 
+@requires_qsa_kernels
+def test_long_qsa_group_selection_is_stable_and_causal():
+    ratio, budget, columns = 4, 2048, 32781
+    # Cutoff ties span tiles. A high-scoring final group becomes visible only
+    # when its last token arrives, and the next token starts a new tail.
+    scores = torch.zeros((columns + 31) // 32 * 32)
+    scores[::37] = 1
+    scores[::257] = 2
+    scores[columns - 1] = 3
+    keys = scores.view(-1, 32, 1, 1).expand(-1, -1, 1, 32)
+    keys = keys.to(device="cuda", dtype=torch.float16).contiguous()
+    pages = torch.arange(len(keys), device="cuda", dtype=torch.int32)[None]
+    end = columns * ratio
+    positions = [62, end - 2, end - 1, end]
+    rows = len(positions)
+    actual = qsa_ops.qsa_select_paged_tokens(
+        torch.ones((rows, 2, 32), device="cuda", dtype=torch.float16),
+        keys,
+        pages,
+        torch.zeros(rows, device="cuda", dtype=torch.int32),
+        torch.tensor(positions, device="cuda"),
+        torch.tensor([end + 1], device="cuda", dtype=torch.int32),
+        budget,
+        ratio,
+        max_seq_len=end + 1,
+    )
+    expected = torch.full_like(actual, -1, device="cpu")
+    for row, pos in enumerate(positions):
+        visible = (pos + 1) // ratio
+        ranked = scores[:visible].argsort(descending=True, stable=True)
+        groups = ranked[: budget // ratio].sort().values
+        tokens = (groups[:, None] * ratio + torch.arange(ratio)).flatten()
+        tail = torch.arange(visible * ratio, pos + 1)
+        expected[row, : len(tokens) + len(tail)] = torch.cat((tokens, tail))
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
 def test_qsa_selection_uses_portable_topk_on_rocm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1109,6 +1670,29 @@ def test_qsa_skips_scoring_when_all_visible_groups_fit(monkeypatch):
 
 
 @requires_qsa_kernels
+def test_qsa_draft_selection_preserves_row_scoring(monkeypatch):
+    """Reproduce the sub-256-row logits slices of a long MTP prefill."""
+    set_random_seed(723)
+    rows, pages, page_size = 333, 17, 544
+    columns = pages * page_size
+    q = _indexer_tensor((rows, 4, 128), "fp16")
+    keys = _indexer_tensor((pages, page_size, 1, 128), "fp16")
+    table = torch.randperm(pages, dtype=torch.int32, device="cuda")[None]
+    reqs = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    positions = torch.arange(columns * 4 - rows, columns * 4, device="cuda")
+    lengths = table.new_tensor([columns * 4])
+    args = q, keys, table, reqs, positions, lengths, 2048, 4
+    monkeypatch.setattr(qsa_ops, "_LOGITS_WORKSPACE_BYTES", 127 * (columns + 16) * 4)
+    expected = qsa_ops.qsa_select_paged_tokens(*args)
+    sample = torch.tensor([rows - 3], device="cuda")
+    actual = torch.full_like(expected, -2)
+    qsa_ops.qsa_select_paged_tokens(*args, out=actual, draft_rows=sample)
+    torch.testing.assert_close(actual[sample], expected[sample], rtol=0, atol=0)
+    if on_gfx906():
+        assert torch.all(actual[-1] == -2)
+
+
+@requires_qsa_kernels
 def test_qsa_prefill_peak_fits_one_score_slice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1454,6 +2038,67 @@ def test_qsa_sparse_paged_int8_attention_matches_reference(
             v_scale_cache=v_scale_cache.contiguous(),
         )
         torch.testing.assert_close(actual, original, rtol=0, atol=0)
+        if num_rows == 257 and group_size == 8:
+            # Cross the 4096-row dispatch boundary while retaining the same
+            # page mapping, causal masks and reference for every query.
+            repeats = 16
+            long_output = qsa_ops.qsa_sparse_paged_attention(
+                q.repeat(repeats, 1, 1),
+                k_cache,
+                v_cache,
+                logical_indices.repeat(repeats, 1),
+                block_table,
+                token_to_req.repeat(repeats),
+                query_positions=query_positions.repeat(repeats),
+                k_scale_cache=k_scale_cache,
+                v_scale_cache=v_scale_cache,
+            )
+            torch.testing.assert_close(
+                long_output, original.repeat(repeats, 1, 1), rtol=0, atol=0
+            )
+
+
+@requires_qsa_kernels
+def test_draft_attention_reads_last_accepted_rows_on_replay() -> None:
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
+    from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
+
+    set_random_seed(431)
+    rows, dim = 257, 256
+    impl = Qwen4ExpQSAImpl(16, dim, dim**-0.5, 2, "float16")
+    layer = torch.nn.Module()
+    with torch.device("cuda"):
+        cache = torch.randn(8, 2, 128, 2 * dim, dtype=torch.float16)
+        query = torch.randn(rows, 16, dim, dtype=torch.float16)
+        table = torch.arange(8, dtype=torch.int32).view(2, 4)
+        reqs = torch.arange(rows, dtype=torch.int32) // 129
+        positions = torch.arange(200, 200 + rows)
+        metadata = Qwen4ExpQSAMetadata(rows, 129, table, positions)
+        layer.topk_indices_buffer = torch.randint(200, (rows, 129), dtype=torch.int32)
+        last = torch.tensor([128, 256])
+
+    def run():
+        return impl.forward(
+            layer,
+            query,
+            cache,
+            metadata,
+            torch.empty_like(query),
+            token_to_req=reqs,
+            query_positions=positions,
+        )
+
+    expected = run()
+    impl.draft_rows = last
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run()
+    for _ in range(3):
+        graph.replay()
+        torch.testing.assert_close(actual[last], expected[last], atol=0, rtol=0)
+        assert torch.count_nonzero(actual[0]) == 0
+        last.sub_(1)
 
 
 @requires_qsa_kernels

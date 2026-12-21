@@ -3,6 +3,10 @@
 #include <cuda_fp16.h>
 #include <c10/util/BFloat16.h>
 #include <c10/util/Half.h>
+#ifdef USE_ROCM
+  #include <ATen/cuda/CUDAContext.h>
+  #include <string_view>
+#endif
 
 #include "../../cuda_compat.h"
 #include "ggml-common.h"
@@ -16,10 +20,10 @@ inline constexpr int ggml_moe_prefill_rows =
         ? 64
         : 32;
 
-template <int TOKEN_TILE, bool CHECK_ROWS, int TYPE>
+template <int TOKEN_TILE, bool CHECK_ROWS, int TYPE,
+          int rows = ggml_moe_prefill_rows<TYPE>>
 static __global__ __launch_bounds__(256, 1) void ggml_moe_prefill_kernel(
     GGUFMoePrefillArgs args) {
-  constexpr int rows = ggml_moe_prefill_rows<TYPE>;
   constexpr bool load_q8_with_scales =
       TOKEN_TILE == 32 && (TYPE == 17 || TYPE == 18 || TYPE == 20 ||
                            TYPE == 21 || TYPE == 22 || TYPE == 23);
@@ -37,6 +41,13 @@ static __global__ __launch_bounds__(256, 1) void ggml_moe_prefill_kernel(
       args.expert_stride, args.cols, args.rows, args.tokens, args.padded_cols, \
       args.rows, args.top_k);                                                  \
   return
+  if constexpr (TYPE == 12 && rows == 128) {
+    // Unpack both nibbles once per tile before the token loop.
+    constexpr auto alloc = allocate_tiles_q4_K_split<rows>;
+    constexpr auto load = load_tiles_q4_K_split<rows, 8, CHECK_ROWS>;
+    COMPUTE(QK_K, QR4_K, QI4_K, true, block_q4_K, rows, alloc, load,
+            VDR_Q4_K_Q8_1_MMQ, vec_dot_q4_K_q8_1_mul_mat_split, QK_K);
+  }
   switch (TYPE) {
     // Keep the GGML format constants explicit: enum ids are not bit widths.
 #define LEGACY(ID, NAME, TAG, SUM)                                           \
@@ -135,6 +146,50 @@ static bool ggml_moe_prefill_dispatch(const GGUFMoePrefillArgs& args,
 template <int TOKEN_TILE>
 static bool ggml_moe_prefill_launch(const GGUFMoePrefillArgs& args,
                                     cudaStream_t stream) {
+#ifdef USE_ROCM
+  {
+    // Reuse each routed Q8 activation across four output rows per lane.
+    const bool q6_down =
+        args.type == 14 && args.cols <= 512 && args.rows >= 1024;
+    if ((args.type == 12 || args.type == 13 || q6_down) &&
+        args.rows % 128 == 0 &&
+        std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
+            .starts_with("gfx906")) {
+      const bool large_batch = args.tokens * args.top_k >= 32768;
+      // Down projections can reuse the gate/up output in two 1024-row bands.
+      const bool down =
+          args.cols == 512 && (args.rows == 2048 || args.rows == 1024);
+      const bool gate = args.cols == 2048 && args.rows == 1024;
+      if (large_batch && args.type == 12 && gate) {
+        ggml_moe_prefill_q4(args, TOKEN_TILE, stream);
+        return true;
+      }
+      if (large_batch && args.type == 13 && (gate || down)) {
+        ggml_moe_prefill_q5(args, TOKEN_TILE, stream);
+        return true;
+      }
+      if (large_batch && args.type == 14 && down) {
+        ggml_moe_prefill_q6(args, TOKEN_TILE, stream);
+        return true;
+      }
+      if constexpr (TOKEN_TILE == 32) {
+        const dim3 grid(args.rows / 128, (args.padded_tokens + 31) / 32);
+        const dim3 threads(32, 8);
+        if (args.type == 12) {
+          ggml_moe_prefill_kernel<32, false, 12, 128>
+              <<<grid, threads, 0, stream>>>(args);
+        } else if (args.type == 13) {
+          ggml_moe_prefill_kernel<32, false, 13, 128>
+              <<<grid, threads, 0, stream>>>(args);
+        } else {
+          ggml_moe_prefill_kernel<32, false, 14, 128>
+              <<<grid, threads, 0, stream>>>(args);
+        }
+        return true;
+      }
+    }
+  }
+#endif
   if (args.rows % 64 == 0) {
     return ggml_moe_prefill_dispatch<TOKEN_TILE, false>(args, stream);
   }

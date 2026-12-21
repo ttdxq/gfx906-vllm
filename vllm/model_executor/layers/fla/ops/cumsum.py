@@ -16,7 +16,12 @@ from vllm.triton_utils import tl, triton
 from vllm.triton_utils.tile import tile_pointers
 
 from .index import prepare_chunk_indices
-from .utils import GFX906_GDN_TRITON_PREFILL_ENABLED, check_shared_mem, input_guard
+from .utils import (
+    GFX906_GDN_TRITON_PREFILL_ENABLED,
+    check_shared_mem,
+    gdn_autotune,
+    input_guard,
+)
 
 BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
 
@@ -72,7 +77,8 @@ def _chunk_local_cumsum_eager(
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({}, num_warps=2),
     configs=[triton.Config({}, num_warps=num_warps) for num_warps in [1, 2, 4, 8]],
     key=["B", "H", "BT", "IS_VARLEN", "REVERSE"],
 )
@@ -125,7 +131,8 @@ def chunk_local_cumsum_scalar_kernel(
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({"BS": 32}, num_warps=4),
     configs=[
         triton.Config({"BS": BS}, num_warps=num_warps)
         for BS in BS_LIST
@@ -209,7 +216,7 @@ def chunk_local_cumsum_scalar(
     chunk_indices = (
         prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     )
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    NT = triton.cdiv(T, BT) if chunk_indices is None else len(chunk_indices)
     g_org, g = g, torch.empty_like(g, dtype=output_dtype or g.dtype)
     grid = (NT, B * H)
     chunk_local_cumsum_scalar_kernel[grid](
@@ -245,7 +252,7 @@ def chunk_local_cumsum_vector(
         if cu_seqlens is not None
         else None
     )
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    NT = triton.cdiv(T, BT) if chunk_indices is None else len(chunk_indices)
     assert chunk_size == 2 ** (chunk_size.bit_length() - 1), (
         "chunk_size must be a power of 2"
     )

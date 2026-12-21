@@ -488,9 +488,17 @@ class HipVmmDriver(VmmDriver):
         return divmod(version.value // 100000, 100)
 
     def unusable_runtime_reason(self, device_index: int) -> str | None:
+        import torch
+
+        # HIP 7.14 can spin indefinitely in the multi-allocation access probe,
+        # including with a single gfx906 device.
+        major, minor = self.runtime_version()
+        if (major, minor) == (7, 14):
+            arch = torch.cuda.get_device_properties(device_index).gcnArchName
+            if arch.partition(":")[0] == "gfx906":
+                return "HIP 7.14 hipMemSetAccess may hang on gfx906"
         if not _set_access_fails_within_reservation(self, device_index):
             return None
-        major, minor = self.runtime_version()
         return (
             f"the HIP runtime ({major}.{minor}) rejects hipMemSetAccess for an "
             "allocation that is not the first in its virtual-address "

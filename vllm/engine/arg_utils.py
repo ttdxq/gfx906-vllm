@@ -2701,6 +2701,34 @@ class EngineArgs:
         auto_prefill_chunk_size = (
             speculative_config is None or speculative_config.method == "mtp"
         ) and self._supports_auto_prefill_chunk_size(model_config, parallel_config)
+        # Capture optional inputs before the scheduler fills them in-place.
+        gfx906_qwen4_exp = False
+        if current_platform.is_rocm() and getattr(
+            model_config.hf_text_config, "model_type", None
+        ) in ("qwen4_exp", "qwen4_exp_text"):
+            from vllm.platforms.rocm import on_gfx906
+
+            gfx906_qwen4_exp = on_gfx906()
+        if gfx906_qwen4_exp:
+            logger.info(
+                "Qwen4Exp inputs (%s, None uses engine defaults): "
+                "max_model_len=%s, max_num_seqs=%s, max_num_batched_tokens=%s, "
+                "max_num_scheduled_tokens=%s, kv_cache_memory_bytes=%s, "
+                "kv_cache_dtype=%s, gpu_memory_utilization=%s, cpu_offload_gb=%s, "
+                "enforce_eager=%s, graph=%s, ple_cpu_offload=%s",
+                usage_context.value if usage_context else "engine",
+                self.max_model_len,
+                self.max_num_seqs,
+                self.max_num_batched_tokens,
+                self.max_num_scheduled_tokens,
+                self.kv_cache_memory_bytes,
+                self.kv_cache_dtype,
+                self.gpu_memory_utilization,
+                self.cpu_offload_gb,
+                self.enforce_eager,
+                self.compilation_config.cudagraph_mode,
+                self.engram_config.cpu_offload if self.engram_config else None,
+            )
         self._set_default_max_num_seqs_and_batched_tokens_args(
             usage_context,
             model_config,
@@ -2930,6 +2958,30 @@ class EngineArgs:
 
         cpu_offload_gb = self.cpu_offload_gb
         cpu_offload_params = self.cpu_offload_params
+        engram_config = copy.copy(self.engram_config)
+        if (
+            gfx906_qwen4_exp
+            and model_config.quantization == "gguf"
+            and getattr(model_config.hf_text_config, "ple_layer_ids", None)
+            and not parallel_config.enable_elastic_ep
+        ):
+            from vllm.model_executor.model_loader.gguf_loader import (
+                resolve_gguf_ple_disk_offload,
+            )
+            from vllm.utils.mem_constants import GiB_bytes
+
+            engram_config = engram_config or EngramConfig()
+            resolve_gguf_ple_disk_offload(
+                model_config,
+                engram_config,
+                int(
+                    (cpu_offload_gb or 0)
+                    * GiB_bytes
+                    * parallel_config.tensor_parallel_size
+                    * parallel_config.pipeline_parallel_size
+                    * parallel_config.data_parallel_size_local
+                ),
+            )
         if (
             cpu_offload_gb is None
             and not cpu_offload_params
@@ -2956,20 +3008,35 @@ class EngineArgs:
                 parallel_config,
                 cache_config,
                 scheduler_config,
-                self.engram_config,
+                engram_config,
+                num_speculative_tokens=(speculative_config.num_speculative_tokens or 0)
+                if speculative_config
+                else 0,
+                draft_tp=speculative_config.draft_tensor_parallel_size
+                if speculative_config
+                else None,
             )
             if cpu_offload_gb > 0:
                 cpu_offload_params = {"experts"}
                 from vllm.config import CompilationMode, CUDAGraphMode
                 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
-                    supports_gfx906_gguf_expert_graph,
+                    gfx906_gguf_expert_graph_fallback,
                 )
 
-                if supports_gfx906_gguf_expert_graph(
+                fallback = gfx906_gguf_expert_graph_fallback(
                     model_config, parallel_config, scheduler_config, speculative_config
-                ):
+                )
+                if fallback is None:
                     compilation_config.mode = CompilationMode.NONE
                     compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+                    if speculative_config is None:
+                        max_graph_requests = min(4, scheduler_config.max_num_seqs)
+                        compilation_config.decode_cudagraph_capture_request_sizes = (
+                            list(range(1, max_graph_requests + 1))
+                        )
+                        compilation_config.max_decode_cudagraph_capture_requests = (
+                            max_graph_requests
+                        )
                     logger.info(
                         "Estimated %.2f GiB per GPU for GGUF expert offload. "
                         "Using FULL decode graphs with resident experts. Set "
@@ -2980,8 +3047,9 @@ class EngineArgs:
                     model_config.enforce_eager = True
                     logger.info(
                         "Estimated %.2f GiB per GPU for GGUF expert offload. "
-                        "Using eager execution for the expert cache.",
+                        "Using eager execution (resident expert graph: %s).",
                         cpu_offload_gb,
+                        fallback,
                     )
 
         offload_config = OffloadConfig(
@@ -3026,7 +3094,7 @@ class EngineArgs:
             offload_config=offload_config,
             attention_config=attention_config,
             aux_output_config=self.aux_output_config,
-            engram_config=self.engram_config,
+            engram_config=engram_config,
             mamba_config=mamba_config,
             kernel_config=kernel_config,
             lora_config=lora_config,
@@ -3052,6 +3120,36 @@ class EngineArgs:
             shutdown_timeout=self.shutdown_timeout,
         )
 
+        if gfx906_qwen4_exp:
+            logger.info(
+                "Qwen4Exp before profiling: TP=%d PP=%d DP=%d, dtype=%s, "
+                "quantization=%s, context_limit=%d, auto_fit=%s, "
+                "max_num_seqs=%d, max_num_batched_tokens=%d, auto_prefill=%s, "
+                "KV=%s, kv_cache_memory_bytes=%s, gpu_memory_utilization=%s, "
+                "ple_cpu_offload=%s, ple_disk_offload=%s, cpu_offload_gb=%.3f, "
+                "eager=%s, graph=%s, "
+                "draft=%s, draft_tokens=%d",
+                parallel_config.tensor_parallel_size,
+                parallel_config.pipeline_parallel_size,
+                parallel_config.data_parallel_size,
+                model_config.dtype,
+                model_config.quantization,
+                model_config.max_model_len,
+                model_config.original_max_model_len == -1,
+                scheduler_config.max_num_seqs,
+                scheduler_config.max_num_batched_tokens,
+                scheduler_config.auto_prefill_chunk_size,
+                cache_config.cache_dtype,
+                cache_config.kv_cache_memory_bytes,
+                cache_config.resolved_gpu_memory_utilization,
+                config.engram_config.cpu_offload if config.engram_config else None,
+                config.engram_config.disk_offload if config.engram_config else None,
+                offload_config.uva.cpu_offload_gb,
+                model_config.enforce_eager,
+                compilation_config.cudagraph_mode,
+                speculative_config.method if speculative_config else None,
+                config.num_speculative_tokens,
+            )
         return config
 
     def _check_feature_supported(self):
@@ -3141,6 +3239,13 @@ class EngineArgs:
                 UsageContext.LLM_CLASS: 256,
                 UsageContext.OPENAI_API_SERVER: 256,
             }
+
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx906
+
+            if on_gfx906():
+                # The request grid also sizes HIP graphs and per-request buffers.
+                default_max_num_seqs = dict.fromkeys([None, *UsageContext], 16)
 
         # tpu specific default values.
         if current_platform.is_tpu():

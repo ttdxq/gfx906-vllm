@@ -69,6 +69,7 @@ class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding, ABC):
     """ETP-sharded PLE table shared by device and pinned-host backends."""
 
     supports_prefetch: ClassVar[bool] = False
+    checkpoint_backed: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -225,7 +226,7 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
 
             if is_layer_skipped_gguf(
                 prefix,
-                quant_config.unquantized_modules,
+                getattr(quant_config, "unquantized_modules", []),
                 quant_config.packed_modules_mapping,
             ):
                 return Qwen4ExpPLEUnquantizedEmbeddingMethod()
@@ -428,6 +429,11 @@ class Qwen4ExpPLEGGUFEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
                 f"GGUF PLE table must have uint8 shape {expected_shape}, "
                 f"got {loaded_weight.dtype} {tuple(loaded_weight.shape)}"
             )
+        if layer.checkpoint_backed:
+            layer.accept_checkpoint_shard(
+                0, loaded_weight, layer.org_vocab_size, "weight"
+            )
+            return
         with torch.device(param.device):
             param.data = layer.allocate_embedding_weight(
                 layer.num_embeddings_per_partition, row_bytes, torch.uint8
@@ -525,6 +531,15 @@ class Qwen4ExpPLEGGUFEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         return embeddings.to(output_dtype)
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if layer.checkpoint_backed:
+            layer.bind_file_shards()
+            logger.info(
+                "Loaded file-backed GGUF PLE table: type=%s, rows=%d, row bytes=%d",
+                layer.weight_type.weight_type,
+                layer.org_vocab_size,
+                layer.weight.shape[1],
+            )
+            return
         if layer.weight.numel() == 0:
             raise ValueError("GGUF PLE embedding table was not loaded")
         if isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding):
@@ -1030,15 +1045,16 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
                             "pinned PLE prefetch buffer must be allocated "
                             "eagerly, before cudagraph capture"
                         )
-                    self._prefetch_stream = torch.cuda.Stream(
-                        device=self._uva_weight.device
-                    )
+                    uva_weight = self._uva_weight
+                    if uva_weight is None:
+                        raise RuntimeError("pinned PLE weight has no UVA view")
+                    self._prefetch_stream = torch.cuda.Stream(device=uva_weight.device)
                     buffer = torch.empty(
                         self._prefetch_rows,
                         self._num_ngram_heads,
                         self.embedding_dim,
                         dtype=self.embedding_method.lookup_dtype(self),
-                        device=self._uva_weight.device,
+                        device=uva_weight.device,
                     )
                     self._prefetch_buffer = buffer
         prefetch_stream = self._prefetch_stream

@@ -5,10 +5,12 @@
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4exp_hc_mix(
     torch::Tensor residual, std::optional<torch::Tensor> block,
     std::optional<torch::Tensor> injection, torch::Tensor norm,
-    torch::Tensor down, torch::Tensor up, double eps);
+    torch::Tensor down, torch::Tensor up, double eps, int64_t hc_count);
 
 torch::Tensor LLMM1(at::Tensor& in_a, at::Tensor& in_b,
                     const int64_t rows_per_block);
+
+torch::Tensor gfx906_gemv(const at::Tensor& x, const at::Tensor& weight);
 
 torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
                        const std::optional<at::Tensor>& in_bias,

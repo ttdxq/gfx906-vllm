@@ -110,6 +110,38 @@ def test_pytorch_sort_chunking(monkeypatch, mode):
     torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("rows,vocab", [(2, 32768), (3, 248320), (4, 129121)])
+def test_gfx906_top_p_preserves_batched_scan_and_ties(rows, vocab):
+    if not current_platform.is_rocm() or not HAS_TRITON:
+        pytest.skip("Requires ROCm and Triton")
+    from vllm.platforms.rocm import on_gfx906
+
+    if not on_gfx906():
+        pytest.skip("Requires gfx906")
+    from vllm.v1.sample.ops.top_p_gfx906 import cumsum_
+
+    generator = Generator(device=DEVICE_TYPE).manual_seed(1729)
+    storage = torch.randint(
+        -6, 7, (rows, vocab + 1), device=DEVICE_TYPE, generator=generator
+    ).float()
+    storage[:, 1::11] = -torch.inf
+    probs = storage[:, 1:].sort().values.softmax(dim=-1)
+    expected = probs.cumsum(dim=-1)
+    cumsum_(probs)
+    torch.testing.assert_close(probs, expected, atol=0, rtol=0)
+
+    # Place a cutoff directly on a cumulative probability. Changing the
+    # FP32 reduction order can drop a token even for nearly identical sums.
+    p = 1 - expected[:, -vocab // 16]
+    k = torch.arange(1, rows + 1, device=DEVICE_TYPE)
+    for top_k, top_p in [(None, p), (k, p[:1])]:
+        logits = storage.clone()[:, 1:]
+        ref = apply_top_k_top_p_pytorch(logits.clone(), top_k, top_p)
+        result = apply_top_k_top_p(logits, top_k, top_p)
+        assert result is logits
+        torch.testing.assert_close(result, ref, atol=0, rtol=0)
+
+
 @pytest.mark.skipif(
     not FLASHINFER_TOPK_TOPP_SUPPORTED,
     reason="Requires CUDA and flashinfer",

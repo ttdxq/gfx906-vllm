@@ -18,6 +18,7 @@ from __future__ import annotations
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.tile import use_gfx906_inner_grid
 
 
 @triton.jit
@@ -50,9 +51,10 @@ def _fused_post_conv_kernel(
     BLOCK_T: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    HEADS_FIRST: tl.constexpr = False,
 ):
-    i_tb = tl.program_id(0)
-    i_head = tl.program_id(1)
+    i_tb = tl.program_id(1) if HEADS_FIRST else tl.program_id(0)
+    i_head = tl.program_id(0) if HEADS_FIRST else tl.program_id(1)
 
     HK: tl.constexpr = H * K
     offs_t = i_tb * BLOCK_T + tl.arange(0, BLOCK_T)
@@ -178,7 +180,9 @@ def fused_post_conv_prep(
     BK = triton.next_power_of_2(K)
     BV = triton.next_power_of_2(V)
     BLOCK_T = 16
-    grid = (triton.cdiv(L, BLOCK_T), H + HV)
+    heads_first = dtype == torch.float16 and use_gfx906_inner_grid(L)
+    nt = triton.cdiv(L, BLOCK_T)
+    grid = (H + HV, nt) if heads_first else (nt, H + HV)
     _fused_post_conv_kernel[grid](
         mixed_qkv_ptr=conv_output,
         a_ptr=a,
@@ -206,6 +210,7 @@ def fused_post_conv_prep(
         OUTPUT_G_EXP=output_g_exp,
         SOFTPLUS_THRESHOLD=20.0,
         BLOCK_T=BLOCK_T,
+        HEADS_FIRST=heads_first,
         BK=BK,
         BV=BV,
         num_warps=4,

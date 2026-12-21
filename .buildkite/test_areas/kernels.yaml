@@ -75,6 +75,7 @@ steps:
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
       - tests/kernels/test_concat_mla_q.py
       - tests/kernels/test_rocm_fp32_router_gemm.py
+      - tests/kernels/moe/test_fused_topk.py
       - vllm/model_executor/layers/fused_moe/router/gate_linear.py
       - vllm/model_executor/layers/fused_moe/router/rocm_fp32_router_gemm.py
       - vllm/model_executor/layers/rotary_embedding/
@@ -93,6 +94,7 @@ steps:
         tests/kernels/test_top_k_per_row.py
         tests/kernels/test_rocm_fp32_router_gemm.py
         tests/kernels/test_hierarchical_lm_head.py
+      - pytest -v -s tests/kernels/moe/test_fused_topk.py -k gfx906_topk_rank_matches_legacy
 
 - label: ":nvidia: (H100) MiniMax Reduce RMS Kernels"
   key: kernels-minimax-reduce-rms-test-2-gpus
@@ -665,7 +667,7 @@ steps:
     - pytest -v -s tests/kernels/quantization/test_cutlass_scaled_mm.py
     - pytest -v -s tests/kernels/quantization/test_fp8_quant.py
     - pytest -v -s tests/models/quantization/test_mxfp8.py::test_quark_mxfp8_weight_only_checkpoint
-    - pytest -v -s tests/kernels/test_gguf_mmvq.py -k 'mmvq_all_formats_overwrite_output or packed_expert_addresses or native_gguf_moe_decode or shared_expert_gguf_activation_fusion or eager_gguf_linear or eager_gguf_moe or native_moe_weighted_sum or grouped_moe_prefill_fake_kernels or mmq_k_tail_ignores_adjacent_storage'
+    - pytest -v -s tests/kernels/test_gguf_mmvq.py -k 'mmvq_all_formats_overwrite_output or q8_0_mmq_overwrites_output_without_zero_fill or packed_expert_addresses or native_gguf_moe_decode or shared_expert_gguf_activation_fusion or eager_gguf_linear or eager_gguf_moe or native_moe_weighted_sum or grouped_moe_prefill_fake_kernels or mmq_k_tail_ignores_adjacent_storage'
   mirror:
     amd:
       automatic_shard: true
@@ -704,7 +706,7 @@ steps:
       - pytest -v -s tests/kernels/quantization -k "not test_nvfp4_dense_emulation"
       - pytest -v -s tests/kernels/test_gguf_mmvq.py -k 'grouped_moe_prefill or mixed_formats'
       - pytest -v -s tests/model_executor/layers/test_rocm_unquantized_gemm.py -k eager_rocm_gemm
-      - pytest -v -s tests/kernels/test_gguf_mmvq.py -k 'mmvq_all_formats_overwrite_output or packed_expert_addresses or native_gguf_moe_decode or shared_expert_gguf_activation_fusion or eager_gguf_linear or eager_gguf_moe or native_moe_weighted_sum or mmq_k_tail_ignores_adjacent_storage'
+      - pytest -v -s tests/kernels/test_gguf_mmvq.py -k 'mmvq_all_formats_overwrite_output or q8_0_mmq_overwrites_output_without_zero_fill or packed_expert_addresses or native_gguf_moe_decode or shared_expert_gguf_activation_fusion or eager_gguf_linear or eager_gguf_moe or native_moe_weighted_sum or mmq_k_tail_ignores_adjacent_storage'
       - >-
         pytest -v -s
         tests/kernels/test_gguf_expert_cache.py

@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
     HiSparseConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.hisparse import runtime as runtime_module
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -40,6 +41,32 @@ from vllm.v1.hisparse.types import (
 )
 from vllm.v1.metrics.stats import KVCacheEvictionEvent
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
+
+
+@pytest.mark.parametrize("pages_per_block", [1, 2])
+def test_paged_cache_view_excludes_allocator_padding(pages_per_block):
+    """The backing slab may be rounded up independently of the page stride."""
+    block_size, row_width, num_blocks = 4, 1040, 3
+    page_bytes = block_size * row_width
+    stride = pages_per_block * page_bytes
+    backing = torch.zeros(num_blocks * stride + 3072, dtype=torch.uint8)
+    view = runtime_module.PagedCacheView.bind(
+        backing,
+        dtype=torch.int8,
+        row_width=row_width,
+        byte_offset=stride - page_bytes,
+        block_stride=stride,
+        num_blocks=num_blocks,
+        block_size=block_size,
+    )
+    view.cache[-1, -1].fill_(23)
+    assert view.attention_cache.shape == (
+        (num_blocks - 1) * pages_per_block + 1,
+        block_size,
+        row_width,
+    )
+    assert torch.all(view.attention_cache[-1, -1] == 23)
+    assert not backing[-3072:].any()
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -254,13 +281,13 @@ class _FakeEvent:
         pass
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="The worker stub lacks max_swap_rows, and ROCm rejects the real "
-    "HiSparse backend (#64240); no fix for the stub yet",
+@pytest.mark.parametrize(
+    "mirror_per_layer, sources", [(True, 1), (False, 2), (True, 2)]
 )
 @pytest.mark.parametrize("cg_mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
-def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
+def test_draft_layer_rows_mirrored_after_drafter(
+    monkeypatch, cg_mode, mirror_per_layer, sources
+):
     """Draft-layer host rows must hold the drafter's writes before page release.
 
     The drafter writes its layers' rows after the target forward. Mirroring
@@ -294,8 +321,9 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
         runtime = SimpleNamespace(
             is_group_leader=True,
             eager_host_mirror=True,
-            resident_source_index=0,
+            resident_source_index=sources - 1 if draft_layer else 0,
             host_cache=torch.zeros(4 * block_size, width),
+            max_swap_rows=block_size,
             request_state_indices=request_state_indices,
             begin_forward=MagicMock(),
         )
@@ -320,6 +348,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
         MagicMock(),
     )
     monkeypatch.setattr(worker.backend, "swap_blocks_batch", swap_blocks_batch)
+    monkeypatch.setattr(type(worker.backend), "mirror_per_layer", mirror_per_layer)
     worker.initialize(
         handles,
         ["target", "draft"],
@@ -341,7 +370,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
                         SparseKVPageTransfer(
                             transfer_id=transfer_id,
                             host_block_id=host_block,
-                            resident_block_ids=(resident_block,),
+                            resident_block_ids=(resident_block,) * sources,
                         )
                     ]
                 ),
@@ -350,7 +379,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
                 {
                     "req": (
                         SparseKVRowMirror(
-                            source_starts=(resident_block * block_size,),
+                            source_starts=(resident_block * block_size,) * sources,
                             destination_start=host_block * block_size,
                             num_rows=block_size,
                         ),
@@ -381,6 +410,9 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
     target.view.cache[resident_block] = 1.0
     if cg_mode != CUDAGraphMode.FULL:
         target.finish_kv_update()
+        # Layers sharing a source wait until the whole source is ready.
+        early_dma = mirror_per_layer and sources > 1
+        assert any(kind == "dma" for kind, _ in log) == early_dma
     connector.finish_forward()
     enqueued_before_draft = list(worker._enqueued_transfer_ids)
 
@@ -567,3 +599,88 @@ def test_residency_updates_persist_by_state_row():
 
     assert table[0, [0, 2]].tolist() == [[4, 5, 0, 0], [1, 0, 3, 6]]
     assert table[1, [0, 2]].tolist() == [[14, 15, 0, 0], [11, 0, 13, 16]]
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm hot row lookup")
+@pytest.mark.parametrize(("width", "capacity"), [(257, 771), (2051, 8204)])
+def test_hisparse_single_request_replay_matches_batch_lru(width, capacity):
+    """Repeated verification rows must preserve both the plan and future evictions."""
+    from vllm.platforms.rocm import on_gfx906
+    from vllm.v1.hisparse.rocm import ROCmCacheOps
+
+    if not on_gfx906():
+        pytest.skip("Single-request direct lookup requires gfx906")
+
+    page = 128
+    pages = 8 * capacity // page
+    host = torch.empty((pages * page, 16), dtype=torch.uint8, pin_memory=True)
+    ops = ROCmCacheOps(host)
+    assert ops.use_direct_lookup
+    with torch.device("cuda"):
+        num_blocks = (capacity + page - 1) // page
+        hot = torch.empty((num_blocks + 2, page, 16), dtype=torch.uint8)
+        table = torch.arange(num_blocks, 0, -1, dtype=torch.int32)[None]
+        source = torch.arange(1, pages, dtype=torch.int32)[None]
+        resident = torch.zeros_like(source)
+        resident[:, ::7] = num_blocks + 1
+        ids = torch.full((3, width), -1, dtype=torch.int32)
+        requests = torch.zeros(3, dtype=torch.int32)
+        valid = torch.tensor([3], dtype=torch.int32)
+        states = torch.tensor([0], dtype=torch.int32)
+        lengths = torch.empty_like(requests)
+        plan = dict(
+            gpu_rows=ids.clone(),
+            tags=torch.full((1, capacity), -1, dtype=torch.int32),
+            lru=torch.arange(capacity, dtype=torch.int32).short()[None],
+            stats=torch.zeros(2, dtype=torch.int64),
+            physical=ids.clone(),
+            swap_src=ids.clone(),
+            swap_dst=ids.clone(),
+            counts=requests.clone(),
+        )
+    old = {name: tensor.clone() for name, tensor in plan.items()}
+
+    def lookup(buffers, valid_counts):
+        ops.hisparse_resolve_residency(
+            host,
+            hot,
+            table,
+            ids,
+            states=states,
+            region_stride=capacity,
+            max_union_rows=ids.numel(),
+            attention_stride=2 * page,
+            requests=requests,
+            source=source,
+            block_size=page,
+            valid_counts=valid_counts,
+            resident=resident,
+            resident_block_size=page,
+            valid_rows=valid,
+            **buffers,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        lookup(plan, None)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            lookup(plan, None)
+    torch.cuda.current_stream().wait_stream(stream)
+    offsets = torch.arange(ids.numel(), device="cuda", dtype=torch.int32).view_as(ids)
+    for step, rows in enumerate((3, 2, 3, 0, 3, 3, 1)):
+        valid.fill_(rows)
+        states.fill_(-1 if step == 5 else 0)
+        ids.copy_((pages - 1) * page - 1 - (offsets + step * width))
+        ids[1, ::2] = ids[0, ::2]
+        ids[:, ::11] = -1
+        ids[0, 1] = (pages - 1) * page - 1
+        graph.replay()
+        # Requesting per-row valid counts exercises the generic stable sort.
+        lookup(old, lengths)
+        for name in ("gpu_rows", "tags", "lru", "stats", "physical", "counts"):
+            assert torch.equal(plan[name], old[name]), name
+        for row, count in enumerate(old["counts"].tolist()):
+            for name in ("swap_src", "swap_dst"):
+                assert torch.equal(plan[name][row, :count], old[name][row, :count])

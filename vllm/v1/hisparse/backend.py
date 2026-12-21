@@ -18,8 +18,13 @@ if TYPE_CHECKING:
 
 
 class HiSparseBackend:
+    uses_residency_shared_memory = False
     supports_shared_host_pool = False
     stats_dtype = torch.uint64
+
+    @property
+    def mirror_per_layer(self) -> bool:
+        return True
 
     def check_available(self) -> None:
         raise NotImplementedError
@@ -79,21 +84,8 @@ class HiSparseBackend:
         raise NotImplementedError
 
 
-class CUDAHiSparseBackend(HiSparseBackend):
-    supports_shared_host_pool = True
-
-    def check_available(self) -> None:
-        names = (
-            "hisparse_resolve_residency",
-            "hisparse_invalidate_written_slots",
-            "hisparse_gather_plan",
-            "hisparse_gather_compact",
-        )
-        if not all(hasattr(torch.ops._C_cache_ops, name) for name in names):
-            raise RuntimeError(
-                "HiSparse requires its compiled _C_cache_ops CUDA kernels. "
-                "Rebuild vLLM from source with csrc/hisparse_kernels.cu."
-            )
+class TorchHiSparseBackend(HiSparseBackend):
+    """Torch stream, pinned memory and DMA operations shared by CUDA and HIP."""
 
     def pin_tensor(self, tensor: torch.Tensor) -> None:
         from vllm.utils.host_memory import pin_tensor
@@ -104,9 +96,6 @@ class CUDAHiSparseBackend(HiSparseBackend):
         from vllm.utils.host_memory import unpin_tensor
 
         unpin_tensor(tensor)
-
-    def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
-        return torch.ops._C_cache_ops
 
     def create_ipc_event(self) -> Any:
         return torch.cuda.Event(interprocess=True)
@@ -126,6 +115,27 @@ class CUDAHiSparseBackend(HiSparseBackend):
         from vllm import _custom_ops as ops
 
         ops.swap_blocks_batch(src, dst, sizes)
+
+
+class CUDAHiSparseBackend(TorchHiSparseBackend):
+    uses_residency_shared_memory = True
+    supports_shared_host_pool = True
+
+    def check_available(self) -> None:
+        names = (
+            "hisparse_resolve_residency",
+            "hisparse_invalidate_written_slots",
+            "hisparse_gather_plan",
+            "hisparse_gather_compact",
+        )
+        if not all(hasattr(torch.ops._C_cache_ops, name) for name in names):
+            raise RuntimeError(
+                "HiSparse requires its compiled _C_cache_ops CUDA kernels. "
+                "Rebuild vLLM from source with csrc/hisparse_kernels.cu."
+            )
+
+    def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
+        return torch.ops._C_cache_ops
 
 
 def get_hisparse_backend() -> HiSparseBackend:

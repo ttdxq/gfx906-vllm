@@ -9,9 +9,8 @@ import torch
 from gguf import GGUFReader
 
 from vllm import _custom_ops as ops
-from vllm.model_executor.utils import set_random_seed
 from vllm.utils.argparse_utils import FlexibleArgumentParser
-from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, set_random_seed
 
 DEFAULT_TENSORS = [
     "blk.0.ffn_gate.weight",

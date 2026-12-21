@@ -14,15 +14,17 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.triton_utils.tile import tile_pointers
+from vllm.triton_utils.tile import tile_pointers, use_gfx906_inner_grid
 
 from .index import prepare_chunk_indices
 from .op import make_tensor_descriptor
 from .utils import (
     GFX906_GDN_TRITON_PREFILL_ENABLED,
+    gdn_autotune,
     input_guard,
     is_amd,
     is_tma_supported,
+    prune_gdn_prefill_stages,
 )
 
 FLA_TRIL_PRECISION = os.environ.get("FLA_TRIL_PRECISION", "ieee")
@@ -80,7 +82,8 @@ def _solve_tril_eager(
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({}, num_warps=4, num_stages=2),
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [1, 2, 4, 8]
@@ -155,7 +158,8 @@ def solve_tril_16x16_kernel(
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({}, num_warps=4, num_stages=2),
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [1, 2, 4, 8]
@@ -280,7 +284,12 @@ def merge_16x16_to_32x32_inverse_kernel(
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=[
+        triton.Config({}, num_warps=4, num_stages=2),
+        triton.Config({}, num_warps=1, num_stages=1),
+    ],
+    prune_configs_by={"early_config_prune": prune_gdn_prefill_stages},
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4, 8]
@@ -300,8 +309,10 @@ def merge_16x16_to_64x64_inverse_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    HEADS_FIRST: tl.constexpr = False,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    i_t = tl.program_id(1) if HEADS_FIRST else tl.program_id(0)
+    i_bh = tl.program_id(0) if HEADS_FIRST else tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -563,8 +574,7 @@ def solve_tril(
     cu_seqlens: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.float,
 ) -> torch.Tensor:
-    """
-    Compute the inverse of the matrix I + A
+    """Compute the inverse of the matrix I + A
     A should be strictly lower triangular, i.e., A.triu() == 0.
 
     Args:
@@ -578,6 +588,7 @@ def solve_tril(
 
     Returns:
         (I + A)^-1 with the same shape as A
+
     """
     assert A.shape[-1] in [16, 32, 64]
     output_dtype = A.dtype if output_dtype is None else output_dtype
@@ -586,7 +597,7 @@ def solve_tril(
     chunk_indices = (
         prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     )
-    NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
+    NT = len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, BT)
 
     if _is_gfx906_rocm() and not GFX906_GDN_TRITON_PREFILL_ENABLED:
         return _solve_tril_eager(A=A, cu_seqlens=cu_seqlens, output_dtype=output_dtype)
@@ -599,7 +610,11 @@ def solve_tril(
     elif BT == 64:
         merge_fn = merge_16x16_to_64x64_inverse_kernel
 
-    merge_fn[NT, B * H](
+    heads_first = (
+        BT == 64 and output_dtype == torch.float16 and use_gfx906_inner_grid(T)
+    )
+    grid = (B * H, NT) if heads_first else (NT, B * H)
+    merge_fn[grid](
         A=A,
         Ai=Ai,
         cu_seqlens=cu_seqlens,
@@ -609,5 +624,6 @@ def solve_tril(
         BT=BT,
         USE_TMA=is_tma_supported,
         DOT_PRECISION=FLA_TRIL_PRECISION,
+        **({"HEADS_FIRST": True} if heads_first else {}),
     )
     return Ai

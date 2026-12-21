@@ -3,6 +3,7 @@
 
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -52,6 +53,35 @@ print(driver.granularity(0))
     )
     assert result.returncode == 0, result.stderr[-2000:]
     assert int(result.stdout.strip().splitlines()[-1]) > 0
+
+
+@pytest.mark.parametrize(
+    "version, arch, skip",
+    [
+        ((7, 14), "gfx906:sramecc+", True),
+        ((7, 14), "gfx942", False),
+        ((7, 17), "gfx906", False),
+    ],
+)
+def test_hip_set_access_probe_guard(monkeypatch, version, arch, skip):
+    from vllm.utils import vmm_driver
+
+    driver = vmm_driver.HipVmmDriver.__new__(vmm_driver.HipVmmDriver)
+    monkeypatch.setattr(driver, "runtime_version", lambda: version)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: SimpleNamespace(gcnArchName=arch),
+    )
+    probes = []
+    monkeypatch.setattr(
+        vmm_driver,
+        "_set_access_fails_within_reservation",
+        lambda d, i: probes.append(i),
+    )
+    reason = driver.unusable_runtime_reason(1)
+    assert (reason is not None) == skip
+    assert probes == ([] if skip else [1])
 
 
 class _SetAccessModel:

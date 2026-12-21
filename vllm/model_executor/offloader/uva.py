@@ -63,15 +63,18 @@ class UVAOffloader(BaseOffloader):
         """Wrap modules with UVA offloading."""
         if prefix:
             prefix = f"{prefix}."
-        modules = [
+        return [
             self._maybe_offload_to_cpu(module, prefix) for module in modules_generator
         ]
+
+    def post_init(self) -> None:
+        # Deferred GGUF parameters acquire their backing storage during loading.
         if self.cpu_offload_bytes > 0:
             logger.info(
-                "Total CPU offloaded parameters: %s",
+                "CPU offloaded parameters after loading: %s GiB (budget %s GiB)",
                 format_gib(self.cpu_offload_bytes),
+                format_gib(self.cpu_offload_max_bytes),
             )
-        return modules
 
     def targets(self, param_name: str) -> bool:
         """Whether `cpu_offload_params` selects the parameter `param_name`."""

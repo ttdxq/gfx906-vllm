@@ -144,6 +144,10 @@ def _make_draft_vllm_config(
         draft_quant_config.unquantized_modules = _remap_gguf_unquantized_modules(
             draft_quant_config.unquantized_modules, mtp_start_layer_idx
         )
+        draft_quant_config.shared_expert_blocks = {
+            mtp_start_layer_idx + index: block
+            for index, block in draft_quant_config.shared_expert_blocks.items()
+        }
     else:
         draft_quant_config = get_draft_quant_config(vllm_config)
 
@@ -300,6 +304,14 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         """Select on MTP step 0 and reuse its QSA indices on later steps."""
         for attention in self._iter_qsa_attentions():
             attention.indexer.skip_topk = skip
+
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        """Read attention only for rows the speculator may sample or recycle."""
+        from vllm.platforms.rocm import on_gfx906
+
+        if on_gfx906():
+            for attention in self._iter_qsa_attentions():
+                attention.impl.draft_rows = rows
 
     def compact_topk_indices(self, row_indices: torch.Tensor) -> None:
         """Keep each request's target-aligned step-0 sparse-index row."""

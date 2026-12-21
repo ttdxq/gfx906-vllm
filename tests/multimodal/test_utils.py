@@ -16,6 +16,7 @@ from vllm.multimodal.utils import (
     argsort_mm_positions,
     encode_image_url,
     group_and_batch_mm_items,
+    group_and_batch_mm_kwargs,
 )
 
 
@@ -188,6 +189,33 @@ def test_argsort_mm_positions(case):
     modality_idxs = argsort_mm_positions(mm_positions)
 
     assert modality_idxs == expected_modality_idxs
+
+
+def test_image_batches_preserve_order_and_other_modalities():
+    from vllm.platforms import current_platform
+
+    field = MultiModalBatchedField()
+    items = [
+        (
+            modality,
+            MultiModalKwargsItem(
+                {"x": MultiModalFieldElem(data=torch.tensor([i]), field=field)}
+            ),
+        )
+        for modality in ("image", "video")
+        for i in range(9)
+    ]
+    batches = list(group_and_batch_mm_kwargs(items))
+    image_sizes = [9]
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        if on_gfx906():
+            image_sizes = [8, 1]
+    assert [size for _, size, _ in batches] == [*image_sizes, 9]
+    assert torch.cat([data["x"] for _, _, data in batches]).flatten().tolist() == (
+        list(range(9)) * 2
+    )
 
 
 def test_group_and_batch_mm_items_split_by_fieldset():

@@ -292,13 +292,14 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor,
         slot_mapping: torch.Tensor,
         gate_out: torch.Tensor | None,
+        main_kv_cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """Prepare the indexer and `attn`'s main attention in one launch.
 
         Normalizes and rotates the index Q, compresses K and writes both side
         caches, which replaces `project_qk`'s norm/RoPE half and the whole of
         `_update_and_compress`. The same launch applies `attn`'s QK-norm and
-        RoPE, copies its gate and writes its K/V into `attn.kv_cache`,
+        RoPE, copies its gate and writes its K/V into the active device cache,
         replacing `_project_qkv_gate` and `do_kv_cache_update`. Both halves
         must stay numerically interchangeable with what they replace.
         """
@@ -310,7 +311,9 @@ class QSAIndexer(nn.Module):
             self.index_head_dim,
             dtype=self.indexer_dtype,
         )
-        main_kv_cache = attn.kv_cache.transpose(1, 2)
+        if main_kv_cache is None:
+            main_kv_cache = attn.kv_cache
+        main_kv_cache = main_kv_cache.transpose(1, 2)
         if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
             # Reinterpret the uint8 cache in the platform's native fp8 flavor,
             # matching the C++ cache-update op and the attention backend's
@@ -361,6 +364,7 @@ class QSAIndexer(nn.Module):
         out: torch.Tensor | None,
         *,
         max_seq_len: int | None = None,
+        draft_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from .ops.qsa import qsa_select_paged_tokens
 
@@ -378,6 +382,7 @@ class QSAIndexer(nn.Module):
                 metadata.num_prefills == 0 and metadata.decode_query_len == 1
             ),
             max_seq_len=metadata.max_seq_len if max_seq_len is None else max_seq_len,
+            draft_rows=draft_rows,
         )
 
     def forward(
@@ -390,11 +395,13 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         gate_out: torch.Tensor | None = None,
+        main_kv_cache: torch.Tensor | None = None,
+        draft_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Return fixed-width request-relative token indices padded with `-1`.
 
         With `attn.use_fused_qsa_prepare`, the same launch also writes
-        `attn`'s K/V into `attn.kv_cache` at `slot_mapping` and prepares
+        `attn`'s K/V into the active device cache at `slot_mapping` and prepares
         its Q and gate from `qkv`, returned as the second element (None
         otherwise). The gate is written into `gate_out` when given. `qkv`,
         `slot_mapping` and `gate_out` are only read in that mode.
@@ -433,6 +440,7 @@ class QSAIndexer(nn.Module):
                 qkv,
                 slot_mapping,
                 gate_out,
+                main_kv_cache,
             )
         else:
             q, token_k = self.project_qk(hidden_states, positions)
@@ -446,7 +454,8 @@ class QSAIndexer(nn.Module):
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, main_outputs
-        return self._select(q, compressed_metadata, out), main_outputs
+        selected = self._select(q, compressed_metadata, out, draft_rows=draft_rows)
+        return selected, main_outputs
 
 
 __all__ = ["QSAIndexer", "apply_qsa_rope"]

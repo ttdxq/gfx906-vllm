@@ -1597,6 +1597,96 @@ def test_disk_offload_rejects_shards_it_cannot_serve_from_files(
             embedding.quant_method.process_weights_after_loading(embedding)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_amd_gguf_ple_disk_staging(monkeypatch, tmp_path, device):
+    import gguf
+
+    from vllm.model_executor.layers.quantization.gguf import GGUFConfig
+    from vllm.model_executor.model_loader.weight_utils import (
+        gguf_quant_weights_iterator,
+    )
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    _mock_etp_group(monkeypatch)
+    for mod in (embedding_module, parameter_module):
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    cfg = SimpleNamespace(
+        load_config=SimpleNamespace(load_format="gguf"),
+        engram_config=EngramConfig(disk_offload=True),
+    )
+    for mod in (amd_ple_layer, nvidia_ngram_embedding_module):
+        monkeypatch.setattr(mod, "get_current_vllm_config", lambda: cfg)
+    config = SimpleNamespace(
+        ngram_size=2,
+        heads_per_ngram=2,
+        eos_token_id=0,
+        vocab_size=64,
+        ngram_vocab_size_base=8,
+        make_ngram_vocab_size_divisible_by=1,
+    )
+    with torch.device(device):
+        module = amd_ple_layer.Qwen4ExpNGramEmbedding(
+            config,
+            320,
+            0,
+            8,
+            "test",
+            "layer",
+            params_dtype=torch.float16,
+            quant_config=GGUFConfig(),
+        )
+    embedding = module.ngram_embedding
+    assert isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding)
+    path = tmp_path / "tiny.gguf"
+    qtype = gguf.GGMLQuantizationType.Q4_0
+    packed = gguf.quantize(torch.randn(24, 160).numpy(), qtype)
+    writer = gguf.GGUFWriter(path, "qwen4exp")
+    name = "per_layer_token_embd.weight"
+    writer.add_tensor(name, packed, raw_dtype=qtype)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    weights = gguf_quant_weights_iterator(str(path), {name: "ngram_embedding.weight"})
+    for param_name, weight in weights:
+        module.load_weights([(param_name.replace(".qweight", ".weight"), weight)])
+    embedding.quant_method.process_weights_after_loading(embedding)
+    assert embedding.weight.shape == (0, 90)
+    ids = torch.tensor([[23, 0], [23, 7], [23, 23]])
+    embedding.copy_ids_to_host(ids)
+    embedding.stage_rows(3)
+    actual = embedding._planes["weight"][0][:3].cpu()
+    torch.testing.assert_close(actual, torch.from_numpy(packed)[ids])
+    if device == "cuda":
+        expected = torch.from_numpy(gguf.dequantize(packed, qtype)).half()
+        torch.testing.assert_close(
+            embedding.staged_rows(3).cpu(), expected[ids].flatten(1), atol=0, rtol=0
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = embedding.staged_rows(3)
+        for rows in (ids.flip(0), ids):
+            embedding.copy_ids_to_host(rows)
+            embedding.stage_rows(3)
+            graph.replay()
+            torch.testing.assert_close(
+                output.cpu(), expected[rows].flatten(1), atol=0, rtol=0
+            )
+    with monkeypatch.context() as m:
+
+        def fail_read(*args):
+            raise OSError("checkpoint read failed")
+
+        m.setattr(os, "preadv", fail_read)
+        with pytest.raises(OSError, match="checkpoint read failed"):
+            embedding.stage_rows(3)
+    os.truncate(path, 1)
+    with pytest.raises(ValueError, match="truncated at offset"):
+        embedding.stage_rows(3)
+
+
 def test_disk_offload_fails_closed_on_truncation_and_reload(
     monkeypatch, tmp_path
 ) -> None:
@@ -2969,7 +3059,7 @@ def _build_amd_ngram_embedding(
     monkeypatch.setattr(
         amd_ple_layer,
         "get_current_vllm_config",
-        lambda: SimpleNamespace(engram_config=SimpleNamespace(cpu_offload=cpu_offload)),
+        lambda: SimpleNamespace(engram_config=EngramConfig(cpu_offload=cpu_offload)),
     )
     config = Qwen4ExpTextConfig(
         ngram_size=3,

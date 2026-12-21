@@ -395,6 +395,66 @@ def _tie_heavy_logits(
     not current_platform.is_cuda_alike(),
     reason="This test is skipped on non-CUDA platform.",
 )
+@pytest.mark.parametrize("num_tokens", [1, 16, 32, 33, 128, 129])
+@pytest.mark.parametrize("num_experts", [256, 512])
+@pytest.mark.parametrize("topk", [4, 8, 10, 64])
+@pytest.mark.parametrize("renormalize", [True, False])
+@pytest.mark.parametrize("scoring_func", ["softmax", "sigmoid"])
+@pytest.mark.parametrize("ties", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_gfx906_topk_rank_matches_legacy(
+    num_tokens: int,
+    num_experts: int,
+    topk: int,
+    renormalize: bool,
+    scoring_func: str,
+    ties: bool,
+    dtype: torch.dtype,
+):
+    """Rank selection must match the existing reduction loop bit for bit."""
+    torch.manual_seed(0)
+    if ties:
+        gating_output = torch.randint(
+            -2, 3, (num_tokens, num_experts), device="cuda"
+        ).to(dtype)
+        gating_output[0] = 1.0
+        if num_tokens > 1:
+            gating_output[1] = float("nan")
+        if num_tokens > 2:
+            gating_output[2] = float("inf")
+    else:
+        gating_output = torch.randn(num_tokens, num_experts, dtype=dtype, device="cuda")
+
+    is_padding = torch.arange(num_tokens, device="cuda") % 5 == 4
+    zero_bias = torch.zeros(num_experts, dtype=torch.float32, device="cuda")
+    topk_func = ops.topk_softmax if scoring_func == "softmax" else ops.topk_sigmoid
+    extra_args = {"routed_scaling_factor": 2.5} if scoring_func == "sigmoid" else {}
+    outputs = []
+
+    for bias in (None, zero_bias):
+        topk_weights = torch.empty(num_tokens, topk, dtype=torch.float32, device="cuda")
+        topk_ids = torch.empty(num_tokens, topk, dtype=torch.int32, device="cuda")
+        token_expert_indices = torch.empty_like(topk_ids)
+        topk_func(
+            topk_weights,
+            topk_ids,
+            token_expert_indices,
+            gating_output,
+            renormalize=renormalize,
+            e_score_correction_bias=bias,
+            is_padding=is_padding,
+            **extra_args,
+        )
+        outputs.append((topk_weights.view(torch.int32), topk_ids, token_expert_indices))
+
+    for candidate, baseline in zip(*outputs):
+        torch.testing.assert_close(candidate, baseline, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="This test is skipped on non-CUDA platform.",
+)
 @pytest.mark.parametrize("num_tokens", [1, 2047])
 @pytest.mark.parametrize("num_experts", [128, 352, 384, 512, 576])
 @pytest.mark.parametrize("topk", [1, 10, 32])

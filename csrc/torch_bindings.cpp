@@ -179,6 +179,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "-> Tensor");
   ops.impl("ggml_mul_mat_vec_a8", torch::kCUDA, &ggml_mul_mat_vec_a8);
 
+#ifdef USE_ROCM
+  ops.def(
+      "ggml_mul_mat_vec_a8_q8_0_group(Tensor[] weights, Tensor X) -> Tensor[]");
+  ops.impl("ggml_mul_mat_vec_a8_q8_0_group", torch::kCUDA,
+           &ggml_mul_mat_vec_a8_q8_0_group);
+#endif
+
   ops.def("ggml_silu_and_mul_mat_vec_a8(Tensor W, Tensor X, int type, "
           "SymInt row) -> Tensor");
   ops.impl("ggml_silu_and_mul_mat_vec_a8", torch::kCUDA,
@@ -285,6 +292,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "int type, SymInt row, SymInt top_k, SymInt tokens, "
       "int block_size=0, bool fused_silu=False, Tensor? quant_x=None) -> Tensor");
   ops.impl("ggml_moe_a8", torch::kCUDA, &ggml_moe_a8);
+  ops.def(
+      "ggml_moe_a8_out(Tensor X, Tensor W, Tensor sorted_token_ids, "
+      "Tensor expert_ids, Tensor num_tokens_post_padded, Tensor! output, "
+      "int type, SymInt row, SymInt top_k, SymInt tokens, "
+      "int block_size=0, bool fused_silu=False, Tensor? quant_x=None) -> ()");
+  ops.impl("ggml_moe_a8_out", torch::kCUDA, &ggml_moe_a8_out);
 
   ops.def(
       "ggml_moe_a8_vec(Tensor X, Tensor W, "

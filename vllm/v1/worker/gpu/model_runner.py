@@ -153,7 +153,7 @@ from vllm.v1.worker.gpu.lora_utils import (
     get_lora_capture_cases,
     get_num_active_loras_for_dispatch,
 )
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache, EncoderProfile
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
@@ -248,6 +248,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.max_model_len = self.model_config.max_model_len
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
+        self.prefill_profile_time: tuple[int, float] | None = None
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
 
@@ -1102,14 +1103,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
     @torch.inference_mode()
-    def profile_run(self, randomize_inputs: bool = False) -> None:
+    def profile_run(
+        self, randomize_inputs: bool = False, *, skip_encoder: bool = False
+    ) -> EncoderProfile | None:
         if self.vllm_config.aux_output_config.enabled:
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
             )
-        if self.supports_mm_inputs and self.is_first_pp_rank:
+        auto_prefill = self.scheduler_config.auto_prefill_chunk_size
+        encoder_profile = None
+        if self.supports_mm_inputs and self.is_first_pp_rank and not skip_encoder:
             mm_config = self.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
+                if auto_prefill:
+                    allocated = torch.accelerator.memory_allocated(self.device)
+                    reserved = torch.accelerator.memory_reserved(self.device)
                 mm_budget = MultiModalBudget(
                     self.vllm_config, self.mm_registry, enable_cache=False
                 )
@@ -1117,17 +1125,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model_state.encoder_runner.profile_encoder_cache(
                     dummy_mm_inputs, mm_budget
                 )
+                if auto_prefill:
+                    encoder_profile = EncoderProfile.measure(
+                        self.device, allocated, reserved
+                    )
 
         profile_tokens = self.scheduler_config.max_num_forward_tokens
-        if profile_tokens is None and self.scheduler_config.auto_prefill_chunk_size:
+        if profile_tokens is None and auto_prefill:
             profile_tokens = self.scheduler_config.max_num_scheduled_tokens
         profile_tokens = profile_tokens or self.max_num_tokens
+        if auto_prefill:
+            torch.accelerator.synchronize()
+            start = time.perf_counter()
         hidden_states, sample_hidden_states = self._dummy_run(
             profile_tokens,
             skip_attn=True,
             is_profile=True,
             randomize_inputs=randomize_inputs,
         )
+        if auto_prefill:
+            torch.accelerator.synchronize()
+            self.prefill_profile_time = (profile_tokens, time.perf_counter() - start)
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
         if self.is_last_pp_rank:
@@ -1141,6 +1159,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         del hidden_states, sample_hidden_states
         self.reset_encoder_cache()
         gc.collect()
+        return encoder_profile
 
     def reset_mm_cache(self) -> None:
         if self.encoder_cache is not None:
@@ -1874,9 +1893,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def supports_prefill_forward_split(self) -> bool:
         """Whether logical prefill steps can contain several bounded forwards."""
+        return self.max_num_reqs == 1 and self.supports_auto_context_optimizations()
+
+    def supports_auto_context_optimizations(self) -> bool:
+        """Runner configurations supported by split prefill and cold weight staging."""
         return (
-            self.max_num_reqs == 1
-            and self.dp_size == 1
+            self.dp_size == 1
             and not self.use_pp
             and self.pcp_manager is None
             and not self.use_dcp

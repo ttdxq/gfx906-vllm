@@ -11,6 +11,7 @@ from vllm.multimodal.cache import (
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.multimodal.registry import MultiModalRegistry
+from vllm.multimodal.utils import encoder_batch_size
 from vllm.utils.jsontree import json_map_leaves
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
@@ -181,7 +182,7 @@ class MultiModalBudget:
             min(max_encoder_items_per_batch, max_decoder_items_per_batch),
         )
 
-        return max_items_per_prompt, max_items_per_batch
+        return max_items_per_prompt, encoder_batch_size(modality, max_items_per_batch)
 
     def get_modality_with_max_tokens(self) -> str:
         mm_max_toks_per_item = self.mm_max_toks_per_item

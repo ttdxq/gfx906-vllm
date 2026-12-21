@@ -103,9 +103,12 @@ class PagedCacheView:
             # Blocks whole rows apart: kernels read the strided cache as flat rows.
             assert block_stride % row_bytes == 0
             return cls(cache, cache, block_size, block_stride // row_bytes)
-        attention_cache = (
-            raw_tensor[byte_offset:].view(dtype).view(-1, block_size, row_width)
-        )
+        # The allocator may round the slab up independently of the page size.
+        # Include interleaved pages up to this layer's last addressable row.
+        page_bytes = block_size * row_bytes
+        span = (num_blocks - 1) * block_stride + page_bytes if num_blocks else 0
+        attention_cache = raw_tensor[byte_offset : byte_offset + span].view(dtype)
+        attention_cache = attention_cache.view(-1, block_size, row_width)
         return cls(cache, attention_cache, block_size, block_stride // row_bytes)
 
 
@@ -685,7 +688,7 @@ class HiSparseRuntime:
         # block table and need not be contiguous in the shared slab.
         self.region_stride = config.device_buffer_size
         self.max_union_rows = config.max_union_rows
-        if self.device.type == "cuda":
+        if self.device.type == "cuda" and self.backend.uses_residency_shared_memory:
             _check_residency_shared_memory(self.device, config)
 
         row_bytes = row_width * kv_dtype.itemsize

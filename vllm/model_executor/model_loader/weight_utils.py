@@ -2116,13 +2116,10 @@ def gguf_quant_weights_iterator(
     layer with different quant types.
     """
 
-    # Copy-on-write mappings keep loader transforms safe while avoiding a
-    # full host copy of large tensors such as the Qwen4Exp PLE table.
-    readers = [
-        read_gguf(shard, mode="c") for shard in get_gguf_shard_files(gguf_file)
-    ]
-
-    for reader in readers:
+    shards = get_gguf_shard_files(gguf_file)
+    # Reuse the loader's metadata cache for the type pass.
+    for shard in shards:
+        reader = read_gguf(shard)
         for tensor in reader.tensors:
             if tensor.name in gguf_to_hf_name_map:
                 weight_type = tensor.tensor_type
@@ -2140,7 +2137,10 @@ def gguf_quant_weights_iterator(
                     weight_type = torch.tensor(weight_type)
                     yield weight_type_name, weight_type
 
-    for reader in readers:
+    # Keep copy-on-write mappings only for the active shard and any tensors
+    # retained by consumers. Their NumPy owners keep those views valid.
+    for shard in shards:
+        reader = read_gguf(shard, mode="c")
         for tensor in reader.tensors:
             if tensor.name in gguf_to_hf_name_map:
                 weight = tensor.data

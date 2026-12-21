@@ -27,6 +27,25 @@ for i, v in enumerate(test_sizes):
     test_sizes[i] -= v % 8
 
 
+@pytest.mark.parametrize("size", [2, 3, 4, 6, 8])
+def test_rocm_p2p_uses_visible_ordinals(monkeypatch, size):
+    order = list(reversed(range(size + 1)))
+    monkeypatch.setattr(torch.accelerator, "device_count", lambda: len(order))
+    monkeypatch.setattr(
+        current_platform, "visible_device_id_to_physical_device_id", order.__getitem__
+    )
+    device = torch.device("cuda", 1)
+    peers = [order[0], *order[3:]]
+    monkeypatch.setattr(
+        torch.cuda,
+        "can_device_access_peer",
+        lambda src, dst: src == device and dst not in (1, 2),
+    )
+    assert car._rocm_can_access_peers(device, peers)
+    assert not car._rocm_can_access_peers(device, peers + [order[2]])
+    assert not car._rocm_can_access_peers(device, peers + [size + 1])
+
+
 @pytest.fixture
 def custom_allreduce():
     communicator = car.CustomAllreduce.__new__(car.CustomAllreduce)

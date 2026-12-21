@@ -11,6 +11,7 @@ import gguf
 import torch
 
 from vllm.transformers_utils.gguf_utils import read_gguf
+from vllm.utils.math_utils import cdiv
 
 from .base import BaseGGUFWeightsAdapter, get_mmproj_file
 
@@ -86,6 +87,32 @@ def _dequantize_hc_projection(name: str) -> bool:
 
 
 class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
+    def estimate_device_bytes(
+        self, name: str, tensor: gguf.ReaderTensor, dtype: torch.dtype, tp: int
+    ) -> int:
+        stem = name.removesuffix(".weight")
+        if _dequantize_hc_projection(stem) or stem.endswith(
+            ".input_mix_weight_down_inject"
+        ):
+            return tensor.n_elements * dtype.itemsize
+        # K/V heads and shared experts may be replicated even with TP.
+        if (
+            stem.endswith(
+                (
+                    ".embed_tokens",
+                    "lm_head",
+                    ".ngram_embedding",
+                    ".self_attn.q_proj",
+                    ".self_attn.o_proj",
+                    ".linear_attn.attn_qkv_gate",
+                    ".linear_attn.out_proj",
+                )
+            )
+            or ".linear_attn.in_proj_" in stem
+        ):
+            return cdiv(tensor.n_bytes, tp)
+        return tensor.n_bytes
+
     @classmethod
     def matches(cls, model_config: ModelConfig) -> bool:
         model_type = getattr(model_config.hf_config, "model_type", "")

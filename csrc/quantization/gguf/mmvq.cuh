@@ -1,3 +1,5 @@
+#include "wave_reduce.cuh"
+
 #if defined(USE_ROCM)
 #define BLOCK_SIZE 64
 #else
@@ -165,11 +167,10 @@ static void mul_mat_vec_q8_0_q8_1_cuda(const void * vx, const void * vy, scalar_
 }
 
 template <typename scalar_t, int rows_per_wave, bool SINGLE_VEC = false>
-static __global__ void mul_mat_vec_q8_0_q8_1_row_tile(
+static __device__ __forceinline__ void compute_q8_0_q8_1_row_tile(
     const void * __restrict__ vx, const void * __restrict__ vy,
     scalar_t * __restrict__ dst, const int ncols, const int nrows,
-    const int nvecs, const int dst_stride) {
-    const int first_row = blockIdx.x * rows_per_wave;
+    const int nvecs, const int dst_stride, const int first_row) {
     constexpr int max_vecs = SINGLE_VEC ? 1 : 4;
     const bool combine_vecs = !SINGLE_VEC && gguf_mmvq_combine_vecs(nvecs);
     const int first_vec = combine_vecs ? 0 : blockIdx.y;
@@ -245,7 +246,7 @@ static __global__ void mul_mat_vec_q8_0_q8_1_row_tile(
                     break;
                 }
                 tmp[vec_offset][row_offset] +=
-                    VLLM_SHFL_XOR_SYNC(tmp[vec_offset][row_offset], mask);
+                    gguf_reduce_partner(tmp[vec_offset][row_offset], mask);
             }
         }
     }
@@ -266,6 +267,15 @@ static __global__ void mul_mat_vec_q8_0_q8_1_row_tile(
             }
         }
     }
+}
+
+template <typename scalar_t, int rows_per_wave, bool SINGLE_VEC = false>
+static __global__ void mul_mat_vec_q8_0_q8_1_row_tile(
+    const void * __restrict__ vx, const void * __restrict__ vy,
+    scalar_t * __restrict__ dst, const int ncols, const int nrows,
+    const int nvecs, const int dst_stride) {
+    compute_q8_0_q8_1_row_tile<scalar_t, rows_per_wave, SINGLE_VEC>(
+        vx, vy, dst, ncols, nrows, nvecs, dst_stride, blockIdx.x * rows_per_wave);
 }
 
 template <typename scalar_t, int rows_per_wave>
@@ -1097,13 +1107,6 @@ static void mul_mat_vec_q6_K_q8_1_fixed_cols_pipe_cuda(const void * vx, const vo
 }
 
 
-// per-byte subtract of 32 without cross-byte borrow; the bytes passed in are
-// 0..63 so the result -32..31 never saturates and this is bit-identical to
-// __vsubss4(x, 0x20202020) while staying 3 plain logic ops
-static __device__ __forceinline__ int gguf_q6_psub32(int x) {
-    return (int)(((x | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
-}
-
 // ---- planar-repack q6_K MMVQ variants (gfx906) ----
 // The tensor buffer is repacked at load time into four byte-conserving
 // planes (ql | qh | scales | d) so every field access becomes a wide,
@@ -1274,11 +1277,12 @@ static void mul_mat_vec_q6_K_q8_1_planar_row_tile2_cuda(const void * vx, const v
 // standalone on gfx906: 610-636 GB/s on the main shapes vs 470-510 for the
 // generic kernel and 570-620 for the row-tile planar form; row tiles, a
 // software pipeline, 8-word groups and a q8_1 y-plane all measured slower.
-template <typename scalar_t, int VECS, int ROWS = 1, bool SHARED_X = false>
+template <typename scalar_t, int VECS, int ROWS = 1, bool SHARED_X = false, int FixedCols = 0>
 static __global__ void __launch_bounds__(64 * ROWS)
 mul_mat_vec_q6_K_q8_1_planar_wide(const uint8_t * __restrict__ vx, const void * __restrict__ vy,
-                                  scalar_t * __restrict__ dst, const int ncols, const int nrows,
+                                  scalar_t * __restrict__ dst, const int cols, const int nrows,
                                   const int dst_stride) {
+    const int ncols = FixedCols ? FixedCols : cols;
     extern __shared__ int staged_x[];
     const int nrows_y = (ncols + 511) / 512 * 512;
     const block_q8_1 * y = (const block_q8_1 *)vy;
@@ -1340,7 +1344,7 @@ mul_mat_vec_q6_K_q8_1_planar_wide(const uint8_t * __restrict__ vx, const void * 
     for (int mask = 32; mask > 0; mask >>= 1) {
 #pragma unroll
         for (int vo = 0; vo < VECS; ++vo) {
-            tmp[vo] += VLLM_SHFL_XOR_SYNC(tmp[vo], mask);
+            tmp[vo] += gguf_reduce_partner(tmp[vo], mask);
         }
     }
     if (lane == 0) {
@@ -1359,6 +1363,20 @@ static void mul_mat_vec_q6_K_q8_1_planar_wide_cuda(const void * vx, const void *
     const int stride = dst_stride < 0 ? nrows : dst_stride;
     switch (nvecs) {
       case 1:
+#if defined(USE_ROCM)
+        // Pair waves on wide vocabulary projections without changing the
+        // single-wave reduction order of either row.
+        if constexpr (std::is_same_v<scalar_t, c10::Half>) {
+            if (ncols == 2048 && nrows >= 65536 &&
+                std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
+                    .starts_with("gfx906")) {
+                mul_mat_vec_q6_K_q8_1_planar_wide<scalar_t, 1, 2, false, 2048>
+                    <<<(nrows + 1) / 2, 128, 0, stream>>>(
+                        (const uint8_t *)vx, vy, dst, ncols, nrows, stride);
+                break;
+            }
+        }
+#endif
         mul_mat_vec_q6_K_q8_1_planar_wide<scalar_t, 1>
             <<<block_nums, block_dims, 0, stream>>>((const uint8_t *)vx, vy, dst, ncols, nrows, stride);
         break;

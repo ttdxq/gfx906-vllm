@@ -30,7 +30,10 @@ from vllm.utils.vmm_driver import (
     MEM_HANDLE_TYPE_FABRIC,
     MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
 )
-from vllm.v1.core.sched.prefill_budget import PREFILL_RUNTIME_HEADROOM
+from vllm.v1.core.sched.prefill_budget import (
+    KV_CACHE_NON_TORCH_RESERVE_BYTES,
+    PREFILL_RUNTIME_HEADROOM,
+)
 from vllm.v1.hisparse.binding import rebind_hisparse_device_caches
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -69,12 +72,6 @@ KV_CACHE_MARGIN_FRACTION = 0.75
 # The live sizing step measures allocator growth from an emptied cache.
 # Keep an additional fraction for workspace shapes that step cannot reproduce.
 KV_CACHE_MEASURED_MARGIN_FRACTION = 0.45
-# Part of the margin kept for allocations outside torch's caching allocator
-# (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
-# allocator is capped to leave it free. The rest absorbs torch's fragmentation,
-# which scales with the transient where these do not: serving grew them by at
-# most 0.17 GiB on MI355 and not at all on GB200.
-KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 29
 # Share of the headroom warmup leaves uncommitted, on top of the profiled
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
@@ -775,20 +772,29 @@ def measure_kv_cache_blocks(
             )
     mm_reserve = available - kv_cache_bytes
     num_blocks = kv_cache.blocks_within(kv_cache_bytes)
+    decode_staging_reserve = (
+        expert_cache.decode_staging_workspace_bytes() if expert_cache is not None else 0
+    )
     if reserve_kv_blocks is not None:
         common_capacity = (
             agree_kv_blocks(num_blocks) if agree_kv_blocks is not None else num_blocks
         )
         reserved_kv_blocks = reserve_kv_blocks(common_capacity)
+        required_bytes = max(
+            kv_cache.physical_bytes_for(reserved_kv_blocks), kv_cache.physical_bytes
+        )
+        cache_budget = max(0, kv_cache_bytes - required_bytes - decode_staging_reserve)
         if expert_cache is not None:
-            required_bytes = max(
-                kv_cache.physical_bytes_for(reserved_kv_blocks), kv_cache.physical_bytes
-            )
             cache_bytes = expert_cache.reserve_extra_memory(
-                max(0, kv_cache_bytes - required_bytes), free_bytes=free_memory
+                cache_budget, free_bytes=free_memory
+            )
+            num_blocks = max(
+                reserved_kv_blocks,
+                kv_cache.blocks_within(
+                    max(0, kv_cache_bytes - cache_bytes - decode_staging_reserve)
+                ),
             )
             if cache_bytes:
-                num_blocks = kv_cache.blocks_within(kv_cache_bytes - cache_bytes)
                 torch.accelerator.empty_cache()
                 free_memory = current_platform.free_device_memory(device)
     if agree_kv_blocks is not None:
@@ -815,7 +821,8 @@ def measure_kv_cache_blocks(
     logger.info(
         "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "
         "%s GiB kept for transient activations (%s GiB allocated at peak, "
-        "%s GiB of torch reservation growth), %s GiB device headroom; "
+        "%s GiB of torch reservation growth), %s GiB reserved for decode "
+        "miss staging, %s GiB device headroom; "
         "%d KV cache blocks (%s GiB) "
         "fit within the requested %s GiB. Torch may reserve up to %s GiB "
         "(%s GiB of device headroom reserved outside torch).",
@@ -824,6 +831,7 @@ def measure_kv_cache_blocks(
         format_gib(max(transient_peak, kv_cache.torch_reserve_growth_bytes)),
         format_gib(transient_peak),
         format_gib(kv_cache.torch_reserve_growth_bytes),
+        format_gib(decode_staging_reserve),
         format_gib(device_margin),
         num_blocks,
         format_gib(num_blocks * kv_cache.bytes_per_block),

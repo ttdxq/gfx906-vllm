@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_USE_RAY_V2_EXECUTOR_BACKEND: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
+    VLLM_ROCM_SINGLE_GPU_GLOO: bool = True
     VLLM_XLA_USE_SPMD: bool = False
     VLLM_WORKER_MULTIPROC_METHOD: Literal["fork", "spawn"] = "fork"
     VLLM_ASSETS_CACHE: str = os.path.join(VLLM_CACHE_ROOT, "assets")
@@ -182,6 +183,7 @@ if TYPE_CHECKING:
     VLLM_WARM_LOCK_DETOKENIZER: bool = True
     VLLM_QWEN4EXP_GDN_CHUNK_PREFILL: bool = True
     VLLM_QWEN4EXP_HC_GEMV: bool = True
+    VLLM_QWEN4EXP_NATIVE_HC_MIX: str = "auto"
     VLLM_QWEN4EXP_SHARED_EXPERT_GATE_GEMV: bool = True
     VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV: bool = True
     VLLM_QWEN4EXP_SMALL_M_GEMV: bool = True
@@ -995,6 +997,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DISTRIBUTED_USE_SPLIT_GROUP": lambda: bool(
         int(os.getenv("VLLM_DISTRIBUTED_USE_SPLIT_GROUP", "0"))
     ),
+    # Avoid the per-rank RCCL allocation in single-GPU ROCm deployments.
+    "VLLM_ROCM_SINGLE_GPU_GLOO": lambda: bool(
+        int(os.getenv("VLLM_ROCM_SINGLE_GPU_GLOO", "1"))
+    ),
     # Use dedicated multiprocess context for workers.
     # Both spawn and fork work
     "VLLM_WORKER_MULTIPROC_METHOD": env_with_choices(
@@ -1595,6 +1601,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen4Exp HC down projections have K > 8192, beyond LLMM1's block limit.
     "VLLM_QWEN4EXP_HC_GEMV": lambda: (
         os.getenv("VLLM_QWEN4EXP_HC_GEMV", "1").lower() in ("true", "1")
+    ),
+    # This setting changes the HC ops captured by torch.compile.
+    "VLLM_QWEN4EXP_NATIVE_HC_MIX": lambda: os.getenv(
+        "VLLM_QWEN4EXP_NATIVE_HC_MIX", "auto"
     ),
     # The scalar shared-expert gate needs a dot reduction, not a tiled GEMM.
     "VLLM_QWEN4EXP_SHARED_EXPERT_GATE_GEMV": lambda: (
@@ -2720,6 +2730,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CONFIG_ROOT",
         "LD_LIBRARY_PATH",
         "VLLM_SERVER_DEV_MODE",
+        # Selects the device process-group backend at worker startup.
+        "VLLM_ROCM_SINGLE_GPU_GLOO",
         "VLLM_DP_MASTER_IP",
         "VLLM_DP_MASTER_PORT",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",
@@ -2772,7 +2784,6 @@ def compile_factors() -> dict[str, object]:
         "VLLM_MAX_COMPLETION_PROMPTS",
         "VLLM_MAX_AUDIO_PREPROCESS_WORKERS",
         "VLLM_MAX_EMBED_DECODE_BYTES",
-        "VLLM_MAX_IMAGE_PIXELS",
         "VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB",
         "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES",
         "VLLM_MAX_MEDIA_PREPROCESSING_BYTES",

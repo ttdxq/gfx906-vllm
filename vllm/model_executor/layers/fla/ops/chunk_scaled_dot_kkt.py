@@ -12,11 +12,15 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.triton_utils.tile import tile_pointers
+from vllm.triton_utils.tile import tile_pointers, use_gfx906_inner_grid
 
 from .index import prepare_chunk_indices
 from .op import exp
-from .utils import GFX906_GDN_TRITON_PREFILL_ENABLED
+from .utils import (
+    GFX906_GDN_TRITON_PREFILL_ENABLED,
+    gdn_autotune,
+    prune_gdn_prefill_stages,
+)
 
 
 def _is_gfx906_rocm() -> bool:
@@ -79,7 +83,12 @@ def _chunk_scaled_dot_kkt_fwd_eager(
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=[
+        triton.Config({"BK": 32}, num_warps=8, num_stages=2),
+        triton.Config({"BK": 32}, num_warps=2, num_stages=1),
+    ],
+    prune_configs_by={"early_config_prune": prune_gdn_prefill_stages},
     configs=[
         triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64, 128]
@@ -104,8 +113,10 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_G: tl.constexpr,
+    HEADS_FIRST: tl.constexpr = False,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    i_t = tl.program_id(1) if HEADS_FIRST else tl.program_id(0)
+    i_bh = tl.program_id(0) if HEADS_FIRST else tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -162,8 +173,7 @@ def chunk_scaled_dot_kkt_fwd(
     chunk_size: int = 64,
     output_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    r"""
-    Compute beta * K * K^T.
+    r"""Compute beta * K * K^T.
 
     Args:
         k (torch.Tensor):
@@ -182,16 +192,18 @@ def chunk_scaled_dot_kkt_fwd(
 
     Returns:
         beta * K * K^T of shape `[B, T, H, BT]` where `BT` is the chunk size.
+
     """
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
     B, T, Hg, K = k.shape
+    assert beta is not None
     H = beta.shape[-1]
     BT = chunk_size
     chunk_indices = (
         prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     )
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    NT = triton.cdiv(T, BT) if chunk_indices is None else len(chunk_indices)
 
     if _is_gfx906_rocm() and not GFX906_GDN_TRITON_PREFILL_ENABLED:
         return _chunk_scaled_dot_kkt_fwd_eager(
@@ -204,7 +216,9 @@ def chunk_scaled_dot_kkt_fwd(
         )
 
     A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
-    chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](
+    heads_first = k.dtype == torch.float16 and use_gfx906_inner_grid(T)
+    grid = (B * H, NT) if heads_first else (NT, B * H)
+    chunk_scaled_dot_kkt_fwd_kernel[grid](
         k=k,
         g=g,
         beta=beta,
@@ -216,5 +230,6 @@ def chunk_scaled_dot_kkt_fwd(
         Hg=Hg,
         K=K,
         BT=BT,
+        HEADS_FIRST=heads_first,
     )
     return A

@@ -312,6 +312,24 @@ print(message.content or "")
 - 单请求优先 `--max-num-seqs 1`。需要多并发时增大该值，并保留自动 Graph 捕获尺寸。
 - **可将第 3、39 层的 KV 缓存保留为 FP16，以改善解码速度。** 在 FP16 计算配置下，启用 INT8 KV 后追加 `--kv-cache-dtype-skip-layers 3 39`。在 128K 上下文配置下，缓存相同数量的 token 时，混合方案的 **KV 缓存显存占用**比纯 INT8 约高 **16%**。
 
+#### 用 HiSparse 分层 KV 扩展到 1M 上下文
+
+显存足够时，优先让 KV 全部驻留在 GPU 上。上下文超过全显存容量时，可启用实验性的 HiSparse。它将 QSA 的完整 K/V 存入锁页主存，在 GPU 上保留索引和热页。访问未驻留的数据会增加 PCIe 传输开销。
+
+在单张 32 GiB MI50 上运行 Qwen4-35B-A3B UD-Q4_K_XL 时，保留模型目录中的配套 `mmproj` 文件以启用视觉。沿用[单卡启动示例](#启动-qwen4-35b-a3b)中的 `QWEN4_MODEL_DIR`，用以下命令开启 MTP=2 和 1M 上下文。
+
+```bash
+./.venv/bin/vllm-gfx906 serve \
+  "$QWEN4_MODEL_DIR/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" \
+  --served-model-name qwen4-35b --port 8000 --reasoning-parser qwen3_5 \
+  --max-model-len 1048576 --max-num-seqs 1 \
+  --kv-cache-dtype float16 \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":2}' \
+  --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":23}}'
+```
+
+`host_pool_gib` 是每个数据并行副本的 KV 主存预算。此例需为 KV 预留 23 GiB 可锁页主存，另需为模型权重和系统留出内存。启动后查看日志中的 `HiSparse HMA` 和 `GPU + host KV cache size`，确认分层已启用且容量足以容纳输入和输出。[HiSparse 设计与配置](docs/design/hisparse.md#qsa-models)
+
 ### Qwen3.8-27B
 
 - 保留默认解码 Graph，prefill 分块用自动选择。
@@ -336,12 +354,12 @@ print(message.content or "")
 
 以下为 ROCm 10.2 的近期记录，单位 tok/s，1K=1,024 tokens。主表均为单请求、FP16 计算、实际输出至少 512 tokens；各行列明配置与日期。
 
-Qwen4 prefill 使用服务端新计算 token 数／prefill 时间，其余使用输入长度／客户端 TTFT；decode 使用首 token 之后的输出数／decode 时间。不同版本与驻留配置分别列出。
+Qwen4 两项各取对应配置下输入最长的成功请求，沿用测速 CSV 的预填充速度和输出速度。两项的输入长度不同，速度差异不能单独归因于 KV 分层。其余各项的 Prefill 按输入长度除以客户端 TTFT 计算，Decode 按首 token 之后的输出数除以解码耗时计算。
 
 | 模型 | GPU | 输入／实际输出 | 执行配置 | Prefill | Decode | 来源／日期 |
 | --- | --- | ---: | --- | ---: | ---: | --- |
-| Qwen4-35B-A3B UD-Q4_K_XL | MI50 32 GiB ×1 | 4,096／512 | Graph，MTP 关闭 | 967.09 | 69.72 | [PR #36](https://github.com/ttdxq/gfx906-vllm/pull/36)，两轮合并 |
-| Qwen4-35B-A3B UD-Q4_K_XL | MI50 32 GiB ×1 | 4,096／512 | Graph，MTP=2 | 952.45 | 93.78 | PR #36，两轮合并 |
+| Qwen4-35B-A3B UD-Q4_K_XL | MI50 32 GiB ×1 | 204,800／1,024 | 视觉开启，MTP=2，FP16 全显存 KV，自动上限 206,784 | 1473.39 | 113.10 | 2026-12-21，单次 |
+| Qwen4-35B-A3B UD-Q4_K_XL | MI50 32 GiB ×1 | 1,024,000／1,024 | 视觉开启，MTP=2，FP16 分层 KV（HiSparse），上限 1,048,576 | 465.79 | 63.34 | 2026-12-21，单次 |
 | Qwen3.8-27B UD-Q6_K_XL | MI50 32 GiB ×1 | 16,384／1,024 | 解码 Graph，无 MTP，3 GiB KV，4,096 分块 | 238.57 | 18.88 | 2026-12-03，两轮均值 |
 | Qwen3.8-Flash-Next UD-IQ4_XS | MI50 32 GiB ×2 | 16,384／1,024 | TP2，eager，无 MTP，9 GiB/卡专家卸载，8,192 分块 | 833.82 | 33.27 | [PR #35](https://github.com/ttdxq/gfx906-vllm/pull/35)，单次暖态 |
 | Swift-1.5-Qwen3.8-Flash-Next IQ2_XS | MI50 32 GiB ×2 | 16,384／1,024 | TP2，eager，无 MTP，专家全驻留，1 GiB/卡 KV，8,192 分块 | 889.83 | 40.67 | 2026-12-02，两轮均值 |

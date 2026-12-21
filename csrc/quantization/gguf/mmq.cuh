@@ -766,10 +766,10 @@ static __device__ __forceinline__ void mul_mat_q_planar(
 
     const int & ncols_dst = ncols_y;
 
-    const auto row_dst_0 = blockIdx.x*mmq_y;
+    const auto row_dst_0 = (grid_swap ? blockIdx.y : blockIdx.x) * mmq_y;
     const int & row_x_0 = row_dst_0;
 
-    const auto col_dst_0 = blockIdx.y*mmq_x;
+    const auto col_dst_0 = (grid_swap ? blockIdx.x : blockIdx.y) * mmq_x;
     const int & col_y_0 = col_dst_0;
 
     int   * tile_x_ql = nullptr;

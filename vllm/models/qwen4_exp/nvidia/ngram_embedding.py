@@ -4,7 +4,9 @@
 
 import mmap
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from io import FileIO
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -30,6 +32,7 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLEEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
     Qwen4ExpPLEFp8EmbeddingMethod,
+    Qwen4ExpPLEGGUFEmbeddingMethod,
     Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
     Qwen4ExpPLESharedHostEmbedding,
@@ -43,6 +46,9 @@ from .host_staged_embedding import (
 )
 
 logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    from ..amd.ple_layer import Qwen4ExpNGramEmbedding as AMDNGramEmbedding
 
 __all__ = [
     "Qwen4ExpPLEDeviceEmbedding",
@@ -74,9 +80,11 @@ def _maps_entry(ptr: int) -> tuple[str, int]:
 class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
     """PLE rows read on the host from the checkpoint shard files.
 
-    No table is allocated; the rows stay in the safetensors files.
+    No table is allocated; the rows stay in the checkpoint files.
     Every ETP rank stages full rows, so no ETP reduction is needed.
     """
+
+    checkpoint_backed = True
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -88,7 +96,7 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         self._shards: dict[str, dict[int, torch.Tensor]] = {n: {} for n in self._planes}
         self._shard_size = 0
         self._bound = False
-        self._fds: dict[str, int] = {}
+        self._files: dict[str, FileIO] = {}
         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def allocate_embedding_weight(
@@ -110,6 +118,8 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         """Keep a checkpoint shard as a zero-copy byte view of its storage."""
         if self._bound:
             raise RuntimeError("PLE disk offload does not support weight reload")
+        if name not in self._shards:
+            raise ValueError(f"Unknown PLE embedding plane {name}")
         dtype = getattr(self, name).dtype
         if loaded_weight.dtype != dtype:
             raise ValueError(
@@ -118,6 +128,20 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
             )
         if shard_index in self._shards[name]:
             raise ValueError(f"Duplicate PLE embedding shard {shard_index} {name}")
+        if isinstance(self.embedding_method, Qwen4ExpPLEGGUFEmbeddingMethod):
+            # The GGUF loader discovers the packed row width after construction.
+            if loaded_weight.device.type != "cpu" or not loaded_weight.is_contiguous():
+                raise ValueError("GGUF PLE disk rows must be contiguous on CPU")
+            width = loaded_weight.shape[1]
+            self.weight.data = self.weight.new_empty(0, width)
+            shape = (*self._host_ids.shape, width)
+            host = torch.empty(
+                shape, dtype=torch.uint8, device="cpu", pin_memory=self._pin_memory
+            )
+            staging = self._planes[name][0].new_zeros(shape)
+            self._planes[name] = staging, host
+            self._row_ids = torch.arange(self._host_ids.numel(), device=staging.device)
+            self._distinct_rows[name] = torch.empty_like(host).flatten(0, 1)
         self._shards[name][shard_index] = loaded_weight.view(torch.uint8)
         self._shard_size = shard_size
 
@@ -126,14 +150,29 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         if self._bound or self._dummy:
             self._bound = True
             return
+        files: dict[str, FileIO] = {}
+        sources = {}
         for name, shards in self._shards.items():
-            rows = sum(shard.shape[0] for shard in shards.values())
-            if rows != self.org_vocab_size:
+            if not shards or self._shard_size <= 0:
+                raise ValueError(f"PLE {name} has no checkpoint shards")
+            expected_shards = (
+                self.org_vocab_size + self._shard_size - 1
+            ) // self._shard_size
+            if set(shards) != set(range(expected_shards)):
+                rows = sum(shard.shape[0] for shard in shards.values())
                 raise ValueError(
-                    f"PLE {name} shards cover {rows} of {self.org_vocab_size} rows"
+                    f"PLE {name} shards cover {rows} of {self.org_vocab_size} rows "
+                    f"with indices {sorted(shards)}"
                 )
-            fds, bases = torch.zeros(2, len(shards)).long()
+            fds, bases = torch.zeros(2, len(shards), device="cpu", dtype=torch.long)
             for index, shard in shards.items():
+                start = index * self._shard_size
+                expected_rows = min(self._shard_size, self.org_vocab_size - start)
+                if shard.shape[0] != expected_rows:
+                    raise ValueError(
+                        f"PLE {name} shard {index} covers {shard.shape[0]} rows, "
+                        f"expected {expected_rows}"
+                    )
                 # The loader hands over mmap views, so find their files here.
                 path, offset = _maps_entry(shard.data_ptr())
                 if not path or not os.path.isfile(path):
@@ -141,16 +180,20 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
                         f"PLE embedding shard {index} {name} is not a "
                         f"file-backed view ({path or 'anonymous'})"
                     )
-                if path not in self._fds:
-                    self._fds[path] = os.open(path, os.O_RDONLY)
-                fds[index], bases[index] = self._fds[path], offset
-            self._sources[name] = (fds, bases)
+                if path not in files:
+                    files[path] = FileIO(path, "r")
+                fds[index], bases[index] = files[path].fileno(), offset
+            sources[name] = (fds, bases)
+        self._files = files
+        self._sources = sources
         self._shards.clear()
         self._bound = True
 
     def _gather_host_rows(self, ids: torch.Tensor) -> None:
         num_tokens = ids.shape[0]
-        if not self._fds:
+        if not self._bound or (not self._dummy and not self._files):
+            raise RuntimeError("PLE checkpoint shards are not bound")
+        if self._dummy:
             for _, host in self._planes.values():
                 host[:num_tokens].view(torch.uint8).zero_()
             return
@@ -194,6 +237,24 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
                     f"PLE shard file {os.readlink(f'/proc/self/fd/{fd}')} is "
                     f"truncated at offset {offset}"
                 )
+
+    def staged_rows(self, num_tokens: int) -> torch.Tensor:
+        """Decode the selected packed GGUF rows after staging them from disk."""
+        if not isinstance(self.embedding_method, Qwen4ExpPLEGGUFEmbeddingMethod):
+            return super().staged_rows(num_tokens)
+        from vllm.model_executor.layers.quantization.gguf import apply_gguf_embedding
+
+        flat_rows = self._planes["weight"][0][:num_tokens].flatten(0, 1)
+        # Use the registered GGUF embedding op so fake tracing sees row shapes.
+        decoded = apply_gguf_embedding(
+            self._row_ids[: flat_rows.shape[0]],
+            flat_rows,
+            self.weight_type.weight_type,
+            self.embedding_dim,
+            torch.float32,
+        )
+        width = self._host_ids.shape[1] * self.embedding_dim
+        return decoded.view(num_tokens, width).to(self.params_dtype)
 
 
 class Qwen4ExpPLEPoolEmbedding(Qwen4ExpPLEDeviceEmbedding, WeightReloadValidator):
@@ -779,7 +840,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 
 
 def stage_host_rows(
-    modules: list[tuple[Qwen4ExpNGramEmbedding, Qwen4ExpPLEHostStagedEmbedding]],
+    modules: Sequence[
+        tuple[
+            "Qwen4ExpNGramEmbedding | AMDNGramEmbedding", Qwen4ExpPLEHostStagedEmbedding
+        ]
+    ],
     input_ids: torch.Tensor,
     query_start_loc: torch.Tensor,
     ngram_context: torch.Tensor,

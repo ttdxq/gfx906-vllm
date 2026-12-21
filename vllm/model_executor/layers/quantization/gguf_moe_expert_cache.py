@@ -3,7 +3,7 @@
 """Packed expert residency using the idle prefill staging allocation.
 
 Enabled by default for eager FP16 GGUF MoE on gfx906 without microbatching,
-and single-request Qwen4Exp MTP=2 FULL decode graphs.
+and small Qwen4Exp FULL decode graphs.
 Override with VLLM_GGUF_MOE_EXPERT_CACHE=0 or 1. An explicit
 VLLM_GGUF_MOE_PREFILL_STAGING_MB caps residency capacity; otherwise eligible
 workers can grow the shared allocation within profiled memory headroom.
@@ -21,17 +21,158 @@ from math import gcd
 
 import torch
 
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.gguf_moe_staging import (
     _STAGING,
     GGUFMoEStaging,
     _stage_resident_experts,
 )
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 
 _REFRESH_BYTES_PER_STEP = 128 << 20
+_DECODE_MISS_MAX_ROUTES = 64
+_DECODE_MISS_MAX_EXPERTS = 2048
+
+
+class GGUFResidentWorkspace(torch.nn.Module, WeightReloadValidator):
+    """Loan a consumed gate/up matrix until the end of a target forward."""
+
+    def __init__(self, weight: torch.Tensor, backup: torch.Tensor):
+        super().__init__()
+        self.storage = weight.detach().view(-1)[: backup.numel()]
+        self.backup = backup
+        self.used = 0
+        self.stream: torch.cuda.Stream | torch.cpu.Stream | None = None
+        self.active = False
+        self.backup_valid = True
+
+    def install(self, model: torch.nn.Module) -> None:
+        model.add_module("gguf_resident_workspace", self)
+        model.register_forward_pre_hook(self.begin)
+        model.register_forward_hook(self.finish, always_call=True)
+
+    def validate_weight_reload(self) -> None:
+        if self.active:
+            raise RuntimeError("Cannot reload GGUF expert weights during a forward")
+        self.backup_valid = False
+        # A restore may still be queued on the previous model stream.
+        if self.stream is not None and self.storage.is_cuda:
+            self.stream.synchronize()
+        self.stream = None
+
+    def process_weights_after_loading(self) -> None:
+        # A failed or partial reload leaves borrowing disabled until finalization.
+        self.backup.copy_(self.storage)
+        self.backup_valid = True
+
+    def begin(self, module, args) -> None:
+        if not self.backup_valid or not is_forward_context_available():
+            return
+        context = get_forward_context()
+        if (
+            context.is_decode
+            or context.cudagraph_runtime_mode != CUDAGraphMode.NONE
+            or (self.storage.is_cuda and torch.cuda.is_current_stream_capturing())
+        ):
+            return
+        device = self.storage.device
+        stream = torch.get_device_module(device).current_stream(device)
+        if self.stream is not None and stream != self.stream:
+            return
+        self.stream = stream
+        self.active = True
+        context.additional_kwargs["gguf_resident_workspace"] = self
+
+    def borrow(self, w1: torch.Tensor, size: int) -> torch.Tensor | None:
+        # The first call follows the donor's gate/up kernel on the model stream.
+        if not self.used and w1.data_ptr() != self.storage.data_ptr():
+            return None
+        if not self.active or size > self.storage.nbytes:
+            return None
+        if self.stream != torch.get_device_module(w1.device).current_stream(w1.device):
+            return None
+        self.used = max(self.used, size)
+        return self.storage[:size]
+
+    def finish(self, module, args, output) -> None:
+        if not self.active:
+            return
+        if is_forward_context_available():
+            kwargs = get_forward_context().additional_kwargs
+            if kwargs.get("gguf_resident_workspace") is self:
+                del kwargs["gguf_resident_workspace"]
+        if self.used:
+            assert self.stream is not None
+            with torch.get_device_module(self.storage.device).stream(self.stream):
+                self.storage[: self.used].copy_(
+                    self.backup[: self.used], non_blocking=True
+                )
+            self.used = 0
+        self.active = False
+
+
+def install_gguf_resident_workspace(model: torch.nn.Module, config) -> None:
+    """Use one bounded host backup for sequential, fully resident GGUF experts."""
+    if os.getenv("VLLM_GGUF_MOE_RESIDENT_WORKSPACE", "0") != "1":
+        return
+
+    from vllm.model_executor.offloader.host_staging import (
+        host_staging_available,
+        stage_weight,
+    )
+    from vllm.platforms import current_platform
+
+    text = config.model_config.hf_text_config
+    parallel = config.parallel_config
+    if (
+        not current_platform.is_rocm()
+        or text.model_type not in ("qwen4_exp", "qwen4_exp_text")
+        or config.model_config.dtype != torch.float16
+        or config.model_config.enable_sleep_mode
+        or config.weight_transfer_config is not None
+        or parallel.world_size != 1
+        or parallel.use_ubatching
+        or parallel.enable_elastic_ep
+        or config.scheduler_config.max_num_seqs != 1
+        or config.offload_config.uva.cpu_offload_gb
+        or config.offload_config.prefetch.offload_group_size
+        or not hasattr(torch.ops._C, "ggml_moe_a8_out")
+    ):
+        return
+    from vllm.platforms.rocm import on_gfx906
+
+    if not on_gfx906() or not host_staging_available():
+        return
+    weights = [
+        p for name, p in model.named_parameters() if name.endswith(".w13_qweight")
+    ]
+    if len(weights) < 2:
+        return
+    donor = weights[0]
+    if (
+        not donor.is_cuda
+        or donor.dtype != torch.uint8
+        or not donor.is_contiguous()
+        or donor.nbytes != donor.untyped_storage().nbytes()
+        or getattr(donor, "_vllm_is_uva_offloaded", False)
+    ):
+        return
+    max_tokens = config.scheduler_config.max_num_batched_tokens
+    size = min(
+        donor.nbytes,
+        256 << 20,
+        max_tokens * text.num_experts_per_tok * text.hidden_size * 2,
+    )
+    staged = stage_weight(donor.detach().view(-1)[:size])
+    if staged is None:
+        return
+    GGUFResidentWorkspace(donor, staged[0]).install(model)
+    logger.info("GGUF resident expert workspace up to %.1f MiB", size / 2**20)
 
 
 def _cache_growth_target(
@@ -354,7 +495,11 @@ class GGUFMoEExpertCache:
         self.graph_decode_widths: set[int] = set()
         self._graph_capture_stream: torch.cuda.Stream | None = None
         self.next_refresh = 1
-        self._pending_refresh: deque[tuple[ExpertCacheEntry, int, int]] = deque()
+        self._pending_refresh: deque[
+            tuple[ExpertCacheEntry, int, int, torch.Tensor | None]
+        ] = deque()
+        self._refresh_budget = _REFRESH_BYTES_PER_STEP
+        self._copy_sample: tuple[torch.cuda.Event, torch.cuda.Event, int] | None = None
         self._decay_on_refresh = True
         self.staging_prefix = 0
         self.staging_sources: dict[int, tuple[torch.Tensor, int]] = {}
@@ -367,6 +512,7 @@ class GGUFMoEExpertCache:
         self.decode_pointers: list[torch.Tensor | None] = [None, None]
         self.decode_misses: torch.Tensor | None = None
         self.decode_miss_count: torch.Tensor | None = None
+        self.decode_staging_widths: set[int] = set()
         self.refresh_interval = max(
             1, int(os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_REFRESH", "256"))
         )
@@ -459,7 +605,7 @@ class GGUFMoEExpertCache:
             and not self._pending_refresh
             and len(self.entries) > 1
         ):
-            counts = torch.cat([entry.counts for entry in self.entries.values()])
+            counts = self._snapshot_routes()
             host = torch.empty_like(counts, device="cpu", pin_memory=True)
             host.copy_(counts, non_blocking=True)
             done = torch.cuda.Event()
@@ -582,9 +728,18 @@ class GGUFMoEExpertCache:
         """Copy each routed host expert once without changing residency."""
         experts = entry.resident.numel()
         routes = topk_ids.numel()
-        if routes > 64 or experts > 2048 or entry.slots == experts:
+        if (
+            routes > _DECODE_MISS_MAX_ROUTES
+            or experts > _DECODE_MISS_MAX_EXPERTS
+            or entry.slots == experts
+        ):
             return entry.pointers
+        # A partial prefill refresh can invalidate residents while retaining
+        # the pool's slot count. Bound staging by the routed experts, not by
+        # the number of slots that were previously allocated.
         slots = min(experts, routes)
+        if slots == 0:
+            return entry.pointers
         strides = tuple(
             w.stride(0) * w.element_size() if host else 0
             for w, host in zip(entry.weights, entry.offloaded, strict=True)
@@ -648,6 +803,75 @@ class GGUFMoEExpertCache:
             assert pointers is not None
             staged[i] = pointers[:experts]
         return staged[0], staged[1]
+
+    def decode_staging_workspace_bytes(self) -> int:
+        """Return unallocated scratch needed by the enabled miss-staging path."""
+        widths = self.decode_staging_widths - self.graph_decode_widths
+        if not widths:
+            return 0
+
+        required_scratch = [0, 0]
+        required_pointers = [0, 0]
+        required_misses = 0
+        for entry in self.entries.values():
+            experts = entry.resident.numel()
+            if experts > _DECODE_MISS_MAX_EXPERTS or entry.slots == experts:
+                continue
+            # The runtime bypasses staging when a whole batch exceeds the
+            # route limit. A narrower eager batch may still be eligible.
+            routes = max(
+                (
+                    rows * entry.routes_per_token
+                    for rows in widths
+                    if rows * entry.routes_per_token <= _DECODE_MISS_MAX_ROUTES
+                ),
+                default=0,
+            )
+            slots = min(experts, routes)
+            if slots == 0:
+                continue
+            required_misses = max(required_misses, slots * 4)
+            for index, (weight, offloaded) in enumerate(
+                zip(entry.weights, entry.offloaded, strict=True)
+            ):
+                if not offloaded:
+                    continue
+                expert_bytes = weight.stride(0) * weight.element_size()
+                required_scratch[index] = max(
+                    required_scratch[index], slots * expert_bytes
+                )
+                required_pointers[index] = max(required_pointers[index], experts * 8)
+
+        if not required_misses:
+            return 0
+        missing = 0
+        for index, (required, scratch, pointers) in enumerate(
+            zip(
+                required_scratch,
+                self.decode_scratch,
+                self.decode_pointers,
+                strict=True,
+            )
+        ):
+            allocated_scratch = scratch.numel() if scratch is not None else 0
+            allocated_pointers = (
+                pointers.numel() * pointers.element_size()
+                if pointers is not None
+                else 0
+            )
+            missing += max(0, required - allocated_scratch)
+            missing += max(0, required_pointers[index] - allocated_pointers)
+        if self.decode_misses is not None:
+            missing += max(
+                0,
+                required_misses
+                - self.decode_misses.numel() * self.decode_misses.element_size(),
+            )
+        else:
+            missing += required_misses
+        if self.decode_miss_count is None:
+            missing += 4
+        return missing
 
     def prepare_staging(
         self, scratch_bytes: int
@@ -757,6 +981,11 @@ class GGUFMoEExpertCache:
             self.ready = False
             self._pending_refresh.clear()
 
+    def _snapshot_routes(self) -> torch.Tensor:
+        # Include residency in the same transfer, including partial invalidations.
+        entries = list(self.entries.values())
+        return torch.cat([e.counts for e in entries] + [e.resident for e in entries])
+
     def sample_routes(
         self, counts: torch.Tensor | None = None
     ) -> tuple[list[list[float]], list[int]]:
@@ -813,8 +1042,13 @@ class GGUFMoEExpertCache:
                     min(entry.counts.numel(), budget // entry.pair_bytes)
                     for entry in entries
                 ]
+            selections: list[torch.Tensor | None] = [None] * len(entries)
+            incoming = capacities.copy()
             if len(entries) > 1:
-                rates, pair_bytes = self.sample_routes(route_counts)
+                if route_counts is None:
+                    route_counts = self._snapshot_routes().cpu()
+                counts, resident = route_counts.chunk(2)
+                rates, pair_bytes = self.sample_routes(counts)
                 capacities = _allocate_slots(
                     rates,
                     pair_bytes,
@@ -822,11 +1056,30 @@ class GGUFMoEExpertCache:
                     capacities,
                     refresh_after,
                 )
+                # Freeze the selection used for accounting until the queued
+                # layer is published. Routes continue accumulating meanwhile.
+                selected_ids = []
+                live = resident.tolist()
+                start = 0
+                for i, (values, slots) in enumerate(zip(rates, capacities)):
+                    ranked = sorted(
+                        range(len(values)), key=values.__getitem__, reverse=True
+                    )
+                    chosen = ranked[:slots]
+                    incoming[i] = sum(not live[start + j] for j in chosen)
+                    selected_ids.extend(chosen)
+                    start += len(values)
+                ids = torch.tensor(selected_ids, dtype=torch.int64, pin_memory=True)
+                selections = list(
+                    ids.to(self.device, non_blocking=True).split(capacities)
+                )
             self._pending_refresh.clear()
             self._decay_on_refresh = not first_decode
             offset = 0
             new_generation = self.generation != self.pool.generation
-            for entry, slots in zip(entries, capacities, strict=True):
+            for entry, slots, missing, selected in zip(
+                entries, capacities, incoming, selections, strict=True
+            ):
                 if (
                     entry.layout != (storage.data_ptr() + offset, slots)
                     or new_generation
@@ -837,12 +1090,15 @@ class GGUFMoEExpertCache:
                     entry.expert_slots.fill_(-1)
                     self._reset_pointers(entry)
                     entry.layout = None if slots else (storage.data_ptr() + offset, 0)
+                    missing = slots
                 entry.slots = slots
                 if first_decode:
                     # Downweight long prompts before observing decode routes.
                     entry.counts.div_(entry.counts.max().clamp_min(1))
-                if slots:
-                    self._pending_refresh.append((entry, offset, slots))
+                if missing:
+                    self._pending_refresh.append(
+                        (entry, offset, missing * entry.pair_bytes, selected)
+                    )
                 elif not first_decode:
                     entry.counts.mul_(0.25)
                 offset += slots * entry.pair_bytes
@@ -869,19 +1125,47 @@ class GGUFMoEExpertCache:
                 )
 
     def _refresh_layers(self) -> None:
-        budget = _REFRESH_BYTES_PER_STEP
+        if self._copy_sample is not None:
+            start, end, size = self._copy_sample
+            if end.query():
+                elapsed = start.elapsed_time(end)
+                if elapsed > 0:
+                    # Target 8 ms of local transfers. Smooth throughput changes
+                    # independently on each rank without a collective.
+                    target = min(
+                        _REFRESH_BYTES_PER_STEP, max(16 << 20, int(size * 8 / elapsed))
+                    )
+                    self._refresh_budget = (self._refresh_budget + target) // 2
+                self._copy_sample = None
+        sampled = (
+            self._copy_sample is None
+            and len(self.entries) > 1
+            and self._pending_refresh
+            and self._pending_refresh[0][2] >= 1 << 20
+        )
+        if sampled:
+            start = torch.cuda.Event(enable_timing=True)
+            start.record()
+        copied = 0
         while self._pending_refresh:
-            entry, offset, slots = self._pending_refresh[0]
-            size = slots * entry.pair_bytes
-            if size > budget and budget != _REFRESH_BYTES_PER_STEP:
+            entry, offset, size, selected = self._pending_refresh[0]
+            # A layer publishes atomically. Always make progress on the first.
+            if copied and copied + size > self._refresh_budget:
                 break
             self._pending_refresh.popleft()
-            self._refresh_layer(entry, offset, slots)
+            self._refresh_layer(entry, offset, selected)
             if self._decay_on_refresh:
                 entry.counts.mul_(0.25)
-            budget -= size
+            copied += size
+        if sampled:
+            end = torch.cuda.Event(enable_timing=True)
+            end.record()
+            self._copy_sample = start, end, copied
 
-    def _refresh_layer(self, entry: ExpertCacheEntry, offset: int, slots: int) -> None:
+    def _refresh_layer(
+        self, entry: ExpertCacheEntry, offset: int, selected: torch.Tensor | None
+    ) -> None:
+        slots = entry.slots
         storage = self.pool.buffer
         assert storage is not None
         layout = (storage.data_ptr() + offset, slots)
@@ -894,7 +1178,8 @@ class GGUFMoEExpertCache:
                 2 * slots + 1, device=storage.device, dtype=torch.int32
             )
         assert entry.slot_experts is not None and entry.pending is not None
-        selected = torch.topk(entry.counts, slots, sorted=False).indices
+        if selected is None:
+            selected = torch.topk(entry.counts, slots, sorted=False).indices
         entry.resident.zero_()
         entry.resident.scatter_(0, selected, True)
         new_slots = torch.full_like(entry.expert_slots, -1)

@@ -308,6 +308,23 @@ def _qsa_mqa_paged_rows_kernel(
 
 
 @triton.jit
+def _qsa_score_tile(scores_row, stride_column, ids, length, cutoff):
+    scores = tl.load(
+        scores_row + ids * stride_column, ids < length, other=-float("inf")
+    )
+    scores = tl.where(scores == scores, scores, -float("inf"))
+    return (ids < length) & (scores > cutoff), (ids < length) & (scores == cutoff)
+
+
+@triton.jit
+def _qsa_write_groups(output, ids, above, equal, written, ties, K: tl.constexpr):
+    keep = above | (equal & (tl.cumsum(equal.to(tl.int32)) <= ties))
+    dest = written + tl.cumsum(keep.to(tl.int32)) - 1
+    tl.store(output + dest, ids, keep & (dest < K))
+    return tl.sum(keep.to(tl.int32), 0), tl.sum(equal.to(tl.int32), 0)
+
+
+@triton.jit
 def _qsa_select_ordered_groups(
     logits_ptr,
     lengths_ptr,
@@ -320,6 +337,7 @@ def _qsa_select_ordered_groups(
     K_TILE: tl.constexpr,
     TILE: tl.constexpr,
     HAVE_TOPK: tl.constexpr,
+    cutoff_ptr=None,
 ):
     """Resolve cutoff ties by group index and emit groups in position order."""
     row = tl.program_id(0)
@@ -350,22 +368,65 @@ def _qsa_select_ordered_groups(
             best = tl.topk(scores, K_TILE)
         best = tl.where(best == best, best, -float("inf"))
         cutoff = tl.min(tl.where(ranks < K, best, float("inf")), 0)
+        if cutoff_ptr is not None:
+            tl.store(cutoff_ptr + row, cutoff)
+            return
         ties = K - tl.sum(((ranks < K) & (best > cutoff)).to(tl.int32), 0)
         written = 0
         for start in range(0, length, TILE):
             ids = start + offsets
-            scores = tl.load(
-                scores_row + ids * stride_column, ids < length, other=-float("inf")
+            above, equal = _qsa_score_tile(
+                scores_row, stride_column, ids, length, cutoff
             )
-            scores = tl.where(scores == scores, scores, -float("inf"))
-            equal = (ids < length) & (scores == cutoff)
-            keep = (ids < length) & (
-                (scores > cutoff) | (equal & (tl.cumsum(equal.to(tl.int32)) <= ties))
+            count, tied = _qsa_write_groups(
+                blocks_ptr + row * stride_output, ids, above, equal, written, ties, K
             )
-            dest = written + tl.cumsum(keep.to(tl.int32)) - 1
-            tl.store(blocks_ptr + row * stride_output + dest, ids, keep & (dest < K))
-            written += tl.sum(keep.to(tl.int32), 0)
-            ties -= tl.sum(equal.to(tl.int32), 0)
+            written += count
+            ties -= tied
+
+
+@triton.jit
+def _qsa_ordered_tiles(
+    logits_ptr,
+    lengths_ptr,
+    blocks_ptr,
+    cutoff_ptr,
+    counts_ptr,
+    stride_row,
+    columns,
+    K: tl.constexpr,
+    TILE: tl.constexpr,
+    PREFIX_TILE: tl.constexpr,
+    COUNT: tl.constexpr,
+):
+    """Count above-cutoff and tied groups per tile, then scatter in causal order."""
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    tiles = tl.num_programs(1)
+    length = tl.minimum(tl.load(lengths_ptr + row), columns)
+    if length <= K:
+        return
+    ids = tile * TILE + tl.arange(0, TILE)
+    cutoff = tl.load(cutoff_ptr + row)
+    above, equal = _qsa_score_tile(
+        logits_ptr + row * stride_row, 1, ids, length, cutoff
+    )
+    counts = counts_ptr + row * 2 * tiles
+    if COUNT:
+        tl.store(counts + tile, tl.sum(above.to(tl.int32), 0))
+        tl.store(counts + tiles + tile, tl.sum(equal.to(tl.int32), 0))
+    else:
+        offsets = tl.arange(0, PREFIX_TILE)
+        higher = tl.load(counts + offsets, offsets < tiles, other=0)
+        tied = tl.load(counts + tiles + offsets, offsets < tile, other=0)
+        # Earlier tiles take the first available cutoff ties.
+        budget = K - tl.sum(higher, 0)
+        previous = tl.sum(tied, 0)
+        written = tl.sum(tl.where(offsets < tile, higher, 0), 0)
+        written += tl.minimum(previous, budget)
+        _qsa_write_groups(
+            blocks_ptr + row * K, ids, above, equal, written, budget - previous, K
+        )
 
 
 @triton.jit
@@ -578,11 +639,14 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     PACKED_INT8: tl.constexpr = False,
     CACHE_WORD_OFFSETS: tl.constexpr = False,
     TRANSPOSE_PV: tl.constexpr = False,
+    KV_HEADS_FIRST: tl.constexpr = False,
+    window_bounds=None,
+    window_state=None,
 ) -> None:
-    row = tl.program_id(0)
-    kv_head = tl.program_id(1)
+    row = tl.program_id(1) if KV_HEADS_FIRST else tl.program_id(0)
+    kv_head = tl.program_id(0) if KV_HEADS_FIRST else tl.program_id(1)
     split_id = tl.program_id(2)
-    if not CACHE_WORD_OFFSETS:
+    if not CACHE_WORD_OFFSETS and window_bounds is None:
         request = tl.load(token_to_req_ptr + row)
         safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
 
@@ -629,6 +693,23 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # Dynamic bounds avoid padded main-loop iterations for uneven splits.
     split_tile_start = split_id * NUM_TILES // NUM_SPLITS
     split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
+    if window_bounds is not None:
+        tl.static_assert(NUM_SPLITS == 1 and BLOCK_N == 16)
+        split_tile_start = tl.load(window_bounds + row)
+        split_tile_end = tl.load(window_bounds + num_rows + row)
+        if (
+            (split_tile_start < 0)
+            | (split_tile_end > NUM_TILES)
+            | (split_tile_start >= split_tile_end)
+        ):
+            return
+        state_heads = row * NUM_QUERY_HEADS + first_head + head_offsets
+        state = window_state + state_heads * (HEAD_DIM + 4)
+        state_acc = state[:, None] + dim_offsets[None, :]
+        if split_tile_start > 0:
+            max_value = tl.load(state + HEAD_DIM)
+            normalizer = tl.load(state + HEAD_DIM + 1)
+            accumulator = tl.load(state_acc)
     if query_positions_ptr is not None:
         # The indexer packs complete causal groups and then the current tail.
         # No selected column can be at or beyond the visible prefix length.
@@ -647,6 +728,11 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             valid = logical_token >= 0
             k_offsets = word_offset * 4 + kv_head.to(tl.int64) * stride_k_head
             v_offsets = word_offset * 4 + kv_head.to(tl.int64) * stride_v_head
+        elif window_bounds is not None:
+            valid = (logical_token >= 0) & (logical_token < PAGE_SIZE)
+            safe_page = tl.full((BLOCK_N,), 0, tl.int32)
+            page_offset = tl.maximum(logical_token, 0)
+            cache_head = kv_head
         else:
             safe_token = tl.maximum(logical_token, 0)
             logical_page = safe_token // PAGE_SIZE
@@ -849,6 +935,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             normalizer = normalizer * alpha + tile_sum
         max_value = next_max
 
+    if window_bounds is not None:  # noqa: SIM102 - compile out state writes
+        if split_tile_end < NUM_TILES:
+            tl.store(state_acc, accumulator)
+            tl.store(state + HEAD_DIM, max_value)
+            tl.store(state + HEAD_DIM + 1, normalizer)
+            return
     if TRANSPOSE_PV:
         accumulator = tl.trans(accumulator)
     has_values = normalizer > 0
@@ -1293,9 +1385,12 @@ def qsa_mqa_paged(
             num_warps=rows_warps,
         )
         return logits, visible_blocks
-    # A narrow query tile shares history keys without the register pressure
-    # of the default matrix tile on gfx906.
-    block_m, block_n, warps = (8, 64, 2) if tiled_gfx906 else (16, 64, 4)
+    # The gfx906 single-request specialization can reuse each key across
+    # 16 queries without spilling. Keep mixed-request tiles narrow.
+    single_request = tiled_gfx906 and page_table.shape[0] == 1
+    block_m = 8 if tiled_gfx906 and not single_request else 16
+    block_n = 64
+    warps = 2 if tiled_gfx906 else 4
     grid = (triton.cdiv(q.shape[0], block_m), triton.cdiv(columns, block_n))
     launch_qsa(
         _qsa_mqa_paged_kernel,
@@ -1333,7 +1428,7 @@ def qsa_mqa_paged(
         UPCAST_FP8=(
             q.dtype == current_platform.fp8_dtype() and get_cdna_version() != 3
         ),
-        SINGLE_REQUEST=tiled_gfx906 and page_table.shape[0] == 1,
+        SINGLE_REQUEST=single_request,
         DOT_K_TILE=16 if tiled_gfx906 else 0,
         num_warps=warps,
     )
@@ -1414,8 +1509,9 @@ def qsa_select_paged_tokens(
     out: torch.Tensor | None = None,
     single_row_decode: bool = False,
     max_seq_len: int | None = None,
+    draft_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Score, select, and expand QSA indices without host synchronization."""
+    """Score and expand indices. Only the sampled row is valid in draft mode."""
     rows = q.shape[0]
     output_width = token_topk + compress_ratio - 1
     if out is None:
@@ -1447,13 +1543,31 @@ def qsa_select_paged_tokens(
             token_topk,
             out,
         )
-    _, logit_stride = _gfx906_prefill_score_layout(
+    tiled_shape, logit_stride = _gfx906_prefill_score_layout(
         q, k_cache, columns, single_row_decode
     )
     rows_per_chunk = max(
         1, _LOGITS_WORKSPACE_BYTES // (logit_stride * torch.float32.itemsize)
     )
     chunk_rows = min(rows, rows_per_chunk)
+    # A long context can make every score slice too short for tiled dots.
+    # Keep that row kernel's accumulation order when scoring just the MTP
+    # row, and leave the index at its original offset for the next draft.
+    sampled = None
+    if (
+        draft_rows is not None
+        and 0 < draft_rows.numel() < rows
+        and tiled_shape
+        and chunk_rows < 256
+        and page_table.shape[0] == 1
+    ):
+        sampled = draft_rows[:1]
+        q = q.index_select(0, sampled)
+        token_to_req = token_to_req.index_select(0, sampled)
+        query_positions = query_positions.index_select(0, sampled)
+        rows = chunk_rows = 1
+        draft_out = out
+        out = out.new_empty((1, output_width))
     blocks_buffer = torch.empty(
         (chunk_rows, block_topk), dtype=torch.int32, device=q.device
     )
@@ -1527,6 +1641,13 @@ def qsa_select_paged_tokens(
                     logits.stride(1),
                     block_topk,
                 )
+            tile = 1024 if have_topk else max(k_tile, triton.next_power_of_2(columns))
+            tiles = triton.cdiv(columns, tile)
+            cutoff = None
+            if 8 <= tiles <= 256 and blocks.shape[0] <= 32 and on_gfx906():
+                cutoff = torch.empty(
+                    blocks.shape[0], dtype=logits.dtype, device=q.device
+                )
             launch_qsa(
                 _qsa_select_ordered_groups,
                 (blocks.shape[0],),
@@ -1539,11 +1660,30 @@ def qsa_select_paged_tokens(
                 columns,
                 K=block_topk,
                 K_TILE=k_tile,
-                TILE=1024
-                if have_topk
-                else max(k_tile, triton.next_power_of_2(columns)),
+                TILE=tile,
                 HAVE_TOPK=have_topk,
+                cutoff_ptr=cutoff,
             )
+            if cutoff is not None:
+                counts = torch.empty(
+                    (blocks.shape[0], 2 * tiles), dtype=torch.int32, device=q.device
+                )
+                for count in (True, False):
+                    launch_qsa(
+                        _qsa_ordered_tiles,
+                        (blocks.shape[0], tiles),
+                        logits,
+                        visible_blocks,
+                        blocks,
+                        cutoff,
+                        counts,
+                        logits.stride(0),
+                        columns,
+                        K=block_topk,
+                        TILE=tile,
+                        PREFIX_TILE=triton.next_power_of_2(tiles),
+                        COUNT=count,
+                    )
         else:
             qsa_topk(
                 ops.top_k_per_row_decode,
@@ -1567,7 +1707,61 @@ def qsa_select_paged_tokens(
             token_topk,
             out[row_slice],
         )
+    if sampled is not None:
+        return draft_out.index_copy_(0, sampled, out)
     return out
+
+
+def _is_window_device(device: torch.device) -> bool:
+    if device.type != "cuda" or not on_gfx906():
+        return False
+    arch = torch.cuda.get_device_properties(device).gcnArchName
+    return (
+        arch.split(":")[0] == "gfx906"
+        and torch.cuda.get_allocator_backend() == "native"
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+def supports_qsa_window(
+    q: torch.Tensor, kv: torch.Tensor, kv_heads: int, *, staged: bool = False
+) -> bool:
+    return (
+        q.ndim == 3
+        and 1024 <= q.shape[0] <= 8192
+        and (kv_heads == 2 or (staged and kv_heads == 1 and q.shape[0] > 4096))
+        and q.shape[1:] == (8 * kv_heads, 256)
+        and q.dtype == kv.dtype == torch.float16
+        and q.device == kv.device
+        and _is_window_device(q.device)
+    )
+
+
+def _validate_qsa_window(
+    q: torch.Tensor,
+    indices: torch.Tensor,
+    requests: torch.Tensor,
+    bounds: torch.Tensor | None,
+    state: torch.Tensor | None,
+) -> None:
+    rows, heads, dim = q.shape
+    if bounds is None or state is None:
+        raise ValueError("QSA window bounds and state must be supplied together")
+    for tensor, shape, dtype in (
+        (bounds, (2, rows), torch.int32),
+        (state, (rows, heads, dim + 4), torch.float32),
+        (indices, (rows, indices.shape[1]), torch.int32),
+        (requests, (rows,), torch.int32),
+    ):
+        if (
+            tensor.shape != shape
+            or tensor.dtype != dtype
+            or tensor.device != q.device
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                f"QSA window requires contiguous {dtype} {shape} on {q.device}"
+            )
 
 
 def qsa_sparse_paged_attention(
@@ -1582,6 +1776,9 @@ def qsa_sparse_paged_attention(
     query_positions: torch.Tensor | None = None,
     k_scale_cache: torch.Tensor | None = None,
     v_scale_cache: torch.Tensor | None = None,
+    batch_rows: int | None = None,
+    window_bounds: torch.Tensor | None = None,
+    window_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA over paged K/V caches.
 
@@ -1603,6 +1800,24 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention cache and block table must be nonempty")
     if logical_indices.shape[1] <= 0:
         raise ValueError("QSA sparse attention requires a positive selection width")
+    if window_bounds is not None or window_state is not None:
+        _validate_qsa_window(
+            q, logical_indices, token_to_req, window_bounds, window_state
+        )
+        if (
+            not supports_qsa_window(q, k_cache, k_cache.shape[2], staged=True)
+            or k_cache.shape[0] != 1
+            or v_cache.dtype != q.dtype
+            or v_cache.device != q.device
+            or block_table.shape != (1, 1)
+            or block_table.dtype != torch.int32
+            or block_table.device != q.device
+            or query_positions is not None
+            or batch_rows is not None
+            or k_scale_cache is not None
+            or v_scale_cache is not None
+        ):
+            raise ValueError("QSA windows require single-page gfx906 FP16 prefill")
     is_int4 = k_cache.dtype == torch.uint8
     packing = 2 if is_int4 else 1
     if q.shape[2] != packing * k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
@@ -1653,6 +1868,9 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
+    # Keep the same split/reduction order across streamed prefill tiles.
+    if batch_rows is None:
+        batch_rows = q.shape[0]
     group_size = q.shape[1] // k_cache.shape[2]
     fuse_query_rht = (
         is_int4
@@ -1660,7 +1878,7 @@ def qsa_sparse_paged_attention(
         and q.dtype == torch.float16
         and head_dim == 256
         and group_size == 8
-        and q.shape[0] <= 8
+        and batch_rows <= 8
     )
     rht_signs = None
     if is_int4:
@@ -1673,7 +1891,7 @@ def qsa_sparse_paged_attention(
         else:
             q = single_rht(q)
     block_m = triton.next_power_of_2(group_size)
-    base_programs = q.shape[0] * k_cache.shape[2]
+    base_programs = batch_rows * k_cache.shape[2]
     cdna_version = get_cdna_version()
     cdna_bf16 = cdna_version in (3, 4) and q.dtype == torch.bfloat16 and not is_fp8
     if cdna_bf16:
@@ -1741,15 +1959,15 @@ def qsa_sparse_paged_attention(
             target_splits = 4
         else:
             target_splits = 1
-    gfx906_int4_small_decode = (
+    gfx906_small_decode = (
         on_gfx906()
-        and is_int4
+        and (is_int4 or k_cache.dtype == torch.float16)
         and q.dtype == torch.float16
         and head_dim == 256
         and group_size == 8
         and base_programs <= small_profile_limit
     )
-    if gfx906_int4_small_decode:
+    if gfx906_small_decode:
         partial_warps = 2
     # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
     # stage keeps the wide TP4 tile within that shared-memory budget.
@@ -1819,7 +2037,7 @@ def qsa_sparse_paged_attention(
         partial_warps = 4
         partial_stages = 2 if block_n == 16 else 1
     indices = logical_indices
-    launch_options = {}
+    launch_options: dict[str, object] = {}
     if use_word_offsets:
         rows, width = logical_indices.shape
         indices = torch.empty((rows, width), dtype=torch.int32, device=q.device)
@@ -1847,7 +2065,9 @@ def qsa_sparse_paged_attention(
         # Interleave packed loads and FP16 conversion even when small decode
         # grids resolve the cache addresses inside the attention kernel.
         launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
-    if gfx906_int4_small_decode:
+    if gfx906_small_decode:
+        # With 64 splits, two waves can process the short tile loop while
+        # keeping more independent cache reads in flight.
         launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
 
     num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
@@ -1855,7 +2075,7 @@ def qsa_sparse_paged_attention(
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
     num_splits = min(max_useful_splits, target_splits)
     fuse_inverse_rht = (
-        is_int4 and on_gfx906() and q.shape[0] <= small_profile_limit and num_splits > 1
+        is_int4 and on_gfx906() and batch_rows <= small_profile_limit and num_splits > 1
     )
     if fuse_inverse_rht and rht_signs is None:
         from vllm.v1.attention.ops.int4_per_token_head import _get_rht_signs
@@ -1879,6 +2099,33 @@ def qsa_sparse_paged_attention(
         )
 
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
+    # Pair each query's KV heads on long gfx906 prefill grids.
+    fp16_prefill = (
+        on_gfx906()
+        and q.dtype == k_cache.dtype == torch.float16
+        and head_dim == 256
+        and logical_indices.shape[1] > 1024
+    )
+    kv_heads_first = (
+        (fp16_prefill or (packed_int8 and use_word_offsets))
+        and group_size == 8
+        and block_n == 16
+        and num_splits == 1
+        and k_cache.shape[2] == 2
+        and 4096 <= q.shape[0] <= 65535
+    )
+    if kv_heads_first:
+        partial_grid = (k_cache.shape[2], q.shape[0], num_splits)
+        # Transposing PV avoids spills for packed INT8. Keep the FP16 dot layout.
+        transpose_pv = packed_int8
+        launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
+    if window_bounds is not None:
+        if num_splits != 1 or block_n != 16 or group_size != block_m or transpose_pv:
+            raise ValueError("QSA windows require one split and 16-column tiles")
+        if k_cache.shape[2] == 1:
+            launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
+        launch_options["window_bounds"] = window_bounds
+        launch_options["window_state"] = window_state
     partial_kernel = (
         _qsa_sparse_paged_gqa_int8_gfx906_kernel
         if use_gfx906_int8 or (is_int4 and on_gfx906())
@@ -1934,6 +2181,7 @@ def qsa_sparse_paged_attention(
         PACKED_INT8=packed_int8,
         CACHE_WORD_OFFSETS=use_word_offsets,
         TRANSPOSE_PV=transpose_pv,
+        KV_HEADS_FIRST=kv_heads_first,
         num_warps=partial_warps,
         num_stages=partial_stages,
         **launch_options,

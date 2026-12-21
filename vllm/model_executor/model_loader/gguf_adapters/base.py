@@ -198,6 +198,12 @@ class BaseGGUFWeightsAdapter(ABC):
     def build_name_map(self, model_config: ModelConfig) -> dict[str, str]:
         """Return a GGUF tensor name → HF parameter name map."""
 
+    def estimate_device_bytes(
+        self, name: str, tensor: gguf.ReaderTensor, dtype: torch.dtype, tp: int
+    ) -> int:
+        """Charge non-expert tensors in full unless the adapter knows their layout."""
+        return tensor.n_bytes
+
     def transform_weight_types(self, weight_types: dict[str, str]) -> dict[str, str]:
         """Return the types of the tensors produced by the adapter."""
         return weight_types

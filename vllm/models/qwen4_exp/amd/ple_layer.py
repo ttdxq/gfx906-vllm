@@ -44,11 +44,13 @@ from vllm.v1.attention.backends.short_conv_attn import (
 from ..common.ngram_embedding import (
     Qwen4ExpPLEDeviceEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
+    Qwen4ExpPLEGGUFEmbeddingMethod,
     Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
 )
 from ..common.ops.ple import ple_conv, ple_gate, ple_ngram_ids
 from ..common.ple import ple_table_rows
+from ..nvidia.ngram_embedding import Qwen4ExpPLEDiskOffloadEmbedding
 
 logger = init_logger(__name__)
 
@@ -272,14 +274,24 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "checkpoint with a BF16 or FP8 PLE table."
             )
         engram_config = get_current_vllm_config().engram_config
-        embedding_cls = (
-            Qwen4ExpPLEPinnedHostEmbedding
-            if engram_config is not None and engram_config.cpu_offload
-            else Qwen4ExpPLEDeviceEmbedding
-        )
+        if engram_config is not None and engram_config.disk_offload:
+            if isinstance(embedding_quant_method, Qwen4ExpPLEGGUFEmbeddingMethod):
+                embedding_cls = Qwen4ExpPLEDiskOffloadEmbedding
+                embedding_quant_method.supports_pre_processed_weights = False
+            else:
+                logger.warning_once(
+                    "PLE disk offload requires packed GGUF rows on ROCm. "
+                    "Using host RAM for the unquantized table."
+                )
+                embedding_cls = Qwen4ExpPLEPinnedHostEmbedding
+        elif engram_config is not None and engram_config.cpu_offload:
+            embedding_cls = Qwen4ExpPLEPinnedHostEmbedding
+        else:
+            embedding_cls = Qwen4ExpPLEDeviceEmbedding
         # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
         self.use_reduce_scatter = (
             self.use_sequence_parallel
+            and embedding_cls is not Qwen4ExpPLEDiskOffloadEmbedding
             and get_etp_group().world_size == get_tp_group().world_size
         )
         self.ngram_embedding = embedding_cls(
@@ -306,6 +318,25 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             self.ngram_embedding.weight.is_pinned(),
         )
 
+    def compute_ngram_ids(
+        self,
+        input_ids: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        ngram_context: torch.Tensor,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return ple_ngram_ids(
+            input_ids,
+            query_start_loc,
+            ngram_context,
+            self.layer_multipliers,
+            self.ngram_heads_vocab_sizes,
+            self.ngram_heads_offsets,
+            self.eos_token_id,
+            self.heads_per_ngram,
+            output,
+        )
+
     def _sp_shard_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
         """Shard embedding token rows, optionally reducing vocabulary contributions."""
         # Each embedding element has one vocabulary owner, including FP8 bytes.
@@ -326,6 +357,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
     ) -> torch.Tensor:
         """Return full embeddings or a token shard after combining vocabulary owners."""
         input_ids = input_ids.reshape(-1)
+        embedding = self.ngram_embedding
+        if isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding):
+            output = embedding.staged_rows(input_ids.shape[0])
+            if self.use_sequence_parallel:
+                return self._sp_shard_embeddings(output)
+            return output
         ngram_ids = input_ids.new_empty(
             (input_ids.shape[0], self.ngram_heads), dtype=torch.int64
         )
@@ -336,7 +373,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             ngram_ids,
             self.layer_name,
         )
-        embedding = self.ngram_embedding
         if embedding.supports_prefetch:
             output = ngram_ids.new_empty(
                 (ngram_ids.shape[0], self.embedding_dim),
@@ -822,17 +858,8 @@ def qwen4_exp_amd_ple_ngram_ids(
     layer = get_forward_context().no_compile_layers[layer_name]
     if not isinstance(layer, Qwen4ExpPLELayer):
         raise TypeError(f"{layer_name} is not a Qwen4Exp PLE owner")
-    embedding = layer.ple_embedding
-    ple_ngram_ids(
-        input_ids=input_ids,
-        query_start_loc=query_start_loc,
-        ngram_context=ngram_context,
-        layer_multipliers=embedding.layer_multipliers,
-        ngram_heads_vocab_sizes=embedding.ngram_heads_vocab_sizes,
-        ngram_heads_offsets=embedding.ngram_heads_offsets,
-        eos_token_id=embedding.eos_token_id,
-        heads_per_ngram=embedding.heads_per_ngram,
-        output=output,
+    layer.ple_embedding.compute_ngram_ids(
+        input_ids, query_start_loc, ngram_context, output
     )
 
 

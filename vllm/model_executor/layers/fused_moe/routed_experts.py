@@ -6,7 +6,6 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import torch
-from torch.nn.parameter import UninitializedParameter
 
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
@@ -14,7 +13,6 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
 )
-from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.fused_moe.expert_map_manager import (
     ExpertMapManager,
 )
@@ -25,11 +23,12 @@ from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     resolve_quant_method,
 )
-from vllm.model_executor.utils import copy_weight_, kernel_parameters
+from vllm.model_executor.utils import copy_weight_
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -98,7 +97,7 @@ class RoutedExperts(PluggableLayer):
         expert_map_manager: ExpertMapManager,
         ckpt_gate_proj_name: str = "gate_proj",
         ckpt_down_proj_name: str = "down_proj",
-        ckpt_up_proj_name: str = "up_proj",
+        ckpt_up_proj_name: str | None = "up_proj",
         is_fused_checkpoint_transposed: bool = False,
         #
         # Extra params that are needed by quant_methods, pass along for now
@@ -710,6 +709,40 @@ class RoutedExperts(PluggableLayer):
         return_success: bool = False,
     ) -> bool | None:
         quant_config_name = self.quant_config and self.quant_config.get_name()
+        # GGUF uses expert 0 as a name for the whole expert stack, including
+        # on ranks which do not own expert 0.
+        if getattr(param, "is_gguf_weight_type", False):
+            weight_type = loaded_weight.item()
+            if shard_id in ("w1", "w3"):
+                shard_types = getattr(param, "_gguf_shard_weight_types", None)
+                if shard_types is None:
+                    shard_types = {}
+                    param._gguf_shard_weight_types = shard_types
+                previous = shard_types.get(shard_id)
+                if previous is not None and previous != weight_type:
+                    raise ValueError(
+                        f"Conflicting GGUF {shard_id} encodings for "
+                        f"{self.layer_name}: {previous} and {weight_type}"
+                    )
+                shard_types[shard_id] = weight_type
+                other = shard_types.get("w3" if shard_id == "w1" else "w1")
+                if other is not None and other != weight_type:
+                    raise ValueError(
+                        "GGUF fused gate/up expert weights require one "
+                        f"quantization type in {self.layer_name}, got "
+                        f"w1={shard_types.get('w1')} and "
+                        f"w3={shard_types.get('w3')}"
+                    )
+            param.weight_type = weight_type
+            param.data.copy_(loaded_weight)
+            return True if return_success else None
+        if getattr(param, "is_gguf_weight", False):
+            from vllm.model_executor.layers.quantization.gguf import (
+                load_gguf_expert_weight,
+            )
+
+            load_gguf_expert_weight(self, param, loaded_weight, shard_id)
+            return True if return_success else None
         if quant_config_name == "gpt_oss_mxfp4":
             # (FIXME) for gpt-oss all experts are combined
             if "bias" in weight_name:
@@ -807,16 +840,6 @@ class RoutedExperts(PluggableLayer):
         if shard_id not in ("w1", "w2", "w3"):
             raise ValueError(f"shard_id must be ['w1','w2','w3'] but got {shard_id}.")
 
-        # GGUF quantized expert tensors: the per-layer weight type arrives as
-        # a scalar side-band tensor (restored from the pre-#41184
-        # FusedMoE.weight_loader GGUF handling).
-        is_gguf_weight = getattr(param, "is_gguf_weight", False)
-        is_gguf_weight_type = getattr(param, "is_gguf_weight_type", False)
-        if is_gguf_weight_type:
-            param.weight_type = loaded_weight.item()
-            param.data.copy_(loaded_weight)
-            return True if return_success else None
-
         # Fetch the dim to shard the parameter/loaded weight
         # based on the shard id. This will be whatever
         # dimension intermediate_size_per_partition is used.
@@ -828,19 +851,6 @@ class RoutedExperts(PluggableLayer):
         full_load = len(loaded_weight.shape) == 3
         if full_load:
             shard_dim += 1
-
-        # Materialize GGUF UninitializedParameter accounting merged weights
-        # (restored from the pre-#41184 FusedMoE.weight_loader GGUF handling).
-        if is_gguf_weight and isinstance(param, UninitializedParameter):
-            # To materialize a tensor, we must have full shape including
-            # number of experts, making this portion to require `full_load`.
-            assert full_load
-            final_shape = list(loaded_weight.shape)
-            # w1 and w3 are merged per expert.
-            if shard_id in {"w1", "w3"}:
-                final_shape[1] *= 2
-            final_shape[shard_dim] = final_shape[shard_dim] // self.moe_config.tp_size
-            param.materialize(final_shape, dtype=loaded_weight.dtype)
 
         expert_data = param.data if full_load else param.data[expert_id]
 
@@ -1211,7 +1221,7 @@ class RoutedExperts(PluggableLayer):
         model: torch.nn.Module,
         ckpt_gate_proj_name: str,
         ckpt_down_proj_name: str,
-        ckpt_up_proj_name: str,
+        ckpt_up_proj_name: str | None,
         num_experts: int,
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
@@ -1242,7 +1252,7 @@ class RoutedExperts(PluggableLayer):
     def build_expert_params_mapping(
         ckpt_gate_proj_name: str,
         ckpt_down_proj_name: str,
-        ckpt_up_proj_name: str,
+        ckpt_up_proj_name: str | None,
         num_experts: int,
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
@@ -1350,6 +1360,7 @@ class RoutedExperts(PluggableLayer):
                 ("w2", ckpt_down_proj_name),
                 ("w3", ckpt_up_proj_name),
             ]
+            if weight_name is not None
         ]
 
         return fused_mapping + per_expert_mapping

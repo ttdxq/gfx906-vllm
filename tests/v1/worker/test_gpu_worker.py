@@ -3,7 +3,7 @@
 
 import gc
 import json
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -12,6 +12,7 @@ import torch
 
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM
+from vllm.config import ParallelConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -21,6 +22,54 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
+
+
+def test_rocm_single_gpu_gloo_backend_defaults_to_enabled(monkeypatch):
+    monkeypatch.delenv("VLLM_ROCM_SINGLE_GPU_GLOO", raising=False)
+    assert gpu_worker.envs.environment_variables["VLLM_ROCM_SINGLE_GPU_GLOO"]()
+
+
+def test_rocm_single_gpu_gloo_backend_can_be_disabled(monkeypatch):
+    monkeypatch.setattr(
+        gpu_worker.envs, "VLLM_ROCM_SINGLE_GPU_GLOO", False, raising=False
+    )
+    assert (
+        gpu_worker._get_distributed_backend("nccl", ParallelConfig(), rank=0) == "nccl"
+    )
+
+
+def test_rocm_single_gpu_gloo_backend_selects_gloo(monkeypatch):
+    monkeypatch.setattr(
+        gpu_worker.envs, "VLLM_ROCM_SINGLE_GPU_GLOO", True, raising=False
+    )
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    assert (
+        gpu_worker._get_distributed_backend("nccl", ParallelConfig(), rank=0) == "gloo"
+    )
+
+
+@pytest.mark.parametrize(
+    ("is_rocm", "device_count", "parallel_config", "rank", "initialized"),
+    [
+        (False, 1, ParallelConfig(), 0, False),
+        (True, 2, ParallelConfig(), 0, False),
+        (True, 1, ParallelConfig(tensor_parallel_size=2), 0, False),
+        (True, 1, ParallelConfig(), 1, False),
+        (True, 1, ParallelConfig(), 0, True),
+    ],
+)
+def test_rocm_single_gpu_gloo_backend_falls_back_outside_supported_setup(
+    monkeypatch, is_rocm, device_count, parallel_config, rank, initialized
+):
+    monkeypatch.setattr(
+        gpu_worker.envs, "VLLM_ROCM_SINGLE_GPU_GLOO", True, raising=False
+    )
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: is_rocm)
+    monkeypatch.setattr(torch.accelerator, "device_count", lambda: device_count)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: initialized)
+    assert gpu_worker._get_distributed_backend("nccl", parallel_config, rank) == "nccl"
 
 
 def test_gpu_worker_requires_triton(monkeypatch):
@@ -57,7 +106,7 @@ def test_scoped_weight_allocator_pinned_rounding(
     monkeypatch.setattr(
         torch._C, "_accelerator_getAllocatorSettings", lambda: original, raising=False
     )
-    applied = []
+    applied: list[str] = []
     monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", applied.append)
     worker = object.__new__(gpu_worker.Worker)
     expected = original + ",max_split_size_mb:128"
@@ -367,6 +416,38 @@ def test_fixed_kv_cache_preserves_profile_and_runtime_headroom(tmp_path, budget)
                 worker.determine_available_memory()
     finally:
         cleanup_dist_env_and_memory()
+
+
+@pytest.mark.parametrize("decoder_mib", [4, 48])
+def test_prefill_reuses_encoder_peak_and_resident_outputs(decoder_mib):
+    """Reusing a profile must charge outputs during decode, not encoder scratch."""
+    from vllm.utils.mem_constants import MiB_bytes
+    from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderProfile
+
+    baseline = MemorySnapshot()
+    device = baseline.device_
+    with memory_profiling(baseline) as first:
+        outputs = torch.empty(8 * MiB_bytes, dtype=torch.uint8, device=device)
+        scratch = torch.empty(24 * MiB_bytes, dtype=torch.uint8, device=device)
+        del scratch
+        encoder = EncoderProfile.measure(
+            device,
+            first.before_profile.torch_allocated,
+            first.before_profile.torch_memory,
+        )
+        del outputs
+
+    with memory_profiling(baseline) as probe:
+        decoder = torch.empty(decoder_mib * MiB_bytes, dtype=torch.uint8, device=device)
+        del decoder
+        reserved = torch.accelerator.max_memory_reserved(device)
+    combined = encoder.include_in(probe, reserved)
+    expected = max(32, decoder_mib + 8) * MiB_bytes
+    assert probe.torch_peak_increase == expected
+    assert probe.transient_peak_headroom == expected
+    assert probe.non_kv_cache_memory == probe.total_consumed + expected
+    assert combined >= max(reserved + 8 * MiB_bytes, encoder.reserved_bytes)
 
 
 @pytest.mark.parametrize("kv_cache_memory_bytes", [None, 1])
@@ -755,8 +836,8 @@ def test_execute_model_waits_previous_pp_send_before_forward(
     assert worker._pp_send_work == [tensor_handle]
 
 
-@pytest.mark.parametrize("new_prefill", [False, True])
-def test_gguf_workspace_is_restored_before_prefill(new_prefill):
+@pytest.mark.parametrize("reason", ["new", "resumed", "encoder"])
+def test_gguf_workspace_is_restored_before_prefill(reason):
     req_id = "decode-request"
     buffer = object()
     cache = Mock()
@@ -774,13 +855,14 @@ def test_gguf_workspace_is_restored_before_prefill(new_prefill):
     worker._gguf_decode_loan_pool = object()
     worker._gguf_decode_probe_reserved = None
     output = SimpleNamespace(
-        total_num_scheduled_tokens=2 if new_prefill else 1,
-        scheduled_new_reqs=[object()] if new_prefill else [],
+        total_num_scheduled_tokens=2 if reason == "new" else 1,
+        scheduled_new_reqs=[object()] if reason == "new" else [],
+        scheduled_encoder_inputs={req_id: [0]} if reason == "encoder" else {},
         scheduled_cached_reqs=SimpleNamespace(
             num_reqs=1,
             req_ids=[req_id],
             num_output_tokens=[1],
-            num_computed_tokens=[8 if new_prefill else 7],
+            num_computed_tokens=[7 if reason == "resumed" else 8],
         ),
         num_scheduled_tokens={req_id: 1},
     )
@@ -820,6 +902,7 @@ def test_gguf_decode_workspace_measures_stable_batch_and_bounds_loan(monkeypatch
     output = SimpleNamespace(
         total_num_scheduled_tokens=3,
         scheduled_new_reqs=[],
+        scheduled_encoder_inputs={},
         scheduled_cached_reqs=SimpleNamespace(
             num_reqs=1,
             req_ids=["r0"],
@@ -880,7 +963,8 @@ def test_keep_decode_workspace_during_kv_growth(
     worker._gguf_decode_loan_kv_limit = 1000
     worker._deferred_kv_blocks = 40
     worker._deferred_kv_step_blocks = 10
-    monkeypatch.setattr(worker, "_return_gguf_decode_workspace", Mock())
+    return_workspace = Mock()
+    monkeypatch.setattr(worker, "_return_gguf_decode_workspace", return_workspace)
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: 1190)
     monkeypatch.setattr(
         torch.accelerator,
@@ -899,7 +983,7 @@ def test_keep_decode_workspace_during_kv_growth(
         kv_cache_block_copies=None,
     )
     worker._resize_deferred_kv_cache(output)
-    assert worker._return_gguf_decode_workspace.called is expected_return
+    assert return_workspace.called is expected_return
     if not expected_return:
         cache.set_torch_memory_limit.assert_called_once_with(1200)
     assert cache.commit.call_count == (2 if allocation_fails else 1)
@@ -1409,6 +1493,7 @@ def test_shutdown_frees_a_model_whose_loader_references_it():
     model = nn.Module()
     bind_model_loader(model, SimpleNamespace(model=model))
     worker = object.__new__(Worker)
+    worker._allocator_lifetime = ExitStack()
     worker.profiler = None
     worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: None)
     worker.model_runner = SimpleNamespace(

@@ -14,7 +14,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.triton_utils.tile import tile_pointers
+from vllm.triton_utils.tile import tile_pointers, use_gfx906_inner_grid
 
 from .index import prepare_chunk_indices
 from .op import exp
@@ -22,6 +22,7 @@ from .utils import (
     FLA_GDN_FIX_BT,
     GFX906_GDN_TRITON_PREFILL_ENABLED,
     check_shared_mem,
+    gdn_autotune,
     is_nvidia_hopper,
 )
 
@@ -49,7 +50,7 @@ def _chunk_fwd_o_eager(
     cu_seqlens: torch.LongTensor | None,
     chunk_size: int,
 ) -> torch.Tensor:
-    B, T, Hg, _, _ = *q.shape, v.shape[-1]
+    B, T, Hg, _ = q.shape
     H = v.shape[-2]
     BT = chunk_size
     head_ratio = H // Hg
@@ -64,11 +65,10 @@ def _chunk_fwd_o_eager(
         ]
 
     chunk_offset = 0
-    for batch_idx, seq_idx, seq_start, seq_end in seq_ranges:
+    for batch_idx, _seq_idx, seq_start, seq_end in seq_ranges:
         local_chunk_offset = chunk_offset
         for chunk_start in range(seq_start, seq_end, BT):
             chunk_end = min(chunk_start + BT, seq_end)
-            chunk_len = chunk_end - chunk_start
 
             for head_idx in range(H):
                 key_head_idx = head_idx // head_ratio
@@ -102,7 +102,8 @@ def _chunk_fwd_o_eager(
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
-@triton.autotune(
+@gdn_autotune(
+    gfx906_config=triton.Config({"BK": 64, "BV": 64}, num_warps=4, num_stages=3),
     configs=[
         triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
         for BK in BKV_LIST
@@ -133,8 +134,11 @@ def chunk_fwd_kernel_o(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    HEADS_FIRST: tl.constexpr = False,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_v = tl.program_id(0)
+    i_t = tl.program_id(2) if HEADS_FIRST else tl.program_id(1)
+    i_bh = tl.program_id(1) if HEADS_FIRST else tl.program_id(2)
     i_b, i_h = i_bh // H, i_bh % H
 
     if IS_VARLEN:
@@ -216,13 +220,14 @@ def chunk_fwd_o(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
 ) -> torch.Tensor:
-    B, T, Hg, K, V = *q.shape, v.shape[-1]
+    B, T, Hg, K = q.shape
+    V = v.shape[-1]
     H = v.shape[-2]
     BT = 64 if FLA_GDN_FIX_BT else min(chunk_size, max(16, triton.next_power_of_2(T)))
     chunk_indices = (
         prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     )
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    NT = triton.cdiv(T, BT) if chunk_indices is None else len(chunk_indices)
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
@@ -239,9 +244,11 @@ def chunk_fwd_o(
         )
 
     o = torch.empty_like(v)
+    heads_first = k.dtype == torch.float16 and use_gfx906_inner_grid(T)
 
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), NT, B * H)
+        nv = triton.cdiv(V, meta["BV"])
+        return (nv, B * H, NT) if heads_first else (nv, NT, B * H)
 
     chunk_fwd_kernel_o[grid](
         q,
@@ -259,5 +266,6 @@ def chunk_fwd_o(
         K=K,
         V=V,
         BT=BT,
+        HEADS_FIRST=heads_first,
     )
     return o

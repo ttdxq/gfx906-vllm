@@ -1358,20 +1358,9 @@ class QKVParallelLinear(StackedColumnParallelLinear):
                 param.data[idx_map[loaded_shard_id]].copy_(loaded_weight)
                 param.shard_weight_type[loaded_shard_id] = loaded_weight.item()
             else:
+                param.data.copy_(loaded_weight)
                 param.shard_weight_type = {k: loaded_weight.item() for k in idx_map}
             return
-
-        if is_gguf_weight:
-            output_dim = getattr(param, "output_dim", None)
-            shard_size = loaded_weight.size(output_dim) // self.tp_size
-            start_idx = self.tp_rank * shard_size
-
-            if loaded_shard_id is not None:
-                loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
-                param.shard_id.append(loaded_shard_id)
-                param.shard_id_map[loaded_shard_id] = len(param.data_container)
-                param.data_container.append(loaded_weight)
-                return
 
         param_data = param.data
         output_dim = getattr(param, "output_dim", None)
@@ -1436,15 +1425,9 @@ class QKVParallelLinear(StackedColumnParallelLinear):
 
         # If output dim is defined, use the default loading process.
         if output_dim is not None:
-            if loaded_shard_id == "q":
-                shard_offset = 0
-                shard_size = self.num_heads * self.head_size
-            elif loaded_shard_id == "k":
-                shard_offset = self.num_heads * self.head_size
-                shard_size = self.num_kv_heads * self.head_size
-            elif loaded_shard_id == "v":
-                shard_offset = (self.num_heads + self.num_kv_heads) * self.head_size
-                shard_size = self.num_kv_heads * self.v_head_size
+            shard_offset = self._get_shard_offset_mapping(loaded_shard_id)
+            shard_size = self._get_shard_size_mapping(loaded_shard_id)
+            assert shard_offset is not None and shard_size is not None
 
             if isinstance(param, BlockQuantScaleParameter):
                 weight_block_size = getattr(self, "weight_block_size", None)
@@ -1466,7 +1449,6 @@ class QKVParallelLinear(StackedColumnParallelLinear):
                 )
 
             is_sharded_weight = getattr(param, "is_sharded_weight", False)
-            param_data = param_data.narrow(output_dim, shard_offset, shard_size)
             if loaded_shard_id == "q":
                 shard_rank = self.tp_rank
             else:
@@ -1475,6 +1457,13 @@ class QKVParallelLinear(StackedColumnParallelLinear):
 
             if not is_sharded_weight:
                 loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
+
+            if is_gguf_weight:
+                param.shard_id.append(loaded_shard_id)
+                param.shard_id_map[loaded_shard_id] = len(param.data_container)
+                param.data_container.append(loaded_weight)
+                return
+            param_data = param_data.narrow(output_dim, shard_offset, shard_size)
 
         # Special case for per-tensor scales in fused case.
         elif needs_scalar_to_array:
@@ -1930,9 +1919,20 @@ class RowParallelLinear(LinearBase):
             param.weight_type = loaded_weight.item()
 
         # Materialize GGUF UninitializedParameter
+        if (
+            is_gguf_weight
+            and self.tp_size > 1
+            and input_dim == 1
+            and not is_sharded_weight
+        ):
+            from vllm.model_executor.layers.quantization.gguf import load_gguf_row_shard
+
+            shard = load_gguf_row_shard(self, loaded_weight)
+            is_sharded_weight = shard is not loaded_weight
+            loaded_weight = shard
         if is_gguf_weight and isinstance(param, UninitializedParameter):
             weight_shape = list(loaded_weight.shape)
-            if input_dim:
+            if input_dim is not None and not is_sharded_weight:
                 weight_shape[input_dim] = weight_shape[input_dim] // self.tp_size
             param.materialize(tuple(weight_shape), dtype=loaded_weight.dtype)
 

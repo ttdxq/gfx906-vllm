@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
 
 #ifdef USE_ROCM
   #include <hip/hip_bf16.h>
@@ -196,8 +197,10 @@ void swap_blocks_batch(const torch::stable::Tensor& src_ptrs,
   // hipErrorNotSupported whenever numAttrs > 0 (see ROCm/clr @ rocm-7.2.1
   // hipamd/src/hip_memory.cpp:2819-2822), so those releases must call with
   // numAttrs=0. ROCm 7.13+ accepts numAttrs > 0.
-  // rocm-7.14+ has better performance.
-  {
+  // On gfx906 a batch following an async slot snapshot can queue its SDMA
+  // wait ahead of the snapshot that must signal it. Keep copies in stream
+  // order using the individual async path below.
+  if (std::strncmp(get_device_prop()->gcnArchName, "gfx906", 6) != 0) {
     hipMemcpyAttributes attr = {};
     size_t attrs_idx = 0;
     size_t fail_idx = 0;
@@ -235,14 +238,14 @@ void swap_blocks_batch(const torch::stable::Tensor& src_ptrs,
   }
 #endif
   {
-    // Fallback for CUDA < 12.8, older CUDA drivers, and ROCm < 7.1:
-    // individual async copies. cudaMemcpyDefault lets the driver infer
-    // direction from pointer types.
+    // Individual async copies. Infer the direction from the pointer types.
     for (int64_t i = 0; i < n; i++) {
-      cudaMemcpyAsync(reinterpret_cast<void*>(dst_data[i]),
-                      reinterpret_cast<void*>(src_data[i]),
-                      static_cast<size_t>(size_data[i]), cudaMemcpyDefault,
-                      stream);
+      const auto result = cudaMemcpyAsync(reinterpret_cast<void*>(dst_data[i]),
+                                          reinterpret_cast<void*>(src_data[i]),
+                                          static_cast<size_t>(size_data[i]),
+                                          cudaMemcpyDefault, stream);
+      STD_TORCH_CHECK(result == cudaSuccess, "Async copy failed at index ", i,
+                      " with error ", result);
     }
   }
 }

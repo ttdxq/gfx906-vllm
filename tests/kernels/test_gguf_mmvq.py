@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from functools import lru_cache
 from pathlib import Path
@@ -203,7 +204,7 @@ def test_eager_gguf_moe_preserves_runner_and_compiled_dispatch(
     compiled_runner = torch.compile(
         runner, backend=runner_backend, dynamic=True, fullgraph=True
     )
-    for tokens in (1, 4, 17):
+    for tokens in (1, 4, 8, 17):
         x = torch.randn(tokens, 256, device="cuda", dtype=torch.float16) * 0.001
         logits = torch.randn(tokens, 8, device="cuda", dtype=torch.float16)
         with set_forward_context(None, config, num_tokens=tokens):
@@ -236,6 +237,28 @@ def test_eager_gguf_moe_preserves_runner_and_compiled_dispatch(
         any("vllm.moe_forward" in str(n.target) for n in g.graph.nodes)
         for g in runner_graphs
     )
+    # Compare skipped routes against a valid local index with zero contribution.
+    mapping = torch.tensor(
+        [0, -1, 1, -1, 2, -1, 3, -1], device="cuda", dtype=torch.int32
+    )
+    layer.register_buffer("gguf_expert_map", mapping)
+    for tokens in (1, 8, 17, 513):
+        x = torch.randn(tokens, 256, device="cuda", dtype=torch.float16) * 0.001
+        ids = torch.arange(tokens * 2, device="cuda", dtype=torch.int32).view(-1, 2) % 8
+        ids[0] = -1
+        weights = torch.full_like(ids, 0.5, dtype=torch.float32)
+        local = mapping[ids.long()]
+        expected = gguf_layer.fused_moe_gguf(
+            x,
+            layer.w13_qweight,
+            layer.w2_qweight,
+            weights.masked_fill(local < 0, 0),
+            local.clamp_min(0),
+            q1,
+            q2,
+            "silu",
+        ).clone()
+        torch.testing.assert_close(execute(x, weights, ids), expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -293,6 +316,141 @@ def test_native_gguf_moe_decode_preserves_expert_order_and_graph(
                 output.fill_(float("nan"))
             graph.replay()
             torch.testing.assert_close(observed, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("qtype", sorted(gguf_layer.MOE_MMVQ_QUANT_TYPES))
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_native_gguf_moe_decode_weighted_subwarps(monkeypatch, qtype, dtype):
+    """Compare packed rows with full waves, including tail rows and new routes."""
+    torch.manual_seed(7319)
+    tokens, top_k, rows = 3, 4, 129
+    ids = torch.tensor(
+        [[1, 2, 1, 0], [0, 3, 2, -1], [3, 3, 1, 2]], device="cuda", dtype=torch.int32
+    )
+    for cols in (256, 512, 1280):
+        w = _packed_moe_test_weights(qtype, 4, rows, cols)
+        x = torch.randn(tokens * top_k, cols, device="cuda", dtype=dtype) * 0.01
+        quant = ops.ggml_quantize_row_q8_1(x)
+        for gains_dtype in dict.fromkeys((torch.float32, dtype)):
+            gains = torch.randn(tokens, top_k, device="cuda", dtype=gains_dtype)
+            args = (top_k, qtype, rows, tokens, cols)
+            monkeypatch.delenv("VLLM_GGUF_MOE_SMALL_K_SUBWARP", raising=False)
+            out = torch.empty(tokens, rows, device="cuda", dtype=dtype)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                ops.ggml_moe_q8_vec_weighted_sum_out(quant, w, ids, gains, out, *args)
+            monkeypatch.setenv("VLLM_GGUF_MOE_SMALL_K_SUBWARP", "0")
+            for _ in range(2):
+                expected = ops.ggml_moe_q8_vec_weighted_sum(
+                    quant, w, ids, gains, *args, dtype
+                )
+                out.fill_(float("nan"))
+                graph.replay()
+                torch.testing.assert_close(out, expected, atol=0, rtol=0)
+                ids.copy_(ids.roll(1, 1))
+
+
+@pytest.mark.parametrize("qtype", [13, 14])  # Q5_K and Q6_K
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4])
+@torch.inference_mode()
+def test_native_gguf_moe_decode_weighted_pairs(qtype, tokens):
+    """Replaying new routes must retain the original per-expert FP16 rounding."""
+    torch.manual_seed(7319)
+    rows, cols, top_k = 2048, 512, 8
+    w = _packed_moe_test_weights(qtype, 8, rows, cols)
+    dtype = torch.float16
+    x = torch.randn(5 * top_k, cols, device="cuda", dtype=dtype) * 0.01
+    quant = ops.ggml_quantize_row_q8_1(x)
+    ids = torch.randint(0, 8, (5, top_k), dtype=torch.int32, device="cuda")
+    gains = torch.randn(5, top_k, device="cuda")
+    out = torch.empty(tokens, rows, device="cuda", dtype=dtype)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ops.ggml_moe_q8_vec_weighted_sum_out(
+            quant[: tokens * top_k],
+            w,
+            ids[:tokens],
+            gains[:tokens],
+            out,
+            top_k,
+            qtype,
+            rows,
+            tokens,
+            cols,
+        )
+    for inactive in ((), (0, 3, 6), tuple(range(top_k))):
+        ids[:, inactive] = -1
+        # Five tokens use the existing one-route-at-a-time kernel.
+        expected = ops.ggml_moe_q8_vec_weighted_sum(
+            quant, w, ids, gains, top_k, qtype, rows, 5, cols, dtype
+        )
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(out, expected[:tokens], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "qtype,cols,rows,tokens,top_k",
+    [
+        (7, 2048, 1024, 2, 4),
+        (12, 2048, 1024, 3, 4),
+        (12, 2048, 1024, 3, 8),
+        (13, 2048, 1024, 3, 8),
+        (13, 2048, 1024, 4, 4),
+        (16, 2048, 512, 2, 4),
+        (17, 2560, 640, 1, 4),
+        (17, 4096, 512, 4, 4),
+        (23, 2560, 640, 3, 4),
+        (12, 2304, 1024, 3, 4),  # more than two wave iterations
+        (17, 1792, 512, 3, 4),  # partial first iteration
+        (23, 2560, 641, 3, 4),  # partial stripe
+    ],
+)
+@torch.inference_mode()
+def test_native_gguf_moe_decode_striped_routes(qtype, cols, rows, tokens, top_k):
+    """Compare both weight layouts with one independent MMVQ per route."""
+    torch.manual_seed(7319)
+    experts = 5
+    w = _packed_moe_test_weights(qtype, experts, rows, cols)
+    ptrs = torch.arange(experts, device="cuda") * w.stride(0) + w.data_ptr()
+    x = torch.randn(tokens, cols, device="cuda", dtype=torch.float16) * 0.001
+    quant = ops.ggml_quantize_row_q8_1(x)
+    ids = torch.tensor(
+        [[1, 3, 4, 2], [0, 1, 2, 3], [1, 4, 1, 0], [2, 4, 3, 0]][:tokens],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    if top_k == 8:
+        ids = torch.cat((ids, ids.flip(1)), dim=1)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        direct = ops.ggml_moe_q8_vec(
+            quant, w, ids, top_k, qtype, rows, tokens, cols, x.dtype
+        )
+        indirect = torch.ops._C.ggml_moe_q8_vec_indirect(
+            quant, ptrs, ids, qtype, rows, tokens, cols, x.dtype
+        )
+    for _ in range(2):
+        expected = ops.ggml_moe_q8_vec(
+            quant.repeat_interleave(top_k, dim=0),
+            w,
+            ids.view(-1, 1),
+            1,
+            qtype,
+            rows,
+            tokens * top_k,
+            cols,
+            x.dtype,
+        )
+        direct.fill_(float("nan"))
+        indirect.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(direct, expected, rtol=0, atol=0)
+        torch.testing.assert_close(indirect, expected, rtol=0, atol=0)
+        ids.copy_(ids.roll(1, 1))
+        ids[:, 1] = -1
+        quant.copy_(ops.ggml_quantize_row_q8_1(-x))
 
 
 @pytest.mark.parametrize("q1", [18, 23])  # IQ3_XXS and IQ4_XS
@@ -504,19 +662,34 @@ def test_eager_gguf_linear_preserves_runtime_dispatch(
             ):
                 with monkeypatch.context() as options:
                     options.setattr(gguf_layer, flag, True)
+                    # The forced FP32 GEMV can reduce blocks in any order.
+                    # Use the same exact-dot input as the GEMM fallback above.
+                    probe = x
+                    if (
+                        flag == "ENABLE_GGUF_FORCE_DEQUANT_MATMUL"
+                        and dtype == torch.float32
+                    ):
+                        probe = (
+                            torch.eye(tokens, 256, device=x.device, dtype=dtype) * 0.125
+                        )
                     expected = gguf_layer.fused_mul_mat_gguf(
-                        x, layer.qweight, int(qtype)
+                        probe, layer.qweight, int(qtype)
                     )
-                    actual, _ = layer(x)
+                    actual, _ = layer(probe)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
-    "qtype", [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 17, 18, 20, 21, 22, 23, 42]
+    "qtype,rows",
+    [
+        (qtype, rows)
+        for qtype in (2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 17, 18, 20, 21, 22, 23, 42)
+        for rows in (129, 256)
+    ]
+    + [(12, 320), (13, 320)],
 )
 @pytest.mark.parametrize("block_size", [32, 64])
 @pytest.mark.parametrize("tokens,top_k", [(67, 3), (641, 1)])
-@pytest.mark.parametrize("rows", [129, 256])
 @torch.inference_mode()
 def test_grouped_moe_prefill_tiles_match_legacy(qtype, block_size, tokens, top_k, rows):
     """Wider tiles preserve quantized sums, expert routing, tails and graph replay."""
@@ -553,7 +726,170 @@ def test_grouped_moe_prefill_tiles_match_legacy(qtype, block_size, tokens, top_k
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("qtype", [6, 12, 17, 18, 21, 23])
+@pytest.mark.parametrize(
+    "qtype,rows,cols,top_k",
+    [
+        (12, 1024, 2048, 8),
+        (13, 1024, 2048, 8),
+        (13, 2048, 512, 1),
+        (14, 2048, 512, 1),
+    ],
+)
+@torch.inference_mode()
+def test_large_kquant_moe_prefill_matches_smaller_batches(qtype, rows, cols, top_k):
+    """Compare full routing tiles with the original kernel on two half batches."""
+    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
+    experts = 13
+    weight = _packed_moe_test_weights(
+        gguf.GGMLQuantizationType(qtype), experts, rows + 1, cols
+    )[:, :rows]
+    torch.manual_seed(7319)
+    tokens = 32768 // top_k
+    ids = torch.randint(
+        0, experts - 2, (tokens, top_k), device="cuda", dtype=torch.int32
+    )
+    ids[::3] = 0
+    x = torch.randn(tokens, cols, dtype=torch.float16, device="cuda") * 0.1
+
+    def run(batch, routes, tile=32):
+        aligned = moe_align_block_size(routes, tile, experts)
+        return ops.ggml_moe_a8(
+            batch, weight, *aligned, qtype, rows, top_k, batch.shape[0], block_size=tile
+        )
+
+    half = tokens // 2
+    expected = torch.cat([run(x[:half], ids[:half]), run(x[half:], ids[half:])])
+    for tile in (32, 64):
+        actual = run(x, ids, tile)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "q1,q2,tokens", [(12, 13, 4095), (12, 13, 4096), (13, 14, 8192)]
+)
+@torch.inference_mode()
+def test_grouped_moe_prefill_reuses_gate_output(monkeypatch, q1, q2, tokens):
+    """Only large gfx906 prefills reuse the gate/up output for both down bands."""
+    experts, top_k = 13, 8
+    w1 = _packed_moe_test_weights(q1, experts, 1024, 2048)
+    w2 = _packed_moe_test_weights(q2, experts, 2048, 512)
+    torch.manual_seed(7319)
+    x = torch.randn(tokens, 2048, device="cuda", dtype=torch.half) * 0.001
+    ids = torch.randint(experts, (tokens, top_k), device="cuda", dtype=torch.int32)
+    ids[::3, :2] = 0
+    ids[::7, 0] = -1
+    gains = torch.softmax(torch.randn(tokens, top_k, device="cuda"), dim=-1)
+    args = x, w1, w2, gains, ids, q1, q2, "silu"
+    monkeypatch.setenv("VLLM_GGUF_MOE_WIDE_MMQ", "1")
+    monkeypatch.setenv("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", "0")
+    expected = gguf_layer.fused_moe_gguf(*args)
+    assert torch.isfinite(expected).all()
+    monkeypatch.setenv("VLLM_GGUF_MOE_PREFILL_FUSED_ACT", "1")
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as p:
+        actual = gguf_layer.fused_moe_gguf(*args)
+        torch.accelerator.synchronize()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    reuse = False
+    if gguf_layer.current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        reuse = on_gfx906() and tokens >= 4096
+    counts = {e.key: e.count for e in p.key_averages()}
+    assert counts.get("_C::ggml_moe_a8_out", 0) == (2 if reuse else 0)
+    assert counts["_C::ggml_moe_a8"] == (1 if reuse else 2)
+    if reuse:
+        assert sum("moe_kquant_prefill" in e.name for e in p.events()) == 3
+
+
+@pytest.mark.parametrize("qtype", [12, 13, 14])
+@pytest.mark.parametrize("rows", [320, 384])
+def test_grouped_moe_prefill_k_tile_threshold(monkeypatch, qtype, rows):
+    """Check the density boundary and a 64-aligned shard with a partial tile."""
+    wide = False
+    if gguf_layer.current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        wide = on_gfx906() and (qtype in (13, 14) or rows % 128 == 0)
+    monkeypatch.setenv("VLLM_GGUF_MOE_WIDE_MMQ", "1")
+    x = torch.empty(1, 512, device="cuda", dtype=torch.float16)
+    select = gguf_layer._gguf_moe_prefill_token_tile
+    assert select(x, qtype, 48 * 13 - 1, 13, rows) == 0
+    assert select(x, qtype, 48 * 13, 13, rows) == (32 if wide else 0)
+
+
+@pytest.mark.parametrize("cols,rows", [(256, 1024), (512, 2048)])
+@torch.inference_mode()
+def test_q6_k_dense_down_prefill_reuses_activation_across_output_rows(cols, rows):
+    """The gfx906 Q6_K large-N path matches legacy MMQ for routed down rows."""
+    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
+    qtype = gguf.GGMLQuantizationType.Q6_K
+    experts, tokens, top_k = 13, 257, 8
+    weight = _packed_moe_test_weights(qtype, experts, rows, cols)
+    torch.manual_seed(7319)
+    ids = torch.rand(tokens, experts, device="cuda").topk(top_k, dim=1).indices
+    ids = ids.to(torch.int32)
+    routed_x = (
+        torch.randn(tokens * top_k, cols, dtype=torch.float16, device="cuda") * 0.1
+    )
+
+    legacy_block = ops.ggml_moe_get_block_size(qtype)
+    legacy_aligned = moe_align_block_size(ids, legacy_block, experts)
+    expected = ops.ggml_moe_a8(
+        routed_x,
+        weight,
+        *legacy_aligned,
+        qtype,
+        rows,
+        1,
+        tokens * top_k,
+        block_size=0,
+    )
+
+    aligned = moe_align_block_size(ids, 32, experts)
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as profile:
+        actual = ops.ggml_moe_a8(
+            routed_x,
+            weight,
+            *aligned,
+            qtype,
+            rows,
+            1,
+            tokens * top_k,
+            block_size=32,
+        )
+        torch.accelerator.synchronize()
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    kernel_names = [
+        event.name
+        for event in profile.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+    ]
+    wide_kernel = any(
+        "ggml_moe_prefill_kernel<32,false,14,128>" in name.replace(" ", "")
+        for name in kernel_names
+    )
+    gfx906 = False
+    if gguf_layer.current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        gfx906 = on_gfx906()
+    assert wide_kernel == gfx906, kernel_names
+
+
+@pytest.mark.parametrize("qtype", [6, 12, 13, 17, 18, 21, 23])
 @pytest.mark.parametrize("tokens", [67, 195, 257])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 @torch.inference_mode()
@@ -703,6 +1039,37 @@ def test_grouped_moe_prefill_reuses_quantized_input(
     )
 
 
+@torch.inference_mode()
+def test_grouped_moe_prefill_output_respects_strided_expert_bands():
+    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
+    qtype = gguf.GGMLQuantizationType.Q4_0
+    base = _packed_moe_test_weights(qtype, 2, 128, 320)
+    weight = base[:, 16:80]
+    original = weight.clone()
+    x = torch.ones(2, 320, device="cuda", dtype=torch.float16)
+    ids = torch.tensor([[0], [1]], device=x.device, dtype=torch.int32)
+    aligned = moe_align_block_size(ids, ops.ggml_moe_get_block_size(qtype), 2)
+    args = (x, weight, *aligned, qtype, 64, 1, 2)
+    expected = ops.ggml_moe_a8(*args)
+    raw = base.flatten().view(x.dtype)
+
+    def output_at(byte_offset):
+        offset = byte_offset // x.element_size()
+        return raw[offset : offset + expected.numel()].view_as(expected)
+
+    gap = output_at(80 * base.stride(1))
+    ops.ggml_moe_a8(*args, output=gap)
+    torch.testing.assert_close(gap, expected, rtol=0, atol=0)
+    second = base.stride(0) + 16 * base.stride(1)
+    for offset in (second, second - expected.nbytes + x.element_size()):
+        with pytest.raises(RuntimeError, match="must not overlap"):
+            ops.ggml_moe_a8(*args, output=output_at(offset))
+    with pytest.raises(RuntimeError, match="contiguous packed rows"):
+        ops.ggml_moe_a8(x, base[:, ::2], *aligned, qtype, 64, 1, 2, output=gap)
+    assert torch.equal(original, weight)
+
+
 @pytest.mark.parametrize(
     "invalid", ["dtype", "device", "stride", "ndim", "rows", "cols"]
 )
@@ -778,6 +1145,91 @@ def test_mmq_k_tail_ignores_adjacent_storage(qtype, cols, rows, num_tokens):
     actual = ops.ggml_mul_mat_a8(weight, x, qtype, rows)
 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "rows", "cols"),
+    [(4096, 512, 512), (8192, 1024, 2048), (4096, 4224, 512), (4160, 4096, 512)],
+)
+@torch.inference_mode()
+def test_q8_0_mmq_full_tiles_match_partial_batch(tokens, rows, cols):
+    """The gfx906 FP16 tile must preserve the generic MMQ accumulation order."""
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    rng = np.random.default_rng(42)
+    packed = gguf.quantize(rng.standard_normal((rows, cols)).astype(np.float32), qtype)
+    weight = torch.tensor(packed, device="cuda")
+    torch.manual_seed(42)
+    x = torch.randn(tokens + 1, cols, device="cuda", dtype=torch.float16)
+    x[::64].zero_()
+    expected = ops.ggml_mul_mat_a8(weight, x, qtype, rows)[:-1]
+    actual = ops.ggml_mul_mat_a8(weight, x[:-1], qtype, rows)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES[7:10])
+@torch.inference_mode()
+def test_small_planar_mmq_matches_full_tile(qtype):
+    """Partial activation tiles must preserve the full MMQ dot-product order."""
+    torch.manual_seed(431)
+    for rows, cols in ((512, 512), (544, 2048), (2048, 4096)):
+        data = np.tile(_quantized_test_rows(qtype, 512, cols), (4, 1))[:rows]
+        raw = torch.tensor(data, device="cuda")
+        packed = torch.ops._C.ggml_planar_pack(raw, int(qtype), rows, cols)
+        _TEST_WEIGHT_STORAGE.extend([raw, packed])
+        x = torch.randn(64, cols, device="cuda", dtype=torch.float16)
+        x[8::7].zero_()
+        expected = ops.ggml_mul_mat_a8(packed, x, int(qtype), rows)
+        for tokens in (8, 9, 12, 16, 23, 32, 33):
+            actual = ops.ggml_mul_mat_a8(packed, x[:tokens], int(qtype), rows)
+            torch.testing.assert_close(actual, expected[:tokens], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("qtype", _NATIVE_WEIGHT_TYPES[8:10])
+@torch.inference_mode()
+def test_planar_mmq_grid_swap_preserves_asymmetric_tiles(monkeypatch, qtype):
+    """Swapping the launch grid must also swap both planar tile coordinates."""
+    torch.manual_seed(432)
+    cols = 512
+    x = torch.randn(137, cols, device="cuda", dtype=torch.float16)
+    for rows in (512, 544):
+        raw = torch.tensor(_quantized_test_rows(qtype, rows, cols), device="cuda")
+        packed = torch.ops._C.ggml_planar_pack(raw, int(qtype), rows, cols)
+        _TEST_WEIGHT_STORAGE.extend([raw, packed])
+        for tokens in (9, 32, 33, 137):
+            monkeypatch.delenv("VLLM_GGUF_MMQ_GRIDSWAP", raising=False)
+            expected = ops.ggml_mul_mat_a8(packed, x[:tokens], int(qtype), rows)
+            monkeypatch.setenv("VLLM_GGUF_MMQ_GRIDSWAP", "1")
+            actual = ops.ggml_mul_mat_a8(packed, x[:tokens], int(qtype), rows)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_q8_0_mmq_overwrites_output_without_zero_fill(monkeypatch, dtype):
+    """Q8_0 MMQ writes every output element for partial tiles too."""
+    if "gfx906" not in getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""):
+        pytest.skip("gfx906 Q8_0 MMQ prefill path")
+
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    rng = np.random.default_rng(6103)
+    for cols, rows, num_tokens in ((64, 5, 1), (320, 129, 3)):
+        packed = gguf.quantize(
+            rng.standard_normal((rows, cols)).astype(np.float32), qtype
+        )
+        weight = torch.tensor(packed, device="cuda")
+        x = torch.randn(num_tokens, cols, device="cuda", dtype=dtype) * 0.1
+
+        monkeypatch.setenv("VLLM_GGUF_Q8_0_MMQ_ZERO_OUTPUT", "1")
+        expected = ops.ggml_mul_mat_a8(weight, x, qtype, rows)
+        monkeypatch.delenv("VLLM_GGUF_Q8_0_MMQ_ZERO_OUTPUT", raising=False)
+        actual = ops.ggml_mul_mat_a8(weight, x, qtype, rows)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+        x.zero_()
+        actual_zero = ops.ggml_mul_mat_a8(weight, x, qtype, rows)
+        torch.testing.assert_close(
+            actual_zero, torch.zeros_like(actual_zero), atol=0, rtol=0
+        )
 
 
 @lru_cache(maxsize=1)
@@ -1805,14 +2257,14 @@ def test_mixed_format_candidates_preserve_sharded_stride_and_graph(monkeypatch, 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("cols", [512, 768])
 @torch.inference_mode()
-def test_grouped_planar_shards_use_the_output_stride(dtype):
+def test_grouped_planar_shards_use_the_output_stride(dtype, cols):
     """A same-type planar group narrower than the layer must stride output rows by
     the whole output width; q/k as Q4_K followed by v as Q6_K is the common case."""
     if "gfx906" not in getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""):
         pytest.skip("gfx906 planar routing")
     q4_k, q6_k = gguf.GGMLQuantizationType.Q4_K, gguf.GGMLQuantizationType.Q6_K
-    cols = 512
     # (q, k, v): q and k form one group; the second order keeps every group alone.
     for layout in (((q4_k, 64), (q4_k, 32), (q6_k, 32)), ((q4_k, 64), (q6_k, 32), (q4_k, 32))):
         data = [_quantized_test_rows(t, rows, cols) for t, rows in layout]
@@ -1824,14 +2276,14 @@ def test_grouped_planar_shards_use_the_output_stride(dtype):
             _TEST_WEIGHT_STORAGE.extend([raw, packed])
             weights.append(packed)
         rows = sum(d.shape[0] for d in data)
-        x = torch.randn((4, cols), device="cuda", dtype=dtype) * 0.1
+        x = torch.randn((8, cols), device="cuda", dtype=dtype) * 0.1
         q = ops.ggml_quantize_row_q8_1(x)
         expected = torch.cat(
             [_quantized_dot_reference(d, t, q, cols) for d, t in zip(data, types)],
             dim=1,
         )
         atol, rtol = (0.001, 2e-4) if dtype == torch.float32 else (0.02, 0.01)
-        for batch in (1, 2, 3, 4):
+        for batch in (1, 2, 3, 4, 5, 6, 7, 8):
             # Poisoned output: a wrong stride leaves part of a row unwritten.
             y = torch.full((batch, rows), float("nan"), device="cuda", dtype=dtype)
             ops.ggml_mul_mat_vec_q8_sharded_out(weights, q[:batch], y, types, cols)
@@ -2121,6 +2573,149 @@ def test_compiled_full_shards_keep_one_runtime_dispatch(monkeypatch, qtype):
         lib._destroy()
 
 
+@torch.inference_mode()
+def test_q8_qkv_load_order_preserves_projection(default_vllm_config):
+    """K arriving first must still produce logical Q, K, V for prefill and replay."""
+    if not gguf_layer._gguf_gfx906_small_batch_mmvq_enabled():
+        pytest.skip("Requires gfx906 MMVQ")
+    from vllm.model_executor.layers.linear import QKVParallelLinear
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    cols = 2048
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    with set_default_torch_dtype(torch.float16), torch.device("cuda"):
+        layer = QKVParallelLinear(
+            cols,
+            128,
+            16,
+            4,
+            bias=False,
+            disable_tp=True,
+            quant_config=gguf_layer.GGUFConfig(),
+        )
+    weights = _packed_moe_test_weights(qtype, 1, 3072, cols)[0]
+    q, k, v = weights.split([2048, 512, 512])
+    for name, shard in (("k", k), ("q", q), ("v", v)):
+        layer.qweight_type.weight_loader(
+            layer.qweight_type, torch.tensor(int(qtype)), name
+        )
+        layer.qweight.weight_loader(layer.qweight, shard, name)
+    layer.quant_method.process_weights_after_loading(layer)
+    assert torch.equal(layer.qweight, weights)
+
+    def reference(x):
+        return torch.cat(
+            [gguf_layer.fused_mul_mat_gguf(x, w, int(qtype)) for w in (q, k, v)],
+            dim=1,
+        )
+
+    compiled = torch.compile(layer, backend="eager", fullgraph=True, dynamic=True)
+    for tokens in (128, 64, 9, 4, 1, 3):
+        x = torch.randn((tokens, cols), device="cuda", dtype=torch.float16)
+        torch.testing.assert_close(compiled(x)[0], reference(x), atol=0, rtol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = layer(x)[0]
+    x.neg_()
+    graph.replay()
+    torch.testing.assert_close(out, reference(x), atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_gdn_q8_projections_after_prefill(default_vllm_config):
+    """Tracing prefill must allow a single grouped MMVQ at decode time."""
+    if not gguf_layer._gguf_gfx906_small_batch_mmvq_enabled():
+        pytest.skip("Requires gfx906 MMVQ")
+    from vllm.model_executor.layers.linear import (
+        ColumnParallelLinear,
+        MergedColumnParallelLinear,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    cols = 320  # Nontrivial Q8_1 padding between tokens.
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    sizes = [512, 512, 1024]
+    with set_default_torch_dtype(torch.float16), torch.device("cuda"):
+        config = dict(bias=False, disable_tp=True, quant_config=gguf_layer.GGUFConfig())
+        qkv = MergedColumnParallelLinear(cols, sizes, **config)
+        layers = [
+            qkv,
+            *(ColumnParallelLinear(cols, n, **config) for n in (8, 12, 1024)),
+        ]
+    for i, rows in enumerate(sizes):
+        qkv.qweight_type.weight_loader(qkv.qweight_type, torch.tensor(int(qtype)), i)
+        qkv.qweight.weight_loader(
+            qkv.qweight, _packed_moe_test_weights(qtype, 1, rows, cols)[0], i
+        )
+    for i, layer in enumerate(layers[1:], 1):
+        layer.qweight_type.weight_loader(layer.qweight_type, torch.tensor(int(qtype)))
+        layer.qweight.weight_loader(
+            layer.qweight,
+            _packed_moe_test_weights(qtype, 4, layer.output_size, cols)[i],
+        )
+    for layer in layers:
+        layer.quant_method.process_weights_after_loading(layer)
+
+    project = torch.compile(
+        lambda x: gguf_layer.try_gguf_gdn_projections(x, layers),
+        backend="eager",
+        fullgraph=True,
+        dynamic=True,
+    )
+    native = torch.ops._C.ggml_mul_mat_vec_a8_q8_0_group
+    weights = [layer.qweight for layer in layers]
+    for tokens in (32, 5, 4, 3, 2, 1, 0):
+        x = torch.randn(tokens, cols, device="cuda", dtype=torch.float16)
+        expected = [layer(x)[0] for layer in layers]
+        actual = project(x)
+        assert actual is not None
+        assert all(t.is_contiguous() for t in actual)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        if 1 <= tokens <= 4:
+            torch.testing.assert_close(native(weights, x), expected, atol=0, rtol=0)
+        if tokens == 3:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = project(x)
+            x.neg_()
+            graph.replay()
+            torch.testing.assert_close(
+                captured, [layer(x)[0] for layer in layers], atol=0, rtol=0
+            )
+
+    x = torch.randn(3, cols, device="cuda", dtype=torch.float16)
+    with pytest.raises(RuntimeError, match="four Q8_0 weights"):
+        native(weights[:3], x)
+    with pytest.raises(RuntimeError, match="row count"):
+        native([weights[0][1:], *weights[1:]], x)
+    with pytest.raises(RuntimeError, match="input shape"):
+        native(weights, x.repeat(2, 1))
+    layers[1].gather_output = True
+    assert gguf_layer.try_gguf_gdn_projections(x, layers) is None
+
+
+@pytest.mark.parametrize("name", ["Q4_K", "Q5_K", "Q6_K"])
+@torch.inference_mode()
+def test_grouped_mmvq_shares_qkvz_activation(name):
+    qtype = gguf.GGMLQuantizationType[name]
+    layers = []
+    for rows in (192, 64):
+        layer = torch.nn.Module()
+        layer.qweight = torch.from_numpy(_quantized_test_rows(qtype, rows, 1024)).cuda()
+        layer.qweight_type = SimpleNamespace(weight_type=qtype)
+        layers.append(layer)
+    x = torch.rand((3, 1024), dtype=torch.float16, device="cuda")
+    layers[1].bias = torch.nn.Parameter(torch.zeros(1))
+    assert gguf_layer.try_grouped_gguf_linear_mmvq(x, layers) is None
+    layers[1].bias = None
+    output = gguf_layer.try_grouped_gguf_linear_mmvq(x, layers)
+    assert output is not None
+    for layer, result in zip(layers, output, strict=True):
+        weight = layer.qweight
+        expected = ops.ggml_mul_mat_vec_a8(weight, x, qtype, weight.shape[0])
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("grouped", [False, True])
 def test_compiled_shared_activation_keeps_runtime_batch_selection(monkeypatch, grouped):
     """Prefill tracing must keep sharing available for mixed decode shards."""
@@ -2196,7 +2791,7 @@ def test_planar_merged_weights_have_no_original_layout_shard_views():
         pytest.skip("gfx906 planar routing")
     sample_dir = Path(snapshot_download("Isotr0py/test-gguf-sample"))
     method = GGUFLinearMethod(SimpleNamespace())
-    keepalive = []
+    keepalive: list[object] = []
     for qtype in (
         gguf.GGMLQuantizationType.Q4_K,
         gguf.GGMLQuantizationType.Q5_K,
@@ -2219,7 +2814,9 @@ def test_planar_merged_weights_have_no_original_layout_shard_views():
         method._cache_gguf_shards(layer)
         method._cache_gguf_shard_metadata(layer)
         keepalive.append(layer)
-        weights, types = gguf_layer._collect_gguf_linear_shards(layer)
+        shards = gguf_layer._collect_gguf_linear_shards(layer)
+        assert shards is not None
+        weights, types = shards
         assert weights == [layer.qweight]
         assert types == [int(qtype)]
         assert layer.qweight.shard_id == []
@@ -2239,7 +2836,7 @@ def test_planar_k45_matches_explicit_quantized_dot_product(monkeypatch):
         pytest.skip("gfx906 planar routing")
     monkeypatch.setenv("VLLM_GGUF_K45_WIDE", "1")
     sample_dir = Path(snapshot_download("Isotr0py/test-gguf-sample"))
-    keepalive = []
+    keepalive: list[object] = []
     torch.manual_seed(27)
     for qtype in (gguf.GGMLQuantizationType.Q4_K, gguf.GGMLQuantizationType.Q5_K):
         sample = gguf.GGUFReader(sample_dir / f"Quant_{qtype.name}_1024.gguf")
@@ -2294,7 +2891,7 @@ def test_planar_k45_overwrites_poisoned_output_on_graph_replay(
     sample_dir = Path(snapshot_download("Isotr0py/test-gguf-sample"))
     sample = gguf.GGUFReader(sample_dir / f"Quant_{quant_type.name}_1024.gguf")
     block, size = gguf.GGML_QUANT_SIZES[quant_type]
-    keepalive = []
+    keepalive: list[object] = []
     for rows, cols in ((1, 256), (3, 768), (65, 17408)):
         width = cols // block * size
         source = sample.tensors[0].data[:rows]

@@ -3,8 +3,10 @@
 
 from collections.abc import Callable
 from statistics import median
+from typing import NamedTuple
 
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.mem_constants import MiB_bytes
 
 logger = init_logger(__name__)
@@ -13,11 +15,19 @@ logger = init_logger(__name__)
 # logits and the temporary buffers used by QSA and GDN with a live cache.
 PREFILL_RUNTIME_HEADROOM = 512 * MiB_bytes
 
+# Upper bound for driver scratch, collectives and lazily loaded code objects.
+# Use the same allowance before loading weights and after worker warmup.
+KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 29
+
 # A conservative admission check for the dummy forward, before KV is allocated.
 # The measured peak of each admitted forward is used to size the cache.
 _PROFILE_FIXED_BYTES = 512 * MiB_bytes
 _PROFILE_BYTES_PER_TOKEN = 512 * 1024
 _PREFILL_SCORE_TOLERANCE = 0.03
+# Host-backed expert reads are paid on every decode step. Give their measured
+# coverage enough weight to prevent a small prefill-rate gain from selecting a
+# chunk that evicts most of the hot expert pool.
+_PREFILL_EXPERT_COVERAGE_WEIGHT = 2.0
 
 
 def estimate_prefill_probe_bytes(tokens: int) -> int:
@@ -81,7 +91,11 @@ def select_prefill_probe(scores: dict[int, float]) -> int:
     return min(tokens for tokens, score in scores.items() if score >= threshold)
 
 
-PrefillSample = tuple[int, float, float | None]
+class PrefillSample(NamedTuple):
+    workspace: int
+    seconds: float
+    coverage: float | None
+    profile_seconds: float | None = None
 
 
 def tune_prefill_probe(
@@ -107,28 +121,39 @@ def tune_prefill_probe(
         return tokens, available, margins
 
     scores: dict[int, float] = {}
+    rates: dict[int, float] = {}
     context_measurements: dict[int, tuple[float, float]] = {}
 
     def record_measurement(
         tokens: int, samples: list[PrefillSample], memory: list[int]
     ) -> None:
         def time_trial() -> float:
-            return max(seconds for _, seconds, _ in sample(tokens, None))
+            return max(s.seconds for s in sample(tokens, None))
 
-        trials = [max(seconds for _, seconds, _ in samples), time_trial()]
-        if prefill_trials_disagree(trials):
+        # A memory probe can include compilation or allocator growth. Use
+        # it to corroborate a warm run, never to score a candidate.
+        trials = [max(s.seconds for s in samples)]
+        if any(
+            s.profile_seconds is None
+            or prefill_trials_disagree([s.seconds, s.profile_seconds])
+            for s in samples
+        ):
             trials.append(time_trial())
+            if prefill_trials_disagree(trials):
+                trials.append(time_trial())
         rate = tokens / median(trials)
         logger.info(
-            "Auto prefill warmed %d tokens at %.1f tokens/s (%d trials)",
+            "Auto prefill warmed %d tokens at %.1f tokens/s (%s)",
             tokens,
             rate,
-            len(trials),
+            "1 trial, profile matched" if len(trials) == 1 else f"{len(trials)} trials",
         )
         # Favor covering host reads when prefill throughput is close. Use
         # the most constrained rank that actually offloads experts.
-        coverage = min((c for _, _, c in samples if c is not None), default=0.0)
-        weighted_rate = rate * (1 + coverage)
+        coverage = min(
+            (s.coverage for s in samples if s.coverage is not None), default=0.0
+        )
+        weighted_rate = rate * (1 + _PREFILL_EXPERT_COVERAGE_WEIGHT * coverage)
         if score_expert_cache:
             logger.info(
                 "Auto prefill with %d tokens can cover %.1f%% of "
@@ -137,6 +162,7 @@ def tune_prefill_probe(
                 100 * coverage,
                 weighted_rate,
             )
+        rates[tokens] = rate
         scores[tokens] = weighted_rate
         if full_context_bytes is not None:
             capacity = min(
@@ -152,7 +178,7 @@ def tune_prefill_probe(
     while True:
         # Kernel dispatch and padding can make throughput nonmonotonic.
         samples = sample(tokens, available)
-        peaks = [peak for peak, _, _ in samples]
+        peaks = [s.workspace for s in samples]
         larger = next_prefill_probe(tokens, sizes, margins, peaks)
         if not scores and larger is None and smaller is None:
             # The first sample supplies the peaks, but no ranking is needed.
@@ -192,7 +218,13 @@ def tune_prefill_probe(
         available, margins = profile(tokens)
         if min(margins) >= 0:
             record_measurement(tokens, sample(tokens, available), available)
-    best_tokens = select_prefill_probe(scores)
+    if score_expert_cache:
+        # Limit the prefill penalty from a high estimated expert hit rate.
+        floor = 0.75 * max(rates.values())
+        eligible = {n: score for n, score in scores.items() if rates[n] >= floor}
+        best_tokens = select_prefill_probe(eligible)
+    else:
+        best_tokens = select_prefill_probe(scores)
     if context_measurements and all(
         capacity < 1 for _, capacity in context_measurements.values()
     ):

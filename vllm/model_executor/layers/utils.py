@@ -8,8 +8,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
-import triton
-import triton.language as tl
 
 from vllm import _cpu_ops as cpu_ops
 from vllm import _custom_ops as ops
@@ -18,6 +16,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.platforms.rocm import on_gfx9, on_gfx906
+from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import (
     flashinfer_bf16_mm,
     is_flashinfer_bf16_gemm_supported,
@@ -46,9 +45,9 @@ def get_heuristics():
     return {"BLOCK_SIZE_M": lambda args: min(16, triton.next_power_of_2(args["M"]))}
 
 
-# `triton.jit`'ed functions can be auto-tuned by using the `triton.autotune` decorator, which consumes:
+# `triton.jit`'ed functions can be auto-tuned with `triton.autotune`:
 #   - A list of `triton.Config` objects that define different configurations of
-#       meta-parameters (e.g., `BLOCK_SIZE_M`) and compilation options (e.g., `num_warps`) to try
+#       meta-parameters (e.g., `BLOCK_SIZE_M`) and compilation options
 #   - An auto-tuning *key* whose change in values will trigger evaluation of all the
 #       provided configs
 @triton.autotune(configs=get_autotune_config(), key=["M", "N", "K"])
@@ -64,8 +63,7 @@ def triton_matmul_kernel(
     N,
     K,
     # The stride variables represent how much to increase the ptr by when moving by 1
-    # element in a particular dimension. E.g. `stride_am` is how much to increase `a_ptr`
-    # by to get the element one row down (A has M rows).
+    # element in a dimension. For example, stride_am advances a_ptr by one row.
     stride_am,
     stride_ak,  #
     stride_bk,
@@ -135,7 +133,7 @@ def triton_matmul_kernel(
     tl.store(c_ptrs, c, mask=c_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["NUM_M"])
 def _small_m_gemv_kernel(
     x_ptr,
     weight_ptr,
@@ -144,7 +142,9 @@ def _small_m_gemv_kernel(
     stride_w_row,
     N: tl.constexpr,
     K: tl.constexpr,
-    NUM_M: tl.constexpr,
+    NUM_M,
+    TILE_M: tl.constexpr,
+    MULTI_TILE: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     # One program per output row: the weight row is loaded once and reused by
@@ -155,15 +155,17 @@ def _small_m_gemv_kernel(
     offsets = tl.arange(0, BLOCK_K)
     k_mask = offsets < K
     weight = tl.load(weight_ptr + row * stride_w_row + offsets, k_mask, other=0)
-    for m in tl.static_range(NUM_M):
-        x = tl.load(x_ptr + m * stride_x_row + offsets, k_mask, other=0)
+    for i in tl.static_range(TILE_M):
+        m = tl.program_id(1) * TILE_M + i if MULTI_TILE else i
+        valid = m < NUM_M if MULTI_TILE else True
+        x = tl.load(x_ptr + m * stride_x_row + offsets, k_mask & valid, other=0)
         value = tl.sum(x.to(tl.float32) * weight.to(tl.float32), axis=0)
-        tl.store(out_ptr + m * N + row, value)
+        tl.store(out_ptr + m * N + row, value, mask=valid)
 
 
 def _small_m_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     out = x.new_empty((x.shape[0], weight.shape[0]))
-    _small_m_gemv_kernel[(weight.shape[0],)](
+    _small_m_gemv_kernel[(weight.shape[0], triton.cdiv(x.shape[0], 8))](
         x,
         weight,
         out,
@@ -172,12 +174,20 @@ def _small_m_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         N=weight.shape[0],
         K=weight.shape[1],
         NUM_M=x.shape[0],
+        TILE_M=min(x.shape[0], 8),
+        MULTI_TILE=x.shape[0] > 8,
         BLOCK_K=triton.next_power_of_2(weight.shape[1]),
         num_warps=4,
         num_stages=1,
         enable_fp_fusion=False,
     )
     return out
+
+
+def use_gfx906_prefill_gemv(tokens: int, rows: int, k: int) -> bool:
+    # Long reductions with narrow outputs launch too few GEMM workgroups.
+    limit = 64 if rows <= 512 else 32
+    return 8 < tokens <= limit and 256 <= rows <= 2048 and 4096 <= k <= 8192
 
 
 def triton_matmul(a, b):
@@ -697,7 +707,7 @@ def _gfx906_unquantized_gemm_impl(
         out = ops.LLMM1(weight, x_view.contiguous(), 4)
         return out.view(*x.shape[:-1], weight.shape[0])
 
-    # gfx906 verify-style batches of 2-4 rows: a per-row GEMV that shares the
+    # gfx906 decode batches of 2-8 rows: a per-row GEMV that shares the
     # weight load across tokens beats the 64-wide tl.dot tiles of
     # triton_matmul, whose matrix cores idle at these M. Small-K shapes stay
     # on triton_matmul: gfx906 measurements put the crossover near k=2048
@@ -706,16 +716,18 @@ def _gfx906_unquantized_gemm_impl(
     if (
         envs.VLLM_QWEN4EXP_SMALL_M_GEMV
         and on_gfx906()
-        and 2 <= n <= 4
+        and 2 <= n <= 64
         and x.dtype == weight.dtype == torch.float16
         and bias is None
         and weight.is_contiguous()
         and k <= 8192
         and x_view.stride(1) == 1
-        and (k >= 2048 or (k >= 512 and m >= 1024))
+        and (
+            (n <= 8 and (k >= 2048 or (k >= 512 and m >= 1024)))
+            or use_gfx906_prefill_gemv(n, m, k)
+        )
     ):
-        out = _small_m_gemv(x_view, weight)
-        return out.view(*x.shape[:-1], weight.shape[0])
+        return _small_m_gemv(x_view, weight).view(*x.shape[:-1], m)
 
     if n <= 16 and not on_gfx9() and not gfx906_bf16:
         out = triton_matmul(x_view.contiguous(), weight).view(
@@ -910,7 +922,8 @@ def rocm_unquantized_gemm(
             _ROCM_GEMM_TRACE_COUNTS[key] = count
             if count == 1 or count % 256 == 0:
                 logger.warning(
-                    "ROCM_GEMM_TRACE prefix=%s x=%s weight=%s dtype=%s path=%s count=%d",
+                    "ROCM_GEMM_TRACE prefix=%s x=%s weight=%s "
+                    "dtype=%s path=%s count=%d",
                     key[0],
                     key[1],
                     key[2],

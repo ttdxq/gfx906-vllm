@@ -71,6 +71,7 @@ def _attention(
     context_length,
     compilation_config=None,
     kv_cache_dtype="auto",
+    interleaved=False,
 ):
     from transformers import Qwen4ExpTextConfig
 
@@ -91,6 +92,7 @@ def _attention(
     }
     if mrope:
         rope["mrope_section"] = [11, 11, 10]
+        rope["mrope_interleaved"] = interleaved
     config = Qwen4ExpTextConfig(
         architectures=["Qwen4ExpForCausalLM"],
         hidden_size=640,
@@ -423,6 +425,56 @@ def test_native_qsa_two_token_decode_matches_generic_path(
     # Every step allocates fresh inputs; only the recording should build.
     assert attn._native_decode_plans.builds == 1
     assert attn._native_decode_plans.replays == steps - 1
+
+
+@torch.inference_mode()
+def test_int8_visual_prefill_preserves_current_kv_precision(tmp_path, dist_init):
+    """Use original KV for visual attention but commit the usual INT8 pages."""
+    from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+    from vllm.forward_context import set_forward_context
+    from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadataBuilder
+    from vllm.platforms.rocm import on_gfx906
+
+    torch.manual_seed(4047)
+    n = 24
+    attn, config = _attention(
+        tmp_path, True, 32, n, kv_cache_dtype="int8_per_token_head", interleaved=True
+    )
+    reference, ref_config = _attention(tmp_path, True, 32, n, interleaved=True)
+    assert attn.use_fused_qsa_prepare
+    reference.load_state_dict(attn.state_dict())
+    pos = torch.arange(n, device="cuda")
+    positions = torch.stack((pos, pos // 4, pos % 4))
+    common = create_common_attn_metadata(
+        BatchSpec([n], [n]), 16, pos.device, arange_block_indices=True
+    )
+    # Reverse the physical pages so logical positions cannot stand in for slots.
+    common.block_table_tensor = common.block_table_tensor.flip(1)
+    common.slot_mapping = (1 - pos // 16) * 16 + pos % 16
+    main = Qwen4ExpQSAMetadata(n, n, common.block_table_tensor, common.slot_mapping)
+    metadata = {attn.layer_name: main}
+    for cache in (attn.indexer.raw_key_cache, attn.indexer.compressed_key_cache):
+        spec = cache.get_kv_cache_config(config).spec
+        builder = QSAIndexerMetadataBuilder(spec, [cache.prefix], config, pos.device)
+        metadata[cache.prefix] = builder.build(0, common)
+    hidden = torch.randn(n, 640, device="cuda", dtype=torch.float16)
+
+    def run(layer, cfg, visual):
+        main.is_mm_prefill = visual
+        with set_forward_context(metadata, cfg, num_tokens=n):
+            return layer(positions, hidden)
+
+    expected = run(reference, ref_config, True)
+    attn.kv_cache.fill_(-42)
+    quantized = run(attn, config, False)
+    expected_cache = attn.kv_cache.clone()
+    attn.kv_cache.fill_(-42)
+    actual = run(attn, config, True)
+    assert not torch.equal(quantized, expected)
+    torch.testing.assert_close(
+        actual, expected if on_gfx906() else quantized, rtol=0, atol=0
+    )
+    assert torch.equal(attn.kv_cache, expected_cache)
 
 
 @torch.inference_mode()

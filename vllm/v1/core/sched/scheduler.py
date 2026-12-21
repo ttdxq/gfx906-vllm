@@ -90,7 +90,10 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+from vllm.v1.spec_decode.dynamic.utils import (
+    AdaptiveMTP,
+    build_dynamic_sd_schedule_lookup,
+)
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.token_buffer import extend_from_slice
@@ -364,11 +367,14 @@ class Scheduler(SchedulerInterface):
         # can use the drafts. Only drafters with their own forward pass reserve
         # lookahead slots.
         self.can_skip_drafts = self.num_lookahead_tokens > 0
+        self.adaptive_mtp: AdaptiveMTP | None = None
         self.dynamic_sd_lookup: list[int] | None = None
         if (
             speculative_config is not None
             and speculative_config.num_speculative_tokens_per_batch_size
         ):
+            if speculative_config.adaptive_mtp:
+                self.adaptive_mtp = AdaptiveMTP(self.num_spec_tokens)
             self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
                 speculative_config.num_speculative_tokens_per_batch_size,
                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
@@ -821,6 +827,21 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        # Mixed steps share a single prefill quota across running and new
+        # requests. Keep explicit chunk limits and unsplittable media intact.
+        mixed_budget = None
+        if (
+            self.scheduler_config.auto_prefill_chunk_size
+            and self.scheduler_config.enable_chunked_prefill
+            and not long_prefill_token_threshold
+            and num_eligible_reqs > 1
+            and any(not req.is_prefill_chunk for req in self.running)
+        ):
+            forward_limit = self.scheduler_config.max_num_forward_tokens or input_budget
+            mixed_budget = min(forward_limit, max(1, token_budget // 2))
+            if self.need_mamba_block_aligned_split:
+                mixed_budget = max(1, mixed_budget // self.block_size) * self.block_size
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -869,6 +890,13 @@ class Scheduler(SchedulerInterface):
                 input_budget - draft_slots,
                 self._request_prefill_budget(request),
             )
+
+            if (
+                mixed_budget is not None
+                and request.is_prefill_chunk
+                and not request.has_encoder_inputs
+            ):
+                num_new_tokens = min(num_new_tokens, mixed_budget)
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -988,6 +1016,11 @@ class Scheduler(SchedulerInterface):
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
+                            if (
+                                mixed_budget is not None
+                                and preempted_req.is_prefill_chunk
+                            ):
+                                mixed_budget += restored
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
@@ -1038,6 +1071,8 @@ class Scheduler(SchedulerInterface):
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
+            if mixed_budget is not None and request.is_prefill_chunk:
+                mixed_budget = max(0, mixed_budget - num_new_tokens)
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
@@ -1424,6 +1459,15 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
 
+                    if (
+                        mixed_budget is not None
+                        and num_new_tokens > 1
+                        and not pad_spec_decode
+                        and not request.has_encoder_inputs
+                    ):
+                        if not mixed_budget:
+                            break
+                        request_token_budget = min(request_token_budget, mixed_budget)
                     if not pad_spec_decode and (
                         0 < long_prefill_token_threshold < num_new_tokens
                     ):
@@ -1675,6 +1719,8 @@ class Scheduler(SchedulerInterface):
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
+                if mixed_budget is not None and not pad_spec_decode:
+                    mixed_budget = max(0, mixed_budget - num_new_tokens)
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
@@ -1814,6 +1860,10 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+            if self.adaptive_mtp is not None:
+                num_spec_tokens_to_schedule = self.adaptive_mtp.choose(
+                    num_spec_tokens_to_schedule
+                )
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -2552,6 +2602,8 @@ class Scheduler(SchedulerInterface):
                     num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
                 num_sampled = self.num_sampled_tokens_per_step
                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                if self.adaptive_mtp is not None and not output_is_stale:
+                    self.adaptive_mtp.observe(num_verified, num_accepted)
                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec

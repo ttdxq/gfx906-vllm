@@ -566,6 +566,10 @@ class SpeculativeConfig:
     target_parallel_config: SkipValidation[ParallelConfig] = None  # type: ignore
     """The parallel configuration for the target model."""
 
+    adaptive_mtp: bool = False
+    """Adjust MTP depth to observed acceptance within a four-row verification
+    budget. Mutually exclusive with an explicit batch-size schedule."""
+
     # dynamic speculative decoding control
     num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None
     """Batch-size schedule used to dynamically choose speculative-token count.
@@ -748,6 +752,7 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "adaptive_mtp",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -1565,6 +1570,13 @@ class SpeculativeConfig:
                     f"{self.custom_method or self.method!r}."
                 )
         config_cls.apply_options(self)
+        if self.adaptive_mtp:
+            if self.method != "mtp" or self.num_speculative_tokens not in (1, 2, 3):
+                raise ValueError("adaptive_mtp requires MTP with 1 to 3 draft tokens")
+            schedule = [(1, 1, self.num_speculative_tokens), (2, 2, 1), (3, 3, 0)]
+            if self.num_speculative_tokens_per_batch_size not in (None, schedule):
+                raise ValueError("adaptive_mtp conflicts with a manual batch schedule")
+            self.num_speculative_tokens_per_batch_size = schedule
 
         if self.prefill_context_kv_only:
             if not config_cls.projects_context_kv:
@@ -1583,6 +1595,7 @@ class SpeculativeConfig:
                 )
                 self.enable_adaptive_verification = False
                 self.num_speculative_tokens_per_batch_size = None
+                self.adaptive_mtp = False
 
         if (
             config_cls.adaptive_verification_uses_draft_logits

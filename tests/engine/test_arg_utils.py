@@ -60,6 +60,59 @@ def test_cpu_offload_budget_distinguishes_automatic_and_explicit(value, budget):
     assert EngineArgs.from_cli_args(parser.parse_args(args)).cpu_offload_gb == budget
 
 
+@pytest.mark.parametrize("length", [None, -1, 8192])
+def test_qwen4exp_context_default_respects_explicit_limit(tmp_path, length):
+    """An omitted context can fit after profiling without weakening a fixed limit."""
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.platforms import current_platform
+
+    Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"], eos_token_id=1, ple_layer_ids=[]
+    ).save_pretrained(tmp_path)
+    config = EngineArgs(
+        model=str(tmp_path),
+        dtype="half",
+        max_model_len=length,
+        skip_tokenizer_init=True,
+    ).create_engine_config()
+    expected = length
+    if current_platform.is_rocm() and length is None:
+        from vllm.platforms.rocm import on_gfx906
+
+        if on_gfx906():
+            expected = -1
+    assert config.model_config.original_max_model_len == expected
+    if length == 8192:
+        assert config.model_config.max_model_len == length
+
+
+@pytest.mark.parametrize("max_num_seqs", [None, 32])
+def test_qwen4exp_concurrency_defaults_and_override(tmp_path, max_num_seqs):
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.platforms import current_platform
+    from vllm.usage.usage_lib import UsageContext
+
+    context = UsageContext.OPENAI_API_SERVER
+    _, defaults = EngineArgs.get_batch_defaults(1)
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        if on_gfx906():
+            assert defaults[context] == 16
+    Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"], eos_token_id=1, ple_layer_ids=[]
+    ).save_pretrained(tmp_path)
+    config = EngineArgs(
+        model=str(tmp_path),
+        dtype="half",
+        max_num_seqs=max_num_seqs,
+        skip_tokenizer_init=True,
+    ).create_engine_config(context)
+    assert config.scheduler_config.max_num_seqs == (max_num_seqs or defaults[context])
+
+
 def test_watermark_config_cli():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args(
@@ -1251,6 +1304,7 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
         get_device_total_memory=lambda: mem_gib * GiB_bytes,
         get_device_name=lambda: name,
         is_device_capability=lambda cap: cap == capability,
+        is_rocm=lambda: False,
         is_tpu=lambda: False,
         is_cpu=lambda: False,
     )

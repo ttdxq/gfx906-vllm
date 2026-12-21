@@ -22,6 +22,7 @@ from torch.distributed import ReduceOp
 import vllm.envs as envs
 from vllm.config import (
     CUDAGraphMode,
+    ParallelConfig,
     VllmConfig,
     set_current_vllm_config,
     update_config,
@@ -126,7 +127,9 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.core.sched.prefill_budget import (
+    KV_CACHE_NON_TORCH_RESERVE_BYTES,
     PREFILL_RUNTIME_HEADROOM,
+    PrefillSample,
     prefill_probe_sizes,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
@@ -137,7 +140,6 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.extensible_kv_cache import (
-    KV_CACHE_NON_TORCH_RESERVE_BYTES,
     extend_kv_cache,
     kv_cache_export_handle_types,
     kv_cache_lent_for_weight_update,
@@ -170,6 +172,34 @@ from .gpu.warmup import (
 from .utils import request_memory
 
 logger = init_logger(__name__)
+
+
+def _get_distributed_backend(
+    backend: str, parallel_config: ParallelConfig, rank: int
+) -> str:
+    if not envs.VLLM_ROCM_SINGLE_GPU_GLOO:
+        return backend
+
+    single_rank = (
+        parallel_config.world_size == 1
+        and parallel_config.tensor_parallel_size == 1
+        and parallel_config.pipeline_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and parallel_config.decode_context_parallel_size == 1
+        and parallel_config.data_parallel_size == 1
+        and parallel_config.distributed_executor_backend in ("mp", "uni")
+        and rank == 0
+    )
+    if (
+        current_platform.is_rocm()
+        and backend == "nccl"
+        and torch.accelerator.device_count() == 1
+        and not torch.distributed.is_initialized()
+        and single_rank
+    ):
+        logger.info("Using Gloo for the single-rank ROCm process group")
+        return "gloo"
+    return backend
 
 
 def _bound_model_loader(model_runner: "GPUModelRunner") -> BaseModelLoader | None:
@@ -223,6 +253,7 @@ if TYPE_CHECKING:
         GGUFMoEExpertCache,
     )
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderProfile
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
@@ -285,10 +316,12 @@ class Worker(WorkerBase):
         self._allocator_lifetime = ExitStack()
         self._mm_ipc_reserved_bytes = 0
         self._prefill_probe_activation_peaks: dict[int, int] = {}
+        self._prefill_encoder_profile: EncoderProfile | None = None
         self._prefill_probe_fragmentation = 0
         self._prefill_probe_routes: tuple[list[list[float]], list[int]] | None = None
         self._gguf_decode_loan_cache: GGUFMoEExpertCache | None = None
         self._gguf_decode_loan_kv_limit: int | None = None
+        self._allow_deferred_kv = False
         self._deferred_kv_blocks = 0
         self._deferred_kv_step_blocks = 0
         self._gguf_decode_loan_base: tuple[torch.Tensor, int] | None = None
@@ -516,7 +549,6 @@ class Worker(WorkerBase):
             and self.parallel_config.world_size
             == self.parallel_config.data_parallel_size
             == 1
-            and self.scheduler_config.max_num_seqs == 1
             and self.scheduler_config.auto_prefill_chunk_size
             and self.cache_config.enable_extensible_kv_cache
             and self.cache_config.kv_cache_memory_bytes is None
@@ -564,6 +596,11 @@ class Worker(WorkerBase):
         self, max_split_size_mb: int, *, loading_weights: bool = False
     ):
         """Limit startup allocator rounding and splitting, then restore settings."""
+        from vllm.device_allocator.alloc_conf import (
+            EXPANDABLE_SEGMENTS,
+            conf_flag_enabled,
+        )
+
         if (
             not current_platform.is_cuda_alike()
             or torch.cuda.memory.get_allocator_backend() != "native"
@@ -578,6 +615,16 @@ class Worker(WorkerBase):
             original_settings = torch.cuda.memory._snapshot()["allocator_settings"][
                 "PYTORCH_CUDA_ALLOC_CONF"
             ]
+
+        # Free blocks in expandable HIP segments coalesce across allocations.
+        # A low split limit makes those blocks unusable on every encoder layer.
+        if (
+            not loading_weights
+            and current_platform.is_rocm()
+            and conf_flag_enabled(original_settings, EXPANDABLE_SEGMENTS)
+        ):
+            yield
+            return
 
         # The setter resets other allocator options unless they are included.
         prefix = original_settings.strip().rstrip(",")
@@ -655,14 +702,17 @@ class Worker(WorkerBase):
 
             # Initialize the distributed environment BEFORE taking
             # memory snapshot
-            # This ensures NCCL buffers are allocated before we measure
-            # available memory
+            # Include process-group allocations in the available-memory
+            # snapshot.
+            distributed_backend = _get_distributed_backend(
+                current_platform.dist_backend, parallel_config, self.rank
+            )
             init_worker_distributed_environment(
                 self.vllm_config,
                 self.rank,
                 self.distributed_init_method,
                 self.local_rank,
-                current_platform.dist_backend,
+                distributed_backend,
             )
 
             warn_if_flashinfer_kernels_missing()
@@ -900,9 +950,12 @@ class Worker(WorkerBase):
         from vllm.model_executor.offloader.encoder import stage_encoder_linear_weights
 
         config = self.vllm_config
-        if not self._can_pack_auto_context_weights():
-            return self.get_prefill_profile_free_memory()
         runner = self.model_runner
+        if not (
+            self._can_pack_auto_context_weights()
+            and runner.supports_auto_context_optimizations()
+        ):
+            return self.get_prefill_profile_free_memory()
         drafter = runner.speculator
         draft_model = drafter.model if drafter is not None else None
         embedding = offload_lookup_embeddings(runner.model, draft_model)
@@ -929,7 +982,7 @@ class Worker(WorkerBase):
     @torch.inference_mode()
     def sample_prefill_profile(
         self, tokens: int, expert_margins: list[int] | None
-    ) -> tuple[int, float, float | None]:
+    ) -> PrefillSample:
         """Time a warmed forward at the same shape used for the memory probe."""
         torch.accelerator.synchronize()
         start = time.perf_counter()
@@ -965,7 +1018,12 @@ class Worker(WorkerBase):
                 current, current + cache.extra_memory_demand(), spare, current + spare
             )
             coverage = estimate_saved_read_fraction(rates, pair_bytes, capacity)
-        return self._prefill_probe_workspace, seconds, coverage
+        profile = self.model_runner.prefill_profile_time
+        self.model_runner.prefill_profile_time = None
+        profile_seconds = profile[1] if profile and profile[0] == tokens else None
+        return PrefillSample(
+            self._prefill_probe_workspace, seconds, coverage, profile_seconds
+        )
 
     def _reserve_mm_ipc_memory(self, budget: int) -> int:
         available = reserve_mm_ipc_gpu_memory(
@@ -1084,9 +1142,28 @@ class Worker(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
             set_current_vllm_config(self.vllm_config),
         ):
-            self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            # The encoder and cache budgets are fixed throughout a sweep.
+            # Only the decoder's scheduled or forward token count changes.
+            encoder = (
+                self._prefill_encoder_profile if prefill_tokens is not None else None
+            )
+            measured = self.model_runner.profile_run(
+                randomize_inputs=self.randomize_dummy_inputs,
+                skip_encoder=encoder is not None,
+            )
             self._reserve_dbo_workspaces()
             reserved_peak = torch.accelerator.max_memory_reserved(self.device)
+
+        if encoder is not None:
+            reserved_peak = encoder.include_in(profile_result, reserved_peak)
+        elif prefill_tokens is not None and measured is not None:
+            self._prefill_encoder_profile = measured
+            logger.info(
+                "Auto prefill will reuse the encoder profile: %s GiB peak, "
+                "%s GiB resident during decoder profiling.",
+                format_gib(measured.peak_bytes),
+                format_gib(measured.resident_bytes),
+            )
 
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
@@ -1292,6 +1369,7 @@ class Worker(WorkerBase):
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
         self._prefill_probe_routes = None
+        self._prefill_encoder_profile = None
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
@@ -1402,7 +1480,7 @@ class Worker(WorkerBase):
         """Finalize KV capacity and report whether backing is deferred."""
         initial_blocks = None
         can_defer = (
-            self._gguf_decode_loan_cache is not None
+            self._allow_deferred_kv
             and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_DEFER_KV", "1") == "1"
             and self.model_runner.adaptive_verification is None
             and not self.vllm_config.aux_output_config.enabled
@@ -1837,17 +1915,18 @@ class Worker(WorkerBase):
             )
             if (
                 expert_cache is not None
-                and kv_cache.torch_reserve_growth_bytes > 0
                 and self.vllm_config.kv_transfer_config is None
                 and self.weight_transfer_engine is None
                 and not self.model_config.enable_sleep_mode
-                and self.model_config.multimodal_config is None
                 and self.parallel_config.pipeline_parallel_size == 1
                 and self.parallel_config.data_parallel_size == 1
-                and os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_WORKSPACE", "1") == "1"
-                and torch.cuda.get_allocator_backend() == "native"
             ):
-                self._gguf_decode_loan_cache = expert_cache
+                self._allow_deferred_kv = True
+                if (
+                    os.getenv("VLLM_GGUF_MOE_EXPERT_CACHE_WORKSPACE", "1") == "1"
+                    and torch.cuda.get_allocator_backend() == "native"
+                ):
+                    self._gguf_decode_loan_cache = expert_cache
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
@@ -1899,6 +1978,7 @@ class Worker(WorkerBase):
             self._gguf_decode_loan_pool = None
             if self._gguf_decode_loan_kv_limit is not None:
                 kv_cache = self.model_runner.extensible_kv_cache
+                assert kv_cache is not None
                 kv_cache.set_torch_memory_limit(self._gguf_decode_loan_kv_limit)
                 self._gguf_decode_loan_kv_limit = None
             logger.debug(
@@ -1915,6 +1995,7 @@ class Worker(WorkerBase):
 
     def _resize_deferred_kv_cache(self, output: "SchedulerOutput") -> None:
         kv_cache = self.model_runner.extensible_kv_cache
+        assert kv_cache is not None
         floor = output.kv_backed_block_floor
         if not output.total_num_scheduled_tokens and floor is None:
             return
@@ -1941,10 +2022,12 @@ class Worker(WorkerBase):
         )
         keep_loan = False
         if self._gguf_decode_loan_base is not None:
-            base_limit = self._gguf_decode_loan_kv_limit or kv_cache.torch_memory_limit
+            torch_memory_limit = kv_cache.torch_memory_limit
+            assert torch_memory_limit is not None
+            base_limit = self._gguf_decode_loan_kv_limit or torch_memory_limit
             footprint = kv_cache.physical_bytes_for(num_blocks)
             unused = kv_cache.physical_bytes_for(self._deferred_kv_blocks) - footprint
-            limit = min(kv_cache.torch_memory_limit, base_limit + unused)
+            limit = min(torch_memory_limit, base_limit + unused)
             growth = footprint - kv_cache.physical_bytes_for(
                 kv_cache.num_committed_blocks
             )
@@ -1953,7 +2036,7 @@ class Worker(WorkerBase):
                 free >= growth + KV_CACHE_NON_TORCH_RESERVE_BYTES
                 and torch.accelerator.memory_reserved(self.device) <= limit
             )
-            if keep_loan and limit < kv_cache.torch_memory_limit:
+            if keep_loan and limit < torch_memory_limit:
                 kv_cache.set_torch_memory_limit(limit)
         if not keep_loan:
             self._return_gguf_decode_workspace()
@@ -1988,6 +2071,7 @@ class Worker(WorkerBase):
         if (
             cached.num_reqs == 1
             and not output.scheduled_new_reqs
+            and not output.scheduled_encoder_inputs
             and 0 < tokens <= self.vllm_config.uniform_decode_query_len
             and cached.num_output_tokens[0] > 0
             and cached.req_ids[0] in output.num_scheduled_tokens
@@ -2006,7 +2090,7 @@ class Worker(WorkerBase):
             self._gguf_decode_probe_started = False
             self._return_gguf_decode_workspace()
             return
-        if shape is None:
+        if shape is None or self._gguf_decode_loan_base is not None:
             return
 
         kv_cache = self.model_runner.extensible_kv_cache
@@ -2098,6 +2182,8 @@ class Worker(WorkerBase):
         cache = _CACHES.get(self.device)
         headroom = getattr(self, "_gguf_cache_profile_headroom", None)
         runtime_reserve = self._mm_ipc_reserved_bytes + PREFILL_RUNTIME_HEADROOM
+        if cache is not None:
+            runtime_reserve += cache.decode_staging_workspace_bytes()
         if auto_capacity:
             # A PP rank may have no host-backed experts but must participate
             # in the same forward as the ranks growing their pools.
@@ -2147,6 +2233,11 @@ class Worker(WorkerBase):
             )
         if cache is None or not cache.entries or headroom is None:
             return
+        runtime_reserve = (
+            self._mm_ipc_reserved_bytes
+            + PREFILL_RUNTIME_HEADROOM
+            + cache.decode_staging_workspace_bytes()
+        )
         torch.accelerator.synchronize(self.device)
         torch.accelerator.empty_cache()
         free = current_platform.free_device_memory(self.device)
@@ -2158,6 +2249,8 @@ class Worker(WorkerBase):
             )
         # Keep additional space for long-context attention and multimodal IPC.
         extra = max(0, budget - headroom - runtime_reserve)
+        if extra <= 0:
+            return
         cache.reserve_extra_memory(
             extra,
             free_bytes=free,

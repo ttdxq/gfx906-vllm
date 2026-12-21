@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from torch import nn
@@ -58,7 +60,19 @@ def test_eager_hc_gemv_preserves_compiled_dispatch(
     )
 
 
-@pytest.mark.parametrize("tokens", [1, 2, 3, 4])
+@pytest.mark.parametrize(
+    "hidden,rank,branches",
+    [
+        (2560, 320, 4),
+        (2048, 256, 4),
+        (1032, 136, 2),
+        (1024, 64, 1),
+        (1024, 192, 3),
+        (2048, 512, 4),
+        (4096, 256, 4),
+    ],
+)
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 5, 8])
 @pytest.mark.parametrize("pending", [False, True])
 @pytest.mark.parametrize("per_branch_norm", [False, True])
 @pytest.mark.parametrize("input_scale", [1.0, 4.0])
@@ -67,6 +81,9 @@ def test_native_hc_decode_mix_preserves_real_layer(
     default_vllm_config,
     dist_init,
     monkeypatch,
+    hidden,
+    rank,
+    branches,
     tokens,
     pending,
     per_branch_norm,
@@ -82,9 +99,9 @@ def test_native_hc_decode_mix_preserves_real_layer(
     with torch.device("cuda"):
         layer = GatedResidual(
             HyperConnectionConfig(
-                hidden_size=2560,
-                hc_lowrank=320,
-                hc_count=4,
+                hidden_size=hidden,
+                hc_lowrank=rank,
+                hc_count=branches,
                 params_dtype=torch.float16,
                 hc_per_branch_norm=per_branch_norm,
             )
@@ -92,10 +109,15 @@ def test_native_hc_decode_mix_preserves_real_layer(
     for param in layer.parameters():
         param.normal_(std=0.01)
     enable_qwen4_exp_low_latency_gemm(layer, torch.float16)
-    residual = torch.randn(tokens, 10240, dtype=torch.float16, device="cuda") * input_scale
-    block = torch.randn(tokens, 2560, dtype=torch.float16, device="cuda") * input_scale
+    width = hidden * branches
+    rows = rank + branches + layer.pad_size
+    residual = torch.randn(tokens, width, dtype=torch.float16, device="cuda")
+    block = torch.randn(tokens, hidden, dtype=torch.float16, device="cuda")
+    residual.mul_(input_scale)
+    block.mul_(input_scale)
     # Real layers pass a column view into the padded down/injection projection.
-    injection = torch.randn(tokens, 336, dtype=torch.float16, device="cuda")[:, 320:324]
+    projection = torch.randn(tokens, rows, dtype=torch.float16, device="cuda")
+    injection = projection[:, rank : rank + branches]
 
     def run():
         return (
@@ -106,16 +128,159 @@ def test_native_hc_decode_mix_preserves_real_layer(
 
     monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "0")
     expected = run()
-    monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "1")
-    actual = run()
-    for observed, reference in zip(actual, expected):
-        torch.testing.assert_close(observed, reference, atol=2e-3, rtol=1e-3)
+    validated = branches == 4 and hidden % 256 == 0 and rank % 64 == 0
+    monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "auto" if validated else "1")
+    activities = [torch.profiler.ProfilerActivity.CPU]
+    # Trace the device stages once. Repeated HIP profiler sessions can drop
+    # device events, so use the operator dispatch for the full shape matrix.
+    trace_stages = (
+        (hidden, rank, tokens) == (2048, 256, 8)
+        and pending
+        and per_branch_norm
+        and input_scale == 1.0
+    )
+    if trace_stages:
+        activities.append(torch.profiler.ProfilerActivity.CUDA)
+    with torch.profiler.profile(activities=activities) as profile:
+        actual = run()
+        torch.cuda.current_stream().synchronize()
+    assert actual[2].stride() == expected[2].stride() == (rows, 1)
+    if (hidden, rank, branches) == (2048, 256, 4):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
     if on_gfx906():
+        keys = {e.key for e in profile.key_averages()}
+        native = tokens <= 5 or width <= 8192 or rank == 512 or not validated
+        assert ("_rocm_C::qwen4exp_hc_mix" in keys) == native
+        if trace_stages and any(
+            e.device_type == torch.autograd.DeviceType.CUDA for e in profile.events()
+        ):
+            for stage in ("norm", "down", "up"):
+                assert any(f"qwen4exp_hc_{stage}_" in key for key in keys), keys
+
+
+@pytest.mark.parametrize(
+    "tokens,rank,case",
+    [
+        (3, 256, "final"),
+        (9, 256, "batch"),
+        (2, 135, "tail"),
+        (3, 256, "strided"),
+        (3, 256, "offset"),
+        (3, 256, "no_gemv"),
+        (3, 256, "gguf"),
+    ],
+)
+@torch.inference_mode()
+def test_hc_decode_projection_boundaries(dist_init, monkeypatch, tokens, rank, case):
+    import gguf
+
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.quantization.gguf import GGUFConfig
+    from vllm.models.qwen4_exp.amd.hyperconnection import (
+        GatedResidual,
+        HyperConnectionConfig,
+    )
+
+    torch.manual_seed(7319)
+    quant = case == "gguf"
+    if case == "no_gemv":
+        monkeypatch.setenv("VLLM_QWEN4EXP_SMALL_M_GEMV", "0")
+    monkeypatch.setenv("VLLM_QWEN4EXP_GGUF_HC_UP_QUANT", str(int(quant)))
+    config = VllmConfig(quant_config=GGUFConfig() if quant else None)
+    with set_current_vllm_config(config), torch.device("cuda"):
+        layer = GatedResidual(
+            HyperConnectionConfig(
+                hidden_size=2048, hc_lowrank=rank, params_dtype=torch.float16
+            ),
+            use_combine=case != "final",
+        )
+        enable_qwen4_exp_low_latency_gemm(layer, torch.float16)
+        residual = torch.randn(tokens, 8192 + (case == "strided"), dtype=torch.float16)
+        if case == "offset":
+            residual = torch.randn(tokens * 8192 + 1, dtype=torch.float16)[1:]
+            residual = residual.view(tokens, 8192)
+        block = torch.randn(tokens, 2048, dtype=torch.float16)
+        injection = torch.randn(tokens, 8, dtype=torch.float16)[:, 1:5]
+    for name, param in layer.named_parameters():
+        if not name.endswith((".qweight", ".qweight_type")):
+            param.normal_(std=0.01)
+    if quant:
+        up = layer.input_mix_weight_up
+        weights = torch.randn(8192, rank) * 0.01
+        packed = gguf.quantize(weights.numpy(), WeightType.Q8_0)
+        up.weight_loader(up.qweight_type, torch.tensor(WeightType.Q8_0))
+        up.weight_loader(up.qweight, torch.from_numpy(packed))
+        up.quant_method.process_weights_after_loading(up)
+    args = (residual[:, :8192], block, injection)
+    monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "0")
+    expected = layer.combine_and_mix(*args)
+    monkeypatch.setenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", "1")
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as profile:
+        actual = layer.combine_and_mix(*args)
+    native = on_gfx906() and case == "final"
+    keys = {e.key for e in profile.key_averages()}
+    assert ("_rocm_C::qwen4exp_hc_mix" in keys) == native
+    if quant:
+        assert any("ggml_mul_mat" in key for key in keys)
+    if case == "final":
+        assert actual[2] is None
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("preserve_compiled_graph", [False, True])
+@torch.inference_mode()
+def test_hc_compiled_decode_dispatches_on_runtime_rows(
+    dist_init, monkeypatch, preserve_compiled_graph
+):
+    from vllm.models.qwen4_exp.amd.hyperconnection import (
+        GatedResidual,
+        HyperConnectionConfig,
+    )
+
+    torch.manual_seed(71)
+    monkeypatch.delenv("VLLM_QWEN4EXP_NATIVE_HC_MIX", raising=False)
+    config = HyperConnectionConfig(
+        hidden_size=2048, hc_lowrank=256, params_dtype=torch.float16
+    )
+    with torch.device("cuda"):
+        layer = GatedResidual(config, preserve_compiled_graph=preserve_compiled_graph)
+    for param in layer.parameters():
+        param.normal_(std=0.01)
+
+    def run(x):
+        state, block, logits = layer.mix(x)
+        return layer.combine_and_mix(state, block, logits)
+
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    compiled = torch.compile(run, backend=backend, dynamic=True, fullgraph=True)
+    for tokens in (3, 5, 8, 9, 2):
+        x = torch.randn(tokens, 8192, device="cuda", dtype=torch.float16)
+        expected = run(x)
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CPU]
         ) as profile:
-            run()
-        assert any(e.key == "_rocm_C::qwen4exp_hc_mix" for e in profile.key_averages())
+            actual = compiled(x)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0, check_stride=True)
+        calls = sum(
+            e.count
+            for e in profile.key_averages()
+            if e.key == "_rocm_C::qwen4exp_hc_mix"
+        )
+        native = on_gfx906() and tokens <= 8 and not preserve_compiled_graph
+        assert calls == (2 if native else 0)
+    assert len(graphs) == 1
+    if preserve_compiled_graph:
+        assert "qwen4_exp_hc_decode_mix" not in graphs[0].code
+        assert "qwen4_exp_hc_gate_mix" in graphs[0].code
 
 
 @pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16])
@@ -159,8 +324,8 @@ def test_hc_linear_hook_preserves_projection(
         assert isinstance(layer.quant_method, Qwen4ExpHCGemvMethod)
 
 
-@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 5])
-@pytest.mark.parametrize("rows,cols", [(2560, 3072), (2048, 4096)])
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 5, 8, 9])
+@pytest.mark.parametrize("rows,cols", [(2560, 3072), (2048, 4096), (1536, 768)])
 @torch.inference_mode()
 def test_gguf_f16_gdn_out_proj_gemv_matches_mm(tokens: int, rows: int, cols: int):
     """The long-K GEMV covers the GDN out projection for verify-sized batches."""
@@ -173,16 +338,32 @@ def test_gguf_f16_gdn_out_proj_gemv_matches_mm(tokens: int, rows: int, cols: int
         actual = _fused_mul_mat_gguf(x, weight, WeightType.F16)
     expected = x @ weight.T
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
-    if on_gfx906() and tokens <= 4:
+    if on_gfx906() and tokens <= 8:
         reference = torch.ops.vllm.qwen4_exp_gemv_gfx906(x, weight)
         torch.testing.assert_close(actual, reference, atol=0, rtol=0)
-    used_gemv = any(
-        "qwen4_exp_gemv_gfx906" in e.key for e in profile.key_averages()
-    )
+    used_gemv = any("qwen4_exp_gemv_gfx906" in e.key for e in profile.key_averages())
     assert not used_gemv
 
 
-@pytest.mark.parametrize("tokens", [1, 4, 5])
+@pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 wave64 dot2")
+@pytest.mark.parametrize("tokens", [2, 3, 4])
+@torch.inference_mode()
+def test_gdn_gemv_matches_fp32_reduction_order(tokens):
+    from vllm.model_executor.layers.utils import _small_m_gemv
+
+    torch.manual_seed(7319)
+    x = torch.randn(tokens, 4096, device="cuda", dtype=torch.float16)
+    weight = torch.randn(2048, 4096, device="cuda", dtype=torch.float16)
+    expected = _small_m_gemv(x, weight)
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as profile:
+        actual = _fused_mul_mat_gguf(x, weight, WeightType.F16)
+    assert any(e.key == "_rocm_C::gfx906_gemv" for e in profile.key_averages())
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tokens", [1, 4, 5, 8, 9])
 @pytest.mark.parametrize("rows,cols", [(2560, 3072), (2048, 4096)])
 @torch.inference_mode()
 def test_gguf_f16_gdn_out_proj_preserves_compiled_boundary(
@@ -200,10 +381,9 @@ def test_gguf_f16_gdn_out_proj_preserves_compiled_boundary(
         graphs.append(graph)
         return graph.forward
 
+    use_gemv = on_gfx906() and (tokens <= 8 or (rows, cols) == (2048, 4096))
     expected = (
-        torch.ops.vllm.qwen4_exp_gemv_gfx906(x, weight)
-        if on_gfx906() and tokens <= 4
-        else x @ weight.T
+        torch.ops.vllm.qwen4_exp_gemv_gfx906(x, weight) if use_gemv else x @ weight.T
     )
     compiled = torch.compile(run, backend=backend, fullgraph=True)
     torch.testing.assert_close(run(x, weight), expected, atol=0, rtol=0)
@@ -214,10 +394,52 @@ def test_gguf_f16_gdn_out_proj_preserves_compiled_boundary(
         for graph in graphs
         for node in graph.graph.nodes
     )
-    assert opaque == (on_gfx906() and tokens <= 4)
+    assert opaque == use_gemv
 
 
-@pytest.mark.parametrize("tokens", [2, 3, 4, 5])
+@pytest.mark.parametrize(
+    "tokens,rows",
+    [(9, 32), (16, 512), (32, 1024), (33, 1024), (37, 32), (64, 512), (65, 32)],
+)
+@torch.inference_mode()
+def test_short_prefill_q8_matches_mmq(tokens: int, rows: int):
+    from vllm import _custom_ops as ops
+
+    torch.manual_seed(7319)
+    packed = torch.randint(0, 256, (rows, 64, 34), device="cuda", dtype=torch.uint8)
+    packed[:, :, :2].view(torch.float16).uniform_(0.00005, 0.0002)
+    weight = packed.view(rows, -1)
+    x = torch.randn(tokens, 2048, device="cuda", dtype=torch.float16)
+    actual = _fused_mul_mat_gguf(x, weight, WeightType.Q8_0)
+    expected = ops.ggml_mul_mat_a8(weight, x, WeightType.Q8_0, rows)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
+    if on_gfx906() and tokens <= (32 if rows == 1024 else 64):
+        expected = ops.ggml_mul_mat_vec_a8(weight, x, WeightType.Q8_0, rows)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tokens", [9, 16, 32, 37, 64, 65])
+@torch.inference_mode()
+def test_short_prefill_projection_matches_fp32(tokens: int):
+    from vllm.model_executor.layers import utils
+
+    torch.manual_seed(7319)
+    for rows, k in ((272, 8192), (2048, 4096)):
+        x = torch.randn(tokens, k + 8, device="cuda", dtype=torch.float16)[:, :k]
+        w = torch.randn(rows, k, device="cuda", dtype=torch.float16) * 0.01
+        if rows == 272:
+            actual = utils.rocm_unquantized_gemm_impl(x, w)
+        else:
+            actual = _fused_mul_mat_gguf(x, w, WeightType.F16)
+        expected = torch.nn.functional.linear(x.float(), w.float()).half()
+        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
+        reference = x @ w.T
+        if on_gfx906() and tokens <= (64 if rows == 272 else 32):
+            reference = torch.cat([_hc_gemv(part, w) for part in x.split(8)])
+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tokens", [2, 3, 4, 5, 8, 9])
 @pytest.mark.parametrize(
     "rows,k,gemv_expected",
     [
@@ -231,26 +453,17 @@ def test_gguf_f16_gdn_out_proj_preserves_compiled_boundary(
 )
 @torch.inference_mode()
 def test_small_m_gemv_matches_fp32(tokens: int, rows: int, k: int, gemv_expected: bool):
-    """Verify-sized 2-4 row batches ride the shared-weight GEMV where the
-    measured crossover says it wins; small-K shapes and 5 rows fall back."""
+    """Check weight reuse for decode batches and the small-K fallback."""
     from vllm.model_executor.layers import utils
 
     torch.manual_seed(7319)
     x = torch.randn(tokens, k, device="cuda", dtype=torch.float16)
     weight = torch.randn(rows, k, device="cuda", dtype=torch.float16) * 0.01
-    with torch.profiler.profile(
-        activities=[
-            torch.profiler.ProfilerActivity.CPU,
-            torch.profiler.ProfilerActivity.CUDA,
-        ]
-    ) as profile:
+    with patch.object(utils, "_small_m_gemv", wraps=utils._small_m_gemv) as gemv:
         actual = utils.rocm_unquantized_gemm_impl(x, weight, None)
     expected = torch.nn.functional.linear(x.float(), weight.float()).half()
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
-    used_gemv = any(
-        "_small_m_gemv_kernel" in e.key for e in profile.key_averages()
-    )
-    assert used_gemv == (gemv_expected and tokens <= 4)
+    assert gemv.called == (on_gfx906() and gemv_expected and tokens <= 8)
 
 
 @torch.inference_mode()
@@ -262,18 +475,11 @@ def test_small_m_gemv_accepts_row_strided_activation():
     x = torch.randn(2, 2, 2560, device="cuda", dtype=torch.float16)[:, 0, :]
     assert x.shape == (2, 2560) and x.stride() == (5120, 1)
     weight = torch.randn(512, 2560, device="cuda", dtype=torch.float16) * 0.01
-    with torch.profiler.profile(
-        activities=[
-            torch.profiler.ProfilerActivity.CPU,
-            torch.profiler.ProfilerActivity.CUDA,
-        ]
-    ) as profile:
+    with patch.object(utils, "_small_m_gemv", wraps=utils._small_m_gemv) as gemv:
         actual = utils.rocm_unquantized_gemm_impl(x, weight, None)
     expected = torch.nn.functional.linear(x.float(), weight.float()).half()
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
-    assert any(
-        "_small_m_gemv_kernel" in e.key for e in profile.key_averages()
-    )
+    assert gemv.called == on_gfx906()
 
 
 @torch.inference_mode()
@@ -286,18 +492,11 @@ def test_small_m_gemv_opt_out(monkeypatch):
     torch.manual_seed(7319)
     x = torch.randn(2, 2560, device="cuda", dtype=torch.float16)
     weight = torch.randn(512, 2560, device="cuda", dtype=torch.float16) * 0.01
-    with torch.profiler.profile(
-        activities=[
-            torch.profiler.ProfilerActivity.CPU,
-            torch.profiler.ProfilerActivity.CUDA,
-        ]
-    ) as profile:
+    with patch.object(utils, "_small_m_gemv", wraps=utils._small_m_gemv) as gemv:
         actual = utils.rocm_unquantized_gemm_impl(x, weight, None)
     expected = torch.nn.functional.linear(x.float(), weight.float()).half()
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
-    assert not any(
-        "_small_m_gemv_kernel" in e.key for e in profile.key_averages()
-    )
+    gemv.assert_not_called()
 
 
 @pytest.mark.parametrize("tokens", [1, 2, 16])
@@ -309,7 +508,8 @@ def test_scalar_expert_gate_gemv_matches_fp32(tokens: int, k: int):
     x = torch.randn(tokens, k + 11, device="cuda", dtype=torch.float16)[:, :k]
     weight = torch.randn(1, k + 7, device="cuda", dtype=torch.float16)[:, :k]
     actual = _hc_gemv(x, weight)
-    expected = torch.nn.functional.linear(x.float(), weight.float()).half()
+    # One-output FP32 GEMM may select an unavailable rocBLAS GEMV on gfx906.
+    expected = torch.nn.functional.linear(x.cpu().float(), weight.cpu().float()).to(x)
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
 
 

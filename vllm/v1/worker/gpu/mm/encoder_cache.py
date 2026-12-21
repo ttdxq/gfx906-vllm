@@ -1,10 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import torch
 
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
+from vllm.utils.mem_utils import MemoryProfilingResult
+
+
+@dataclass(frozen=True)
+class EncoderProfile:
+    """Per-rank memory deltas for a fixed encoder budget during prefill tuning."""
+
+    peak_bytes: int
+    reserved_bytes: int
+    resident_bytes: int
+
+    @classmethod
+    def measure(
+        cls, device: torch.device, allocated: int, reserved: int
+    ) -> "EncoderProfile":
+        return cls(
+            torch.accelerator.max_memory_allocated(device) - allocated,
+            torch.accelerator.max_memory_reserved(device) - reserved,
+            max(0, torch.accelerator.memory_allocated(device) - allocated),
+        )
+
+    def include_in(self, profile: MemoryProfilingResult, reserved_peak: int) -> int:
+        # The encoder runs before the decoder. Only its outputs overlap the
+        # decoder peak. Rebase both peaks on this probe's live allocations.
+        peak = max(self.peak_bytes, profile.torch_peak_increase + self.resident_bytes)
+        increase = peak - profile.torch_peak_increase
+        profile.torch_peak_increase = peak
+        profile.transient_peak_headroom += increase
+        profile.non_kv_cache_memory += increase
+        return max(
+            profile.before_profile.torch_memory + self.reserved_bytes,
+            reserved_peak + self.resident_bytes,
+        )
 
 
 class EncoderCache:
