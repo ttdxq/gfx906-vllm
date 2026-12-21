@@ -2104,6 +2104,11 @@ def qsa_sparse_paged_attention(
         and head_dim == 256
         and logical_indices.shape[1] > 1024
     )
+    if fp16_prefill and group_size == 8 and block_n == 64:
+        # Keep the two-wave reduction. Transposing PV with ILP scheduling
+        # reduces scratch for the wide split-K tiles of short prefills.
+        transpose_pv = True
+        launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
     kv_heads_first = (
         (fp16_prefill or (packed_int8 and use_word_offsets))
         and group_size == 8

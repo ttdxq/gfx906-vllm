@@ -1759,6 +1759,8 @@ def test_qsa_prefill_peak_fits_one_score_slice(
         pytest.param(2048, 6, 1, 1024, id="tp4_p2048"),
         pytest.param(1, 3, 1, 1024, id="tp8_p1"),
         pytest.param(513, 3, 1, 1024, id="tp8_p513"),
+        pytest.param(112, 16, 2, 576, id="gfx906_tp1_wide"),
+        pytest.param(256, 16, 2, 576, id="gfx906_tp1_wide_tail"),
         pytest.param(32, 12, 1, 16, id="gfx906_tp2_32"),
         pytest.param(192, 12, 1, 16, id="gfx906_tp2_192"),
         pytest.param(217, 12, 1, 16, id="gfx906_tp2_tail"),
