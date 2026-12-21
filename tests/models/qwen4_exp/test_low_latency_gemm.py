@@ -231,6 +231,59 @@ def test_hc_decode_projection_boundaries(dist_init, monkeypatch, tokens, rank, c
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 GGUF prefill")
+@torch.inference_mode()
+def test_hc_prefill_reuses_mtp_buffer_only_during_target(default_vllm_config):
+    from types import SimpleNamespace
+
+    from vllm.forward_context import get_forward_context, set_forward_context
+    from vllm.models.qwen4_exp.amd.hyperconnection import _hc_decode_mix
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM
+
+    torch.manual_seed(71)
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.float16) * 0.01
+
+    residual = rand(256, 8192)
+    args = (
+        residual,
+        rand(256, 2048),
+        rand(256, 4),
+        rand(8192),
+        rand(272, 8192),
+        rand(8192, 256),
+        1e-6,
+        4,
+        False,
+    )
+    expected = _hc_decode_mix(*args)
+    workspace = torch.full_like(residual, torch.nan)
+
+    class Backbone:
+        _mtp_hidden_buffer = workspace
+
+        def __call__(self, *inputs):
+            state, mixed, logits = _hc_decode_mix(*args)
+            assert workspace.isfinite().all()
+            torch.testing.assert_close(logits, expected[2], atol=0, rtol=0)
+            return mixed, state
+
+    model = SimpleNamespace(
+        model=Backbone(),
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
+        model_config=SimpleNamespace(original_max_model_len=-1),
+        vllm_config=default_vllm_config,
+    )
+    with set_forward_context(None, default_vllm_config):
+        output = Qwen4ExpForCausalLM.forward(model, None, torch.arange(256))
+        assert "qwen4_hc_gate" not in get_forward_context().additional_kwargs
+        torch.testing.assert_close(output, expected[1], atol=0, rtol=0)
+        torch.testing.assert_close(workspace, expected[0], atol=0, rtol=0)
+        _hc_decode_mix(*args)
+        torch.testing.assert_close(workspace, expected[0], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("preserve_compiled_graph", [False, True])
 @torch.inference_mode()
 def test_hc_compiled_decode_dispatches_on_runtime_rows(

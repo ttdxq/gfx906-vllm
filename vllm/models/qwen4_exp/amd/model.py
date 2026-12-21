@@ -11,8 +11,9 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn_linear_attn import GatedDeltaNetAttention
@@ -788,13 +789,34 @@ class Qwen4ExpForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
-        model_output = self.model(
-            input_ids,
-            positions,
-            intermediate_tensors,
-            inputs_embeds,
-            **kwargs,
-        )
+        # Only the target's final copy below publishes the new MTP state.
+        # Its storage is free during this forward, including the last HC
+        # mix, but must not be available to the subsequent draft forward.
+        scratch = None
+        if (
+            positions.shape[-1] >= 256
+            and self.model._mtp_hidden_buffer is not None
+            and self.scheduler_config.max_num_seqs == 1
+            and self.model_config.original_max_model_len == -1
+            and self.vllm_config.parallel_config.world_size == 1
+            and on_gfx906()
+            and is_forward_context_available()
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            scratch = get_forward_context().additional_kwargs
+            scratch["qwen4_hc_gate"] = self.model._mtp_hidden_buffer
+        try:
+            model_output = self.model(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                **kwargs,
+            )
+        finally:
+            if scratch is not None:
+                del scratch["qwen4_hc_gate"]
         if isinstance(model_output, tuple):
             sample_hidden_states, mtp_hidden_states = model_output
             # Keep the MTP state an explicit AOT output. The outer forward
