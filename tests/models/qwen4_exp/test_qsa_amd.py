@@ -219,8 +219,11 @@ def test_ordered_prefill_budget(rows, monkeypatch):
 @pytest.mark.parametrize(
     "rows,width,tile,heads",
     [
-        (4095, 2051, 4095, 16),
-        (4096, 2051, 4096, 16),
+        (1024, 2051, 1024, 8),
+        (1728, 2051, 1728, 8),
+        (4032, 2051, 4032, 8),
+        (4095, 2051, 4095, 8),
+        (4096, 2051, 4096, 8),
         (4097, 2051, 4097, 8),
         (7168, 2051, 7168, 8),
         (8192, 2051, 8192, 8),
@@ -244,7 +247,7 @@ def test_ordered_prefill_head_pass_budget(rows, width, tile, heads, monkeypatch)
     assert workspace.slots.shape[-1] == heads * 64
     size = sum(t.nbytes for t in workspace)
     assert size <= 384 << 20
-    if rows == 8192:
+    if heads == 8:
         assert workspace.slots.shape[1] == 65536 + 16384 + rows * 16
         limit = size + 2 * rocm._PREFILL_BUFFER_BYTES
         monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", limit)
@@ -338,7 +341,7 @@ def test_ordered_prefill_geometry(shape, kv_heads, dtype, eligible, monkeypatch)
     q = torch.empty(shape, device="meta", dtype=q_dtype)
     kv = torch.empty(1, 1, 1024, device="meta", dtype=dtype)
     assert qsa_ops.supports_qsa_window(q, kv, kv_heads) == eligible
-    head_pass = shape[1:] == (8, 256) and shape[0] > 4096 and kv_heads == 1
+    head_pass = shape[1:] == (8, 256) and 1024 <= shape[0] <= 8192 and kv_heads == 1
     assert qsa_ops.supports_qsa_window(q, kv, kv_heads, staged=True) == (
         eligible or head_pass
     )
@@ -417,7 +420,7 @@ def test_hisparse_ordered_prefill_preserves_reduction_groups(monkeypatch):
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("rows", [4096, 4097])
+@pytest.mark.parametrize("rows", [1728, 4032, 4096, 4097])
 def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
     """Cross both shared and private overflow with distinct K/V heads."""
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
@@ -439,7 +442,7 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
             [1, 2, 3, 4, 5, 6]
         )
         cache.source_block_table = source
-        selected = requests.new_full((rows, 97), -1)
+        selected = requests.new_full((rows, 129), -1)
         selected[:, :8] = torch.arange(8, device="cuda")
         selected[:, 8:16] = torch.arange(65532, 65540, device="cuda")
         selected[:, 16:20] = torch.arange(81924, 81928, device="cuda")

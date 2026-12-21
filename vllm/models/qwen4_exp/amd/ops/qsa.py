@@ -1729,7 +1729,7 @@ def supports_qsa_window(
     return (
         q.ndim == 3
         and 1024 <= q.shape[0] <= 8192
-        and (kv_heads == 2 or (staged and kv_heads == 1 and q.shape[0] > 4096))
+        and (kv_heads == 2 or (staged and kv_heads == 1))
         and q.shape[1:] == (8 * kv_heads, 256)
         and q.dtype == kv.dtype == torch.float16
         and q.device == kv.device

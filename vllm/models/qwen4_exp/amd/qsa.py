@@ -710,7 +710,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             rows is None
             and metadata.num_reqs == 1
             and not decodes
-            and 65536 < metadata.prefill_row_bound <= selected.numel() // 4
+            # Block-aligned prefills may have fewer rows than the scheduler
+            # budget. Two selections per position still amortize staging.
+            and 65536 < metadata.prefill_row_bound <= selected.numel() // 2
             and supports_qsa_window(query, cache.view.cache, self.num_kv_heads)
             and selected.dtype == requests.dtype == torch.int32
             and selected.device == requests.device == query.device

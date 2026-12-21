@@ -649,9 +649,9 @@ def try_allocate_ordered_prefill(
     row_bytes = host.shape[-1] * host.element_size()
     window = 2 * _PREFILL_BUFFER_BYTES // row_bytes
     n_windows = triton.cdiv(row_bound, window)
-    # For long chunks, stage one KV head at a time and share the mapping
-    # across all queries. Wide selections can still fit as two row tiles.
-    split = split_heads and rows > 4096 and row_bytes % 8 == state_shape[0] % 2 == 0
+    # Share overflow positions across queries even when a block-aligned
+    # chunk fits in a single two-head tile.
+    split = split_heads and row_bytes % 8 == state_shape[0] % 2 == 0
     for parts in (2, 1) if split else (1,):
         tile = rows if parts == 2 or rows <= 4096 else triton.cdiv(rows, 2)
         overlap = window // 4 if parts == 2 else 0
