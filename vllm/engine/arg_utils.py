@@ -3240,6 +3240,13 @@ class EngineArgs:
                 UsageContext.OPENAI_API_SERVER: 256,
             }
 
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx906
+
+            if on_gfx906():
+                # The request grid also sizes HIP graphs and per-request buffers.
+                default_max_num_seqs = dict.fromkeys([None, *UsageContext], 16)
+
         # tpu specific default values.
         if current_platform.is_tpu():
             chip_name = current_platform.get_device_name()

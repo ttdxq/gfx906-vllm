@@ -14,6 +14,7 @@ import numpy.typing as npt
 from PIL import Image
 
 from vllm.inputs import MultiModalPlaceholders
+from vllm.utils.collection_utils import chunk_list
 from vllm.utils.import_utils import LazyLoader
 
 from .inputs import (
@@ -304,6 +305,18 @@ def group_and_batch_mm_items(
     assert start_idx == len(items)
 
 
+def encoder_batch_size(modality: str, num_items: int) -> int:
+    """Bound image activations consistently during profiling and inference."""
+    from vllm.platforms import current_platform
+
+    if modality == "image" and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        if on_gfx906():
+            return min(num_items, 8)
+    return num_items
+
+
 def group_and_batch_mm_kwargs(
     mm_kwargs: list[tuple[str, MultiModalKwargsItem]],
     *,
@@ -335,12 +348,12 @@ def group_and_batch_mm_kwargs(
     for modality, group in groupby(mm_kwargs, key=lambda x: x[0]):
         items_lst = [item for _, item in group]
 
-        for num_items, mm_kwargs_batch in group_and_batch_mm_items(
-            items_lst,
-            device=device,
-            pin_memory=pin_memory,
-        ):
-            yield modality, num_items, mm_kwargs_batch
+        batch_size = encoder_batch_size(modality, len(items_lst))
+        for batch in chunk_list(items_lst, batch_size):
+            for num_items, mm_kwargs_batch in group_and_batch_mm_items(
+                batch, device=device, pin_memory=pin_memory
+            ):
+                yield modality, num_items, mm_kwargs_batch
 
 
 def fetch_audio(

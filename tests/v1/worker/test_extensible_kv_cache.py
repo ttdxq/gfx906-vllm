@@ -75,6 +75,12 @@ def test_auto_context_worker_restores_hip_expandable_segments(monkeypatch):
             gpu_worker.Worker._auto_context_allocator(worker),
         ):
             assert expandable_segments_enabled() is True
+            # A low split limit prevents reuse of coalesced HIP segments.
+            before_profile = current_alloc_conf()
+            with gpu_worker.Worker._scoped_allocator_max_split(
+                worker, gpu_worker._MAX_SPLIT_SIZE_MB
+            ):
+                assert current_alloc_conf() == before_profile
             raise ValueError("load error")
         assert expandable_segments_enabled() is False
         assert current_alloc_conf() == "max_split_size_mb:128"

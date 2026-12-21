@@ -1893,9 +1893,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def supports_prefill_forward_split(self) -> bool:
         """Whether logical prefill steps can contain several bounded forwards."""
+        return self.max_num_reqs == 1 and self.supports_auto_context_optimizations()
+
+    def supports_auto_context_optimizations(self) -> bool:
+        """Runner configurations supported by split prefill and cold weight staging."""
         return (
-            self.max_num_reqs == 1
-            and self.dp_size == 1
+            self.dp_size == 1
             and not self.use_pp
             and self.pcp_manager is None
             and not self.use_dcp

@@ -549,7 +549,6 @@ class Worker(WorkerBase):
             and self.parallel_config.world_size
             == self.parallel_config.data_parallel_size
             == 1
-            and self.scheduler_config.max_num_seqs == 1
             and self.scheduler_config.auto_prefill_chunk_size
             and self.cache_config.enable_extensible_kv_cache
             and self.cache_config.kv_cache_memory_bytes is None
@@ -597,6 +596,11 @@ class Worker(WorkerBase):
         self, max_split_size_mb: int, *, loading_weights: bool = False
     ):
         """Limit startup allocator rounding and splitting, then restore settings."""
+        from vllm.device_allocator.alloc_conf import (
+            EXPANDABLE_SEGMENTS,
+            conf_flag_enabled,
+        )
+
         if (
             not current_platform.is_cuda_alike()
             or torch.cuda.memory.get_allocator_backend() != "native"
@@ -611,6 +615,16 @@ class Worker(WorkerBase):
             original_settings = torch.cuda.memory._snapshot()["allocator_settings"][
                 "PYTORCH_CUDA_ALLOC_CONF"
             ]
+
+        # Free blocks in expandable HIP segments coalesce across allocations.
+        # A low split limit makes those blocks unusable on every encoder layer.
+        if (
+            not loading_weights
+            and current_platform.is_rocm()
+            and conf_flag_enabled(original_settings, EXPANDABLE_SEGMENTS)
+        ):
+            yield
+            return
 
         # The setter resets other allocator options unless they are included.
         prefix = original_settings.strip().rstrip(",")
@@ -936,9 +950,12 @@ class Worker(WorkerBase):
         from vllm.model_executor.offloader.encoder import stage_encoder_linear_weights
 
         config = self.vllm_config
-        if not self._can_pack_auto_context_weights():
-            return self.get_prefill_profile_free_memory()
         runner = self.model_runner
+        if not (
+            self._can_pack_auto_context_weights()
+            and runner.supports_auto_context_optimizations()
+        ):
+            return self.get_prefill_profile_free_memory()
         drafter = runner.speculator
         draft_model = drafter.model if drafter is not None else None
         embedding = offload_lookup_embeddings(runner.model, draft_model)
