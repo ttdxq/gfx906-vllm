@@ -346,6 +346,58 @@ def test_gguf_f16_gdn_out_proj_gemv_matches_mm(tokens: int, rows: int, cols: int
 
 
 @pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 wave64 dot2")
+@torch.inference_mode()
+def test_planar_gdn_q8_preserves_fp16_projection(default_vllm_config):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.model_loader.gguf_adapters import Qwen4ExpGGUFAdapter
+
+    text = SimpleNamespace(
+        hidden_size=2048,
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+    )
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(get_text_config=lambda: text),
+        dtype=torch.float16,
+        enable_sleep_mode=False,
+        original_max_model_len=-1,
+    )
+    torch.manual_seed(7319)
+    blocks = torch.randint(0, 256, (2048, 128, 34), dtype=torch.uint8)
+    blocks[..., :2].view(torch.float16).uniform_(-0.0002, 0.0002)
+    name = "model.layers.0.linear_attn.out_proj.qweight"
+    weights = [
+        (name + "_type", torch.tensor(WeightType.Q8_0)),
+        (name, blocks.view(2048, -1)),
+    ]
+    adapter = Qwen4ExpGGUFAdapter()
+    restored = dict(adapter.transform_weights(iter(weights), config))
+    assert int(restored[name + "_type"]) == WeightType.F16
+    packed = restored[name].cuda()
+    assert packed.dtype == torch.int8 and packed.nbytes == blocks.nbytes
+    config.original_max_model_len = 4096
+    dense = dict(adapter.transform_weights(iter(weights), config))[name].cuda()
+    assert dense.dtype == torch.float16
+    assert torch.equal(torch.ops._rocm_C.gfx906_gdn_q8_unpack(packed), dense)
+
+    def project(x, weight):
+        return _fused_mul_mat_gguf(x, weight, WeightType.F16)
+
+    compiled = torch.compile(project, backend="eager", fullgraph=True, dynamic=True)
+    for tokens in (0, 1, 2, 3, 4, 5, 8, 9, 32, 33, 8192):
+        x = torch.randn(tokens, 4096, device="cuda", dtype=torch.float16)
+        expected = project(x, dense)
+        assert torch.equal(project(x, packed), expected)
+        if tokens in (3, 33):
+            assert torch.equal(compiled(x, packed), expected)
+    x = torch.randn(3, 4104, device="cuda", dtype=torch.float16)[:, 1:4097]
+    assert torch.equal(project(x, packed), project(x, dense))
+
+
+@pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 wave64 dot2")
 @pytest.mark.parametrize("tokens", [2, 3, 4])
 @torch.inference_mode()
 def test_gdn_gemv_matches_fp32_reduction_order(tokens):

@@ -442,15 +442,17 @@ def estimate_gguf_expert_offload_gib(
     return offload / GiB_bytes
 
 
-def _compact_shared_expert_weights(model: nn.Module) -> None:
+def _compact_projection_weights(
+    model: nn.Module, suffix: str, dtype: torch.dtype
+) -> None:
     # A small down projection can pin an entire segment after the adjoining
     # expert shards are repacked. Move them together before caching any views.
     weights = [
         p
         for name, p in model.named_parameters()
-        if name.endswith(".shared_expert.down_proj.qweight")
+        if name.endswith(suffix)
         and p.is_cuda
-        and p.dtype == torch.uint8
+        and p.dtype == dtype
         and not isinstance(p, nn.UninitializedParameter)
         and p.is_contiguous()
         and p.nbytes == p.untyped_storage().nbytes()
@@ -685,7 +687,12 @@ class GGUFModelLoader(BaseModelLoader):
                 and vllm_config.weight_transfer_config is None
                 and expandable_segments_enabled()
             ):
-                _compact_shared_expert_weights(model)
+                _compact_projection_weights(
+                    model, ".shared_expert.down_proj.qweight", torch.uint8
+                )
+                _compact_projection_weights(
+                    model, ".linear_attn.out_proj.qweight", torch.int8
+                )
             process_weights_after_loading(model, model_config, target_device)
         if model_config is vllm_config.model_config and model_config.is_moe:
             from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (

@@ -86,6 +86,27 @@ def _dequantize_hc_projection(name: str) -> bool:
     return name.endswith(_HC_PROJ_SUFFIXES)
 
 
+def _use_planar_gdn_q8(model_config: ModelConfig) -> bool:
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.platforms import current_platform
+
+    config = get_current_vllm_config_or_none()
+    if (
+        config is None
+        or not current_platform.is_rocm()
+        or model_config.dtype != torch.float16
+        or model_config.original_max_model_len != -1
+        or model_config.enable_sleep_mode
+        or config.parallel_config.world_size != 1
+        or config.weight_transfer_config is not None
+        or not hasattr(torch.ops._rocm_C, "gfx906_gdn_q8_unpack")
+    ):
+        return False
+    from vllm.platforms.rocm import on_gfx906
+
+    return on_gfx906()
+
+
 class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
     def estimate_device_bytes(
         self, name: str, tensor: gguf.ReaderTensor, dtype: torch.dtype, tp: int
@@ -336,6 +357,11 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
         value_head_dim = text_config.linear_value_head_dim
         key_width = key_heads * text_config.linear_key_head_dim
         value_heads_per_key = value_heads // key_heads
+        planar_gdn = (
+            (key_heads, value_heads, value_head_dim) == (16, 32, 128)
+            and text_config.hidden_size == 2048
+            and _use_planar_gdn_q8(model_config)
+        )
 
         def restore_value_heads(weight: torch.Tensor, head_dim: int) -> torch.Tensor:
             # GGUF tiles value heads across keys; the GDN core and TP
@@ -362,6 +388,16 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
                 if name.endswith(".linear_attn.out_proj.qweight"):
                     stem = name.removesuffix(".qweight")
                     qtype = gguf.GGMLQuantizationType(gdn_out_qtypes[stem])
+                    if planar_gdn and qtype == gguf.GGMLQuantizationType.Q8_0:
+                        # Preserve the F16 compute type above: regular GGUF
+                        # Q8_0 dispatch would quantize the activations. Each
+                        # 128-wide head has four complete 34-byte blocks.
+                        blocks = weight.view(2048, 2, 16, 4, 34).transpose(1, 2)
+                        values = blocks[..., 2:].reshape(-1)
+                        scales = blocks[..., :2].reshape(-1)
+                        packed = torch.cat((values, scales)).view(torch.int8)
+                        yield name, packed.view_as(weight)
+                        continue
                     # A value head can be narrower than a GGML quant block.
                     # Decode this small projection before permuting columns.
                     weight = torch.from_numpy(gguf.dequantize(weight.numpy(), qtype))
