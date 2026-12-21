@@ -1895,15 +1895,17 @@ class MambaManager(SingleTypeKVCacheManager):
             # turn can resume from it. When that grid is coarser than the Mamba
             # block, the held state lags behind the running state and needs a
             # third block next to the usual two (previous state copied from, and
-            # current state). Mamba and attention blocks normally have the same
-            # token size, so in practice this happens only with DCP > 1, where
-            # attention blocks are DCP times larger, or when the Mamba block was
-            # lowered below the attention block.
+            # current state). A speculative verification can also cross the
+            # next boundary before it is committed, even on identical grids.
+            # The old resume state then stays pinned through this allocation.
             dcp_size = vllm_config.parallel_config.decode_context_parallel_size
             attn_block_size = vllm_config.cache_config.block_size or block_size
             decode_hold = int(
                 vllm_config.cache_config.prefix_cache_retention_interval is not None
-                and attn_block_size * dcp_size > block_size
+                and (
+                    attn_block_size * dcp_size > block_size
+                    or params.num_speculative_blocks > 0
+                )
             )
             return (
                 2
@@ -1927,11 +1929,9 @@ class MambaManager(SingleTypeKVCacheManager):
         params = config.params
         assert isinstance(params, MambaManager.Params)
         if params.enable_prefix_caching:
-            # Block table rows are position-indexed over the full sequence
-            # even though only 2 + num_speculative_blocks state blocks are
-            # resident at a time (earlier states are nulled out by
-            # remove_skipped_blocks), so the row length must cover max_len
-            # rather than max_allocated_blocks_per_request.
+            # Block table rows are position-indexed over the full sequence.
+            # remove_skipped_blocks nulls out earlier states in place, so the
+            # row length must cover max_len even with few resident states.
             return cdiv(max_len, block_size) + params.num_speculative_blocks
         return cls.max_allocated_blocks_per_request(
             config, block_size, dcp_sharded, vllm_config

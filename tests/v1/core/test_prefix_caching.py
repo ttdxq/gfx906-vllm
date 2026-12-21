@@ -6880,7 +6880,7 @@ def test_mamba_decode_retains_only_latest_common_boundary(
 def test_mamba_decode_common_boundary_capacity_reservation(
     attn_block_size, dcp, retention_interval, expected_blocks
 ):
-    """Only mismatched-grid sparse retention reserves the third Mamba state."""
+    """Without speculation, sparse retention needs a third state for coarser grids."""
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -6896,6 +6896,50 @@ def test_mamba_decode_common_boundary_capacity_reservation(
         )
         == expected_blocks
     )
+
+
+def test_mamba_speculative_decode_fits_planned_sparse_retention():
+    """A verify step can cross a block before the older resume state retires."""
+    from vllm.config import CacheConfig, ModelConfig
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_block_requirement
+
+    config = _make_hybrid_kv_cache_config(16, 100, ["full", "mamba"])
+    _replace_group(config, 1, num_speculative_blocks=2)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(max_model_len=64),
+        cache_config=CacheConfig(block_size=16, prefix_cache_retention_interval=0),
+    )
+    config.num_blocks = get_kv_cache_block_requirement(
+        vllm_config, config.kv_cache_groups
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=64,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=0,
+    )
+    req = Request(
+        request_id="0",
+        prompt_token_ids=list(range(18)),
+        sampling_params=SamplingParams(max_tokens=46),
+        pooling_params=None,
+    )
+    assert manager.allocate_slots(req, 18, delay_cache_blocks=True) is not None
+    req.num_computed_tokens = 18
+    # Reject both drafts on each step. At token 46 the state at 32 is
+    # still needed for reuse, while verification writes into [48, 64).
+    for token in range(18, 61):
+        req.append_output_token_ids(token)
+        assert (
+            manager.allocate_slots(
+                req, 3, num_lookahead_tokens=2, delay_cache_blocks=True
+            )
+            is not None
+        )
+        req.num_computed_tokens += 1
+    manager.free(req)
+    assert manager.block_pool.get_num_free_blocks() == config.num_blocks - 1
 
 
 def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
