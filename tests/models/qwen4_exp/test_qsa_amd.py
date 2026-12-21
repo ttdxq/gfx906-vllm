@@ -1673,6 +1673,35 @@ def test_qsa_skips_scoring_when_all_visible_groups_fit(monkeypatch):
 
 
 @requires_qsa_kernels
+@pytest.mark.skipif(not on_gfx906(), reason="gfx906 FP16 pair scoring")
+@pytest.mark.parametrize("rows,offset", [(16, 0), (127, 0), (255, 0), (127, 1)])
+def test_qsa_prefill_pairs_match_row_score_bits(rows, offset, monkeypatch):
+    """Preserve the MTP row's scores even with holes and an incomplete last tile."""
+    set_random_seed(723)
+    page_size, pages, ratio = 544, 5, 4
+    columns = pages * page_size + 3
+    q = _indexer_tensor((rows + 1, 4, 128), "fp16")
+    q = q.flatten()[offset : offset + rows * 512].view(rows, 4, 128)
+    keys = _indexer_tensor((pages, page_size + 16, 1, 128), "fp16")[:, :page_size]
+    table = torch.tensor([[4, -1, 1, pages, 2]], device="cuda", dtype=torch.int32)
+    reqs = table.new_zeros(rows)
+    reqs[0] = -1
+    positions = torch.arange(columns * ratio - rows, columns * ratio, device="cuda")
+    lengths = table.new_tensor([columns * ratio])
+    args = q, keys, table, reqs, positions, lengths, ratio, columns
+    spy = _KernelSpy(qsa_ops._qsa_mqa_paged_pairs_kernel)
+    monkeypatch.setattr(qsa_ops, "_qsa_mqa_paged_pairs_kernel", spy)
+    expected, expected_visible = qsa_ops.qsa_mqa_paged(*args, single_row_decode=True)
+    actual, visible = qsa_ops.qsa_mqa_paged(*args)
+    assert spy.launches == int(offset == 0)
+    assert torch.equal(visible, expected_visible)
+    valid = torch.arange(columns, device="cuda") < visible[:, None]
+    assert torch.equal(
+        actual.view(torch.int32)[valid], expected.view(torch.int32)[valid]
+    )
+
+
+@requires_qsa_kernels
 def test_qsa_draft_selection_preserves_row_scoring(monkeypatch):
     """Reproduce the sub-256-row logits slices of a long MTP prefill."""
     set_random_seed(723)

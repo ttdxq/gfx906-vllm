@@ -308,6 +308,73 @@ def _qsa_mqa_paged_rows_kernel(
 
 
 @triton.jit
+def _qsa_mqa_paged_pairs_kernel(
+    q_ptr,
+    k_cache_ptr,
+    page_table_ptr,
+    token_to_req_ptr,
+    query_positions_ptr,
+    sequence_lengths_ptr,
+    visible_blocks_ptr,
+    logits_ptr,
+    num_rows,
+    num_columns,
+    num_pages,
+    stride_logits_row,
+    stride_cache_block,
+    score_divisor,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    # One request, two query rows sharing a tile of packed FP16 keys.
+    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    dims = tl.arange(0, 64)
+    pages = columns // PAGE_SIZE
+    physical = tl.load(
+        page_table_ptr + pages,
+        mask=(columns < num_columns) & (pages < PAGE_TABLE_WIDTH),
+        other=-1,
+    )
+    valid = (physical >= 0) & (physical < num_pages)
+    offsets = physical.to(tl.int64) * stride_cache_block + (columns % PAGE_SIZE) * 64
+    keys = tl.load(
+        k_cache_ptr + offsets[:, None] + dims[None, :], mask=valid[:, None], other=0
+    )
+    for local in tl.static_range(2):
+        row = tl.program_id(0) * 2 + local
+        if row < num_rows:
+            position = tl.load(query_positions_ptr + row)
+            request = tl.load(token_to_req_ptr + row)
+            length = tl.where(request == 0, tl.load(sequence_lengths_ptr), 0)
+            visible = tl.minimum(
+                (position + 1) // COMPRESS_RATIO, length // COMPRESS_RATIO
+            )
+            if tl.program_id(1) == 0:
+                tl.store(visible_blocks_ptr + row, visible)
+            score = tl.zeros((BLOCK_N,), dtype=tl.float32)
+            for head in tl.static_range(4):
+                query = tl.load(q_ptr + (row * 4 + head) * 64 + dims)
+                # Pair only adjacent products, starting from zero. The FP32
+                # sum then follows the row kernel's remaining reduction tree.
+                pairs = tl.inline_asm_elementwise(
+                    "v_dot2_f32_f16 $0, $1, $2, 0",
+                    constraints="=v,v,v",
+                    args=(keys, query[None, :]),
+                    dtype=tl.float32,
+                    is_pure=True,
+                    pack=1,
+                )
+                score += tl.maximum(tl.sum(pairs, axis=1), 0.0)
+            tl.store(
+                logits_ptr + row * stride_logits_row + columns,
+                tl.where(valid, score / score_divisor, -float("inf")),
+                mask=(columns < num_columns) & (columns < visible),
+            )
+
+
+@triton.jit
 def _qsa_score_tile(scores_row, stride_column, ids, length, cutoff):
     scores = tl.load(
         scores_row + ids * stride_column, ids < length, other=-float("inf")
@@ -1345,6 +1412,45 @@ def qsa_mqa_paged(
     )
     gfx906 = on_gfx906()
     tiled_gfx906 = tiled_shape and q.shape[0] >= max(256, 16 * page_table.shape[0])
+    # Long contexts can fit fewer than 256 rows in the score workspace.
+    # Retain row scoring for decode and the sampled MTP row.
+    if (
+        tiled_shape
+        and 16 <= q.shape[0] < 256
+        and page_table.shape[0] == 1
+        and page_table.stride(1) == 1
+        and q.is_contiguous()
+        and k_cache.stride(1) == 128
+        and k_cache.stride(3) == 1
+        and k_cache.stride(0) % 8 == 0
+        and q.data_ptr() % 16 == k_cache.data_ptr() % 16 == 0
+    ):
+        block_n = 64
+        launch_qsa(
+            _qsa_mqa_paged_pairs_kernel,
+            (triton.cdiv(q.shape[0], 2), triton.cdiv(columns, block_n)),
+            q.view(torch.int32),
+            k_cache.squeeze(2).view(torch.int32),
+            page_table,
+            token_to_req,
+            query_positions,
+            sequence_lengths,
+            visible_blocks,
+            logits,
+            q.shape[0],
+            columns,
+            k_cache.shape[0],
+            logits.stride(0),
+            k_cache.stride(0) // 2,
+            float(score_divisor),
+            PAGE_SIZE=k_cache.shape[1],
+            PAGE_TABLE_WIDTH=page_table.shape[1],
+            COMPRESS_RATIO=compress_ratio,
+            BLOCK_N=block_n,
+            num_warps=4,
+            num_stages=1,
+        )
+        return logits, visible_blocks
     if gfx906 and not tiled_gfx906:
         rows_profile = (q.shape[0], 32, 4)
     if rows_profile is not None and q.shape[0] <= rows_profile[0]:
