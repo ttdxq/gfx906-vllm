@@ -1,10 +1,57 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""In-place interleaved RoPE on the Q/K slices of a packed QKV buffer."""
+"""In-place RoPE on the Q/K slices of a packed QKV buffer."""
 
 import torch
 
 from vllm.triton_utils import tl, triton
+
+
+@triton.jit
+def _packed_neox_rope_kernel(
+    qkv,
+    cos,
+    sin,
+    row_stride,
+    n_heads: tl.constexpr,
+    half_dim: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offsets = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < 2 * n_heads * half_dim
+    col = offsets % half_dim
+    base = qkv + row * row_stride + offsets // half_dim * (2 * half_dim) + col
+    angle = row * half_dim + col
+    c = tl.load(cos + angle, mask, other=0.0).to(tl.float16)
+    s = tl.load(sin + angle, mask, other=0.0).to(tl.float16)
+    x = tl.load(base, mask, other=0.0)
+    y = tl.load(base + half_dim, mask, other=0.0)
+    tl.store(base, x * c - y * s, mask)
+    tl.store(base + half_dim, y * c + x * s, mask)
+
+
+def packed_neox_rope_(qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> None:
+    """Rotate packed [tokens, 3, heads, dim] FP16 vision projections in place."""
+    rows, projections, heads, dim = qkv.shape
+    assert projections == 3 and dim % 2 == 0 and qkv.is_contiguous()
+    assert qkv.dtype == torch.float16 and qkv.device == cos.device == sin.device
+    assert cos.shape == sin.shape == (rows, dim // 2)
+    assert cos.is_contiguous() and sin.is_contiguous()
+    if not rows:
+        return
+    block = 256
+    _packed_neox_rope_kernel[(rows, triton.cdiv(heads * dim, block))](
+        qkv,
+        cos,
+        sin,
+        qkv.stride(0),
+        heads,
+        dim // 2,
+        block,
+        # Match the native path, which rounds both products before addition.
+        enable_fp_fusion=False,
+    )
 
 
 # seqlen is not specialized: image sizes vary per request.

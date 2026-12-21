@@ -90,6 +90,7 @@ from vllm.multimodal.video_prune.evs import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.cache import LRUCache
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
@@ -127,6 +128,13 @@ from .vision import (
     is_vit_use_data_parallel,
     run_dp_sharded_mrope_vision_model,
 )
+
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx906
+
+    _ON_GFX906 = on_gfx906()
+else:
+    _ON_GFX906 = False
 
 # === Vision Inputs === #
 
@@ -387,7 +395,32 @@ class Qwen2_5_VisionAttention(nn.Module):
             head=self.num_attention_heads_per_partition,
         )
 
-        if rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None:
+        if (
+            HAS_TRITON
+            and _ON_GFX906
+            and batch_size == 1
+            and self.hidden_size_per_attention_head % 2 == 0
+            and qkv.dtype == torch.float16
+            and qkv.is_cuda
+            and qkv.is_contiguous()
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and rotary_pos_emb_cos is not None
+            and rotary_pos_emb_sin is not None
+            and qkv.device == rotary_pos_emb_cos.device == rotary_pos_emb_sin.device
+            and rotary_pos_emb_cos.shape
+            == rotary_pos_emb_sin.shape
+            == (seq_len, self.hidden_size_per_attention_head // 2)
+            and rotary_pos_emb_cos.is_contiguous()
+            and rotary_pos_emb_sin.is_contiguous()
+        ):
+            from vllm.model_executor.layers.rotary_embedding.packed_qk_rope import (
+                packed_neox_rope_,
+            )
+
+            packed_neox_rope_(qkv[0], rotary_pos_emb_cos, rotary_pos_emb_sin)
+            q, k, v = qkv.unbind(dim=2)
+        elif rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None:
             qk, v = qkv[:, :, :2], qkv[:, :, 2]
 
             qk_reshaped = einops.rearrange(
