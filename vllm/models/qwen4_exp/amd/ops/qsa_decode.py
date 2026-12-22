@@ -28,6 +28,28 @@ def launch_qsa(kernel, grid, *args, **kwargs):
     return compiled
 
 
+def qsa_splitk_output(q, num_splits, indices):
+    """Borrow inactive top-k rows only while recording native decode."""
+    shape = (num_splits, *q.shape)
+    recorder = _RECORDER.get()
+    if recorder is not None:
+        # Decode selects a prefix of the full index buffer. The plan binds
+        # this view by byte offset, so replay follows the current buffer.
+        slot, offset = recorder.tensor(indices)
+        if slot < len(recorder.anchors) and offset == 0:
+            buffer = recorder.anchors[slot]
+            start = (indices.numel() + 3) // 4 * 4
+            end = start + num_splits * q.numel()
+            if (
+                buffer.dtype == torch.int32
+                and buffer.is_contiguous()
+                and indices.is_contiguous()
+                and end <= buffer.numel()
+            ):
+                return buffer.view(-1)[start:end].view(torch.float32).view(shape)
+    return torch.empty(shape, dtype=torch.float32, device=q.device)
+
+
 def qsa_topk(op, logits, next_n, lengths, indices, rows, stride0, stride1, topk):
     op(logits, next_n, lengths, indices, rows, stride0, stride1, topk)
     recorder = _RECORDER.get()
@@ -70,7 +92,8 @@ class _RecordedQSA:
         ), "QSA native submission requires ordinary HIP kernels without scratch"
         bound = dict(zip(jit.arg_names, args))
         bound.update({k: v for k, v in kwargs.items() if k in jit.arg_names})
-        values, bindings = [], []
+        values: list[int] = []
+        bindings: list[int] = []
         for name, kind in compiled.src.signature.items():
             if kind == "constexpr":
                 continue

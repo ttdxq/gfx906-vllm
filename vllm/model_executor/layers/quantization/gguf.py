@@ -1133,6 +1133,21 @@ def _fused_mul_mat_gguf(
         return torch.empty(x.shape[0], qweight.shape[0], dtype=x.dtype, device=x.device)
     # there is no need to call any kernel for fp16/bf16
     if qweight_type in UNQUANTIZED_TYPES:
+        # Qwen4Exp's planar GDN layout uses signed bytes to distinguish it
+        # from raw GGUF bytes. Only the weights are compressed. Prefill and
+        # unaligned inputs use the original FP16 projection after unpacking.
+        if qweight_type == WeightType.F16 and qweight.dtype == torch.int8:
+            if torch.compiler.is_compiling():
+                return fused_mul_mat_gguf(x, qweight, qweight_type)
+            if (
+                envs.VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV
+                and x.ndim == 2
+                and x.shape[0] <= 4
+                and x.is_contiguous()
+                and x.data_ptr() % 16 == 0
+            ):
+                return torch.ops._rocm_C.gfx906_gemv(x, qweight)
+            qweight = torch.ops._rocm_C.gfx906_gdn_q8_unpack(qweight)
         if (
             envs.VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV
             and current_platform.is_rocm()

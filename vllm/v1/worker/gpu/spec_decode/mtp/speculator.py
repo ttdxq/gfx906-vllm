@@ -18,6 +18,26 @@ class MTPSpeculator(TargetDependentARSpeculator):
         target_attn_layer_names: set[str],
     ) -> nn.Module:
         draft_model = load_eagle_model(target_model, self.vllm_config)
+        if (
+            self.draft_model_config.hf_config.model_type == "qwen4_exp_mtp"
+            and self.vllm_config.parallel_config.world_size == 1
+            and self.vllm_config.parallel_config.data_parallel_size == 1
+            and self.vllm_config.model_config.original_max_model_len == -1
+            and self.scheduler_config.auto_prefill_chunk_size
+            and self.max_num_reqs == 1
+            and hasattr(target_model, "resize_forward_buffers")
+            and hasattr(target_model, "get_mtp_target_hidden_states")
+        ):
+            # The target writes every row before proposing. Draft steps can
+            # reuse the same tensor, including after its in-place resize.
+            target_hidden = target_model.get_mtp_target_hidden_states()
+            if (
+                target_hidden is not None
+                and target_hidden.shape == self.hidden_states.shape
+                and target_hidden.dtype == self.dtype
+                and target_hidden.device == self.hidden_states.device
+            ):
+                self.hidden_states = target_hidden
         if hasattr(draft_model.model, "set_prefill_rows"):
             # bind before capture; replay reads the indices updated in place
             # by prepare_prefill_inputs, including rejected and padded rows.

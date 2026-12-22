@@ -219,8 +219,11 @@ def test_ordered_prefill_budget(rows, monkeypatch):
 @pytest.mark.parametrize(
     "rows,width,tile,heads",
     [
-        (4095, 2051, 4095, 16),
-        (4096, 2051, 4096, 16),
+        (1024, 2051, 1024, 8),
+        (1728, 2051, 1728, 8),
+        (4032, 2051, 4032, 8),
+        (4095, 2051, 4095, 8),
+        (4096, 2051, 4096, 8),
         (4097, 2051, 4097, 8),
         (7168, 2051, 7168, 8),
         (8192, 2051, 8192, 8),
@@ -244,7 +247,7 @@ def test_ordered_prefill_head_pass_budget(rows, width, tile, heads, monkeypatch)
     assert workspace.slots.shape[-1] == heads * 64
     size = sum(t.nbytes for t in workspace)
     assert size <= 384 << 20
-    if rows == 8192:
+    if heads == 8:
         assert workspace.slots.shape[1] == 65536 + 16384 + rows * 16
         limit = size + 2 * rocm._PREFILL_BUFFER_BYTES
         monkeypatch.setattr(rocm, "PREFILL_RUNTIME_HEADROOM", limit)
@@ -338,7 +341,7 @@ def test_ordered_prefill_geometry(shape, kv_heads, dtype, eligible, monkeypatch)
     q = torch.empty(shape, device="meta", dtype=q_dtype)
     kv = torch.empty(1, 1, 1024, device="meta", dtype=dtype)
     assert qsa_ops.supports_qsa_window(q, kv, kv_heads) == eligible
-    head_pass = shape[1:] == (8, 256) and shape[0] > 4096 and kv_heads == 1
+    head_pass = shape[1:] == (8, 256) and 1024 <= shape[0] <= 8192 and kv_heads == 1
     assert qsa_ops.supports_qsa_window(q, kv, kv_heads, staged=True) == (
         eligible or head_pass
     )
@@ -417,7 +420,7 @@ def test_hisparse_ordered_prefill_preserves_reduction_groups(monkeypatch):
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("rows", [4096, 4097])
+@pytest.mark.parametrize("rows", [1728, 4032, 4095, 4096, 4097])
 def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
     """Cross both shared and private overflow with distinct K/V heads."""
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
@@ -439,7 +442,7 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
             [1, 2, 3, 4, 5, 6]
         )
         cache.source_block_table = source
-        selected = requests.new_full((rows, 97), -1)
+        selected = requests.new_full((rows, 129), -1)
         selected[:, :8] = torch.arange(8, device="cuda")
         selected[:, 8:16] = torch.arange(65532, 65540, device="cuda")
         selected[:, 16:20] = torch.arange(81924, 81928, device="cuda")
@@ -1670,6 +1673,35 @@ def test_qsa_skips_scoring_when_all_visible_groups_fit(monkeypatch):
 
 
 @requires_qsa_kernels
+@pytest.mark.skipif(not on_gfx906(), reason="gfx906 FP16 pair scoring")
+@pytest.mark.parametrize("rows,offset", [(16, 0), (127, 0), (255, 0), (127, 1)])
+def test_qsa_prefill_pairs_match_row_score_bits(rows, offset, monkeypatch):
+    """Preserve the MTP row's scores even with holes and an incomplete last tile."""
+    set_random_seed(723)
+    page_size, pages, ratio = 544, 5, 4
+    columns = pages * page_size + 3
+    q = _indexer_tensor((rows + 1, 4, 128), "fp16")
+    q = q.flatten()[offset : offset + rows * 512].view(rows, 4, 128)
+    keys = _indexer_tensor((pages, page_size + 16, 1, 128), "fp16")[:, :page_size]
+    table = torch.tensor([[4, -1, 1, pages, 2]], device="cuda", dtype=torch.int32)
+    reqs = table.new_zeros(rows)
+    reqs[0] = -1
+    positions = torch.arange(columns * ratio - rows, columns * ratio, device="cuda")
+    lengths = table.new_tensor([columns * ratio])
+    args = q, keys, table, reqs, positions, lengths, ratio, columns
+    spy = _KernelSpy(qsa_ops._qsa_mqa_paged_pairs_kernel)
+    monkeypatch.setattr(qsa_ops, "_qsa_mqa_paged_pairs_kernel", spy)
+    expected, expected_visible = qsa_ops.qsa_mqa_paged(*args, single_row_decode=True)
+    actual, visible = qsa_ops.qsa_mqa_paged(*args)
+    assert spy.launches == int(offset == 0)
+    assert torch.equal(visible, expected_visible)
+    valid = torch.arange(columns, device="cuda") < visible[:, None]
+    assert torch.equal(
+        actual.view(torch.int32)[valid], expected.view(torch.int32)[valid]
+    )
+
+
+@requires_qsa_kernels
 def test_qsa_draft_selection_preserves_row_scoring(monkeypatch):
     """Reproduce the sub-256-row logits slices of a long MTP prefill."""
     set_random_seed(723)
@@ -1756,6 +1788,8 @@ def test_qsa_prefill_peak_fits_one_score_slice(
         pytest.param(2048, 6, 1, 1024, id="tp4_p2048"),
         pytest.param(1, 3, 1, 1024, id="tp8_p1"),
         pytest.param(513, 3, 1, 1024, id="tp8_p513"),
+        pytest.param(112, 16, 2, 576, id="gfx906_tp1_wide"),
+        pytest.param(256, 16, 2, 576, id="gfx906_tp1_wide_tail"),
         pytest.param(32, 12, 1, 16, id="gfx906_tp2_32"),
         pytest.param(192, 12, 1, 16, id="gfx906_tp2_192"),
         pytest.param(217, 12, 1, 16, id="gfx906_tp2_tail"),
@@ -2056,6 +2090,40 @@ def test_qsa_sparse_paged_int8_attention_matches_reference(
             torch.testing.assert_close(
                 long_output, original.repeat(repeats, 1, 1), rtol=0, atol=0
             )
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("capacity", [3, 512])
+def test_native_qsa_reuses_inactive_index_rows(capacity: int) -> None:
+    """Rebinding a plan must move the scratch with the current top-k buffer."""
+    from vllm.models.qwen4_exp.amd.ops.qsa_decode import QSADecodePlans
+
+    set_random_seed(239)
+    plans = QSADecodePlans()
+    rows = 3
+    with torch.device("cuda"):
+        q = torch.randn(rows, 16, 256, dtype=torch.float16)
+        kv = torch.randn(4, 2, 128, 512, dtype=torch.float16)
+        table = torch.arange(4, dtype=torch.int32)[None]
+        reqs = torch.zeros(rows, dtype=torch.int32)
+        buffers = torch.zeros(2, capacity, 2051, dtype=torch.int32)
+    k, v = kv.transpose(1, 2).split(256, dim=-1)
+    for buffer in buffers:
+        indices = buffer[:rows]
+        indices.random_(-1, 512)
+        saved = indices.clone()
+        expected = qsa_ops.qsa_sparse_paged_attention(q, k, v, indices, table, reqs)
+        actual = torch.empty_like(q)
+
+        def attend(indices=indices, actual=actual):
+            qsa_ops.qsa_sparse_paged_attention(q, k, v, indices, table, reqs, actual)
+
+        plans.run([q, kv, buffer, table, reqs, actual], rows, attend)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert torch.equal(indices, saved)
+        if capacity > rows:
+            assert torch.count_nonzero(buffer[rows:]) > 0
+    assert plans.builds == plans.replays == 1
 
 
 @requires_qsa_kernels

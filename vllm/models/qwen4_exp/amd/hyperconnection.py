@@ -132,7 +132,19 @@ def _hc_decode_mix(
     else:
         projected = rocm_unquantized_gemm_impl(xn, down)
     lowrank = _hc_silu(projected[:, :rank], count)
-    gate = rocm_unquantized_gemm_impl(lowrank, up)
+    workspace = None
+    if tokens >= 256 and is_forward_context_available():
+        workspace = get_forward_context().additional_kwargs.get("qwen4_hc_gate")
+    if (
+        workspace is not None
+        and workspace.shape[0] >= tokens
+        and workspace.shape[1] == up.shape[0]
+        and workspace.device == up.device
+        and workspace.dtype == up.dtype
+    ):
+        gate = torch.mm(lowrank, up.T, out=workspace[:tokens])
+    else:
+        gate = rocm_unquantized_gemm_impl(lowrank, up)
     return state, _hc_gate_mix(xn, gate, count), projected[:, rank : rank + count]
 
 

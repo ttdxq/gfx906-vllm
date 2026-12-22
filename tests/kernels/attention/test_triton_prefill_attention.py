@@ -258,6 +258,8 @@ def _capture_tile_config(
     dtype=torch.bfloat16,
     head_dim: int = 128,
     on_gfx1151: bool = False,
+    on_gfx906: bool = False,
+    is_causal: bool = True,
     head_stride_pad: int = 0,
 ) -> _LaunchCapture:
     """Capture the tile configuration with the platform predicates mocked.
@@ -277,6 +279,7 @@ def _capture_tile_config(
 
         monkeypatch.setattr(rocm_platform, "on_gfx1x", lambda: on_gfx1x)
         monkeypatch.setattr(rocm_platform, "on_gfx1151", lambda: on_gfx1151)
+        monkeypatch.setattr(rocm_platform, "on_gfx906", lambda: on_gfx906)
 
     capture = _LaunchCapture()
     monkeypatch.setattr(prefill_ops, "_fwd_kernel", capture)
@@ -297,8 +300,28 @@ def _capture_tile_config(
         seq_lens,
         seq_lens,
         128,
+        is_causal=is_causal,
     )
     return capture
+
+
+@pytest.mark.parametrize("is_causal", [False, True])
+def test_gfx906_vision_preserves_kv_reduction(monkeypatch, is_causal):
+    capture = _capture_tile_config(
+        monkeypatch,
+        is_rocm=True,
+        on_gfx1x=False,
+        on_gfx906=True,
+        head_dim=72,
+        is_causal=is_causal,
+        dtype=torch.float16,
+    )
+    tile = capture.kwargs
+    assert tile["BLOCK_N"] == 128
+    assert tile["BLOCK_M"] == (128 if is_causal else 32)
+    assert tile["BLOCK_DMODEL_TAIL"] == (0 if is_causal else 16)
+    assert tile["num_warps"] == (8 if is_causal else 4)
+    assert capture.grid[2] == (1 if is_causal else 4)
 
 
 @pytest.mark.parametrize(

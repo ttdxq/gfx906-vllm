@@ -147,6 +147,7 @@ from .interfaces import (
     _require_is_multimodal,
 )
 from .qwen2_5_vl import (
+    _ON_GFX906,
     Qwen2_5_VisionAttention,
     Qwen2_5_VLImageEmbeddingInputs,
     Qwen2_5_VLImageInputs,
@@ -447,8 +448,19 @@ class Qwen3_VisionMLP(nn.Module):
         self.act_fn = act_fn
 
     def forward(self, x: torch.Tensor):
-        mlp_output = self.linear_fc2(self.act_fn(self.linear_fc1(x)))
-        return mlp_output
+        hidden = self.linear_fc1(x)
+        if (
+            _ON_GFX906
+            and hidden.is_cuda
+            and hidden.dtype == torch.float16
+            and isinstance(self.act_fn, nn.GELU)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            torch.ops.aten.gelu_(hidden, approximate=self.act_fn.approximate)
+        else:
+            hidden = self.act_fn(hidden)
+        return self.linear_fc2(hidden)
 
 
 @support_torch_compile(
@@ -887,9 +899,12 @@ class Qwen3_VisionTransformer(nn.Module):
             else:
                 grid_thw_list = grid_thw.tolist()
             encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
+            pos_embeds = encoder_metadata.pop("pos_embeds")
+        else:
+            pos_embeds = encoder_metadata["pos_embeds"]
 
-        pos_embeds = encoder_metadata["pos_embeds"]
         hidden_states = hidden_states + pos_embeds
+        del pos_embeds
         hidden_states = hidden_states.unsqueeze(1)
 
         deepstack_feature_lists = []

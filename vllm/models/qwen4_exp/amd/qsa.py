@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 from weakref import WeakValueDictionary
 
@@ -20,6 +21,7 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.config.cache import CacheDType
+from vllm.device_allocator.alloc_conf import non_expandable_allocations
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention.attention import (
@@ -710,7 +712,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             rows is None
             and metadata.num_reqs == 1
             and not decodes
-            and 65536 < metadata.prefill_row_bound <= selected.numel() // 4
+            # Block-aligned prefills may have fewer rows than the scheduler
+            # budget. Two selections per position still amortize staging.
+            and 65536 < metadata.prefill_row_bound <= selected.numel() // 2
             and supports_qsa_window(query, cache.view.cache, self.num_kv_heads)
             and selected.dtype == requests.dtype == torch.int32
             and selected.device == requests.device == query.device
@@ -1084,7 +1088,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             return
         rotary_emb = trimmed.get(full_rope)
         if rotary_emb is None:
-            with cache.device:
+            # A HIP copy spanning freshly mapped expandable segments can leave
+            # part of the angle table unwritten. Keep this shared table in one
+            # ordinary allocation before capturing the decode graphs.
+            with (
+                non_expandable_allocations() if on_gfx906() else nullcontext(),
+                cache.device,
+            ):
                 rotary_emb = get_rope(
                     head_size=self.head_dim,
                     max_position=max_position,

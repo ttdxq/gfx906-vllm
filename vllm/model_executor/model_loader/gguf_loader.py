@@ -14,7 +14,10 @@ import torch.nn as nn
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
-from vllm.device_allocator.alloc_conf import non_expandable_allocations
+from vllm.device_allocator.alloc_conf import (
+    expandable_segments_enabled,
+    non_expandable_allocations,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.gguf_adapters import (
@@ -439,6 +442,38 @@ def estimate_gguf_expert_offload_gib(
     return offload / GiB_bytes
 
 
+def _compact_projection_weights(
+    model: nn.Module, suffix: str | tuple[str, ...], dtype: torch.dtype
+) -> None:
+    # A small projection can pin an entire segment after adjoining weights
+    # are repacked. Move them together before caching any views.
+    groups: dict[int | None, list[nn.Parameter]] = {}
+    for name, p in model.named_parameters():
+        if (
+            not name.endswith(suffix)
+            or isinstance(p, nn.UninitializedParameter)
+            or not p.is_cuda
+            or p.dtype != dtype
+            or not p.is_contiguous()
+            or p.nbytes != p.untyped_storage().nbytes()
+            or getattr(p, "_vllm_is_uva_offloaded", False)
+        ):
+            continue
+        # K-quants can be replaced by planar tensors during post-processing.
+        # Keep them separate so Q8 views cannot pin their old storage.
+        kind = None
+        if dtype == torch.uint8:
+            kind = model.get_parameter(name + "_type").weight_type
+        groups.setdefault(kind, []).append(p)
+    for weights in groups.values():
+        if len(weights) < 2:
+            continue
+        packed = torch.cat([weight.view(-1) for weight in weights])
+        views = packed.split([weight.numel() for weight in weights])
+        for weight, view in zip(weights, views, strict=True):
+            weight.data = view.view_as(weight)
+
+
 class GGUFModelLoader(BaseModelLoader):
     """Model loader that can load GGUF files. This is useful for loading models
     that are quantized with GGUF and saved in the GGUF format. This loader
@@ -650,6 +685,42 @@ class GGUFModelLoader(BaseModelLoader):
                     )
                 self.load_weights(model, model_config)
 
+            if (
+                current_platform.is_rocm()
+                and model_config.hf_text_config.model_type
+                in ("qwen4_exp", "qwen4_exp_text")
+                and model_config.original_max_model_len == -1
+                and vllm_config.parallel_config.world_size == 1
+                and not model_config.enable_sleep_mode
+                and vllm_config.weight_transfer_config is None
+                and expandable_segments_enabled()
+            ):
+                _compact_projection_weights(
+                    model,
+                    (
+                        ".shared_expert.down_proj.qweight",
+                        ".linear_attn.in_proj_z.qweight",
+                        ".self_attn.o_proj.qweight",
+                        ".eh_proj.qweight",
+                    ),
+                    torch.uint8,
+                )
+                _compact_projection_weights(
+                    model, ".linear_attn.out_proj.qweight", torch.int8
+                )
+                # The HC projections and indexers share allocator segments.
+                # Moving only the HC weights leaves most of those segments
+                # pinned by the smaller index projections.
+                _compact_projection_weights(
+                    model,
+                    (
+                        ".input_mix_weight_up.weight",
+                        ".input_mix_weight_down_block_inject.weight",
+                        ".input_mix_weight_down.weight",
+                        ".self_attn.indexer.index_qk_proj.weight",
+                    ),
+                    torch.float16,
+                )
             process_weights_after_loading(model, model_config, target_device)
         if model_config is vllm_config.model_config and model_config.is_moe:
             from vllm.model_executor.layers.quantization.gguf_moe_expert_cache import (

@@ -380,11 +380,45 @@ __global__ __launch_bounds__(64) void qwen4exp_hc_up_dot_kernel(
 #endif
 }
 
+// The GDN projection stores all Q8_0 values followed by one FP16 scale per
+// 32 columns. Reconstruct exactly the FP16 weights the dense loader produced.
+constexpr int kGdnRows = 2048;
+constexpr int kGdnCols = 4096;
+
+bool is_gdn_q8(const at::Tensor& weight) {
+  return weight.is_cuda() && weight.scalar_type() == at::kChar &&
+         weight.sizes() == at::IntArrayRef({kGdnRows, kGdnCols / 32 * 34}) &&
+         weight.is_contiguous() &&
+         reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0;
+}
+
+__device__ __forceinline__ float4 gdn_q8_load(const void* weight, int i) {
+  const uint2 packed = static_cast<const uint2*>(weight)[i];
+  const auto* q = reinterpret_cast<const signed char*>(&packed);
+  const auto* scales =
+      static_cast<const half*>(weight) + kGdnRows * kGdnCols / 2;
+  const half2 scale = __half2half2(scales[i / 4]);
+  float4 result;
+  auto* pairs = reinterpret_cast<half2*>(&result);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    pairs[j] = __hmul2(
+        __halves2half2(__int2half_rn(q[2 * j]), __int2half_rn(q[2 * j + 1])),
+        scale);
+  }
+  return result;
+}
+
+__global__ void gdn_q8_unpack_kernel(const void* weight, float4* out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  out[i] = gdn_q8_load(weight, i);
+}
+
 // Reuse each activation vector for two output rows. A zero accumulator
 // makes dot2 match the first pairwise add of the FP32 reduction tree.
-template <int Tokens>
+template <int Tokens, bool Packed>
 __global__ __launch_bounds__(256) void gfx906_gemv_kernel(
-    const float4* __restrict__ x, const float4* __restrict__ weight,
+    const float4* __restrict__ x, const void* __restrict__ weight,
     half* __restrict__ out) {
 #if defined(__gfx906__)
   constexpr int vectors = 4096 / 8;
@@ -396,7 +430,9 @@ __global__ __launch_bounds__(256) void gfx906_gemv_kernel(
     const int i = tid + tile * 256;
   #pragma unroll
     for (int n = 0; n < 2; ++n) {
-      const float4 w = weight[(row + n) * vectors + i];
+      const int index = (row + n) * vectors + i;
+      const float4 w = Packed ? gdn_q8_load(weight, index)
+                              : static_cast<const float4*>(weight)[index];
       const auto* wh = reinterpret_cast<const half2*>(&w);
   #pragma unroll
       for (int token = 0; token < Tokens; ++token) {
@@ -437,19 +473,34 @@ __global__ __launch_bounds__(256) void gfx906_gemv_kernel(
 
 }  // namespace
 
+torch::Tensor gfx906_gdn_q8_unpack(const at::Tensor& weight) {
+  TORCH_CHECK(is_gdn_q8(weight), "Expected an aligned planar GDN Q8_0 weight");
+  const at::cuda::OptionalCUDAGuard guard(device_of(weight));
+  auto out =
+      torch::empty({kGdnRows, kGdnCols}, weight.options().dtype(at::kHalf));
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  gdn_q8_unpack_kernel<<<kGdnRows * kGdnCols / 8 / 256, 256, 0, stream>>>(
+      weight.data_ptr(), static_cast<float4*>(out.data_ptr()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 torch::Tensor gfx906_gemv(const at::Tensor& x, const at::Tensor& weight) {
   const auto valid = [](const at::Tensor& t) {
     return t.is_cuda() && t.dim() == 2 && t.size(1) == 4096 &&
            t.scalar_type() == at::kHalf && t.is_contiguous() &&
            reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
   };
-  TORCH_CHECK(valid(x) && valid(weight) && x.device() == weight.device(),
-              "gfx906 GEMV requires aligned, contiguous FP16 matrices of "
-              "width 4096 on the same GPU");
+  const bool packed = is_gdn_q8(weight);
+  TORCH_CHECK(
+      valid(x) && (valid(weight) || packed) && x.device() == weight.device(),
+      "gfx906 GEMV requires aligned contiguous FP16 input of width "
+      "4096 and dense FP16 or planar GDN Q8_0 weights on one GPU");
   const int64_t rows = weight.size(0);
-  TORCH_CHECK(x.size(0) >= 2 && x.size(0) <= 4 && rows >= 1024 &&
-                  rows <= 8192 && rows % 2 == 0,
-              "gfx906 GEMV requires 2-4 tokens and 1024-8192 even rows");
+  TORCH_CHECK(
+      x.size(0) >= (packed ? 1 : 2) && x.size(0) <= 4 && rows >= 1024 &&
+          rows <= 8192 && rows % 2 == 0,
+      "gfx906 GEMV requires 2-4 tokens (1-4 for Q8_0) and 1024-8192 even rows");
   const at::cuda::OptionalCUDAGuard guard(device_of(x));
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(std::string(props->gcnArchName).find("gfx906") == 0 &&
@@ -457,23 +508,31 @@ torch::Tensor gfx906_gemv(const at::Tensor& x, const at::Tensor& weight) {
               "gfx906 GEMV requires gfx906 wave64 execution");
   auto out = torch::empty({x.size(0), rows}, x.options());
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const auto launch = [&]<int Tokens>() {
-    gfx906_gemv_kernel<Tokens><<<rows / 2, 256, 0, stream>>>(
-        static_cast<const float4*>(x.data_ptr()),
-        static_cast<const float4*>(weight.data_ptr()),
+  const auto launch = [&]<int Tokens, bool Packed>() {
+    gfx906_gemv_kernel<Tokens, Packed><<<rows / 2, 256, 0, stream>>>(
+        static_cast<const float4*>(x.data_ptr()), weight.data_ptr(),
         static_cast<half*>(out.data_ptr()));
   };
-  switch (x.size(0)) {
-    case 2:
-      launch.template operator()<2>();
-      break;
-    case 3:
-      launch.template operator()<3>();
-      break;
-    case 4:
-      launch.template operator()<4>();
-      break;
-  }
+  const auto dispatch = [&]<bool Packed>() {
+    switch (x.size(0)) {
+      case 1:
+        if constexpr (Packed) launch.template operator()<1, true>();
+        break;
+      case 2:
+        launch.template operator()<2, Packed>();
+        break;
+      case 3:
+        launch.template operator()<3, Packed>();
+        break;
+      case 4:
+        launch.template operator()<4, Packed>();
+        break;
+    }
+  };
+  if (packed)
+    dispatch.template operator()<true>();
+  else
+    dispatch.template operator()<false>();
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

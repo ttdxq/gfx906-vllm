@@ -231,6 +231,59 @@ def test_hc_decode_projection_boundaries(dist_init, monkeypatch, tokens, rank, c
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 GGUF prefill")
+@torch.inference_mode()
+def test_hc_prefill_reuses_mtp_buffer_only_during_target(default_vllm_config):
+    from types import SimpleNamespace
+
+    from vllm.forward_context import get_forward_context, set_forward_context
+    from vllm.models.qwen4_exp.amd.hyperconnection import _hc_decode_mix
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM
+
+    torch.manual_seed(71)
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.float16) * 0.01
+
+    residual = rand(256, 8192)
+    args = (
+        residual,
+        rand(256, 2048),
+        rand(256, 4),
+        rand(8192),
+        rand(272, 8192),
+        rand(8192, 256),
+        1e-6,
+        4,
+        False,
+    )
+    expected = _hc_decode_mix(*args)
+    workspace = torch.full_like(residual, torch.nan)
+
+    class Backbone:
+        _mtp_hidden_buffer = workspace
+
+        def __call__(self, *inputs):
+            state, mixed, logits = _hc_decode_mix(*args)
+            assert workspace.isfinite().all()
+            torch.testing.assert_close(logits, expected[2], atol=0, rtol=0)
+            return mixed, state
+
+    model = SimpleNamespace(
+        model=Backbone(),
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
+        model_config=SimpleNamespace(original_max_model_len=-1),
+        vllm_config=default_vllm_config,
+    )
+    with set_forward_context(None, default_vllm_config):
+        output = Qwen4ExpForCausalLM.forward(model, None, torch.arange(256))
+        assert "qwen4_hc_gate" not in get_forward_context().additional_kwargs
+        torch.testing.assert_close(output, expected[1], atol=0, rtol=0)
+        torch.testing.assert_close(workspace, expected[0], atol=0, rtol=0)
+        _hc_decode_mix(*args)
+        torch.testing.assert_close(workspace, expected[0], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("preserve_compiled_graph", [False, True])
 @torch.inference_mode()
 def test_hc_compiled_decode_dispatches_on_runtime_rows(
@@ -343,6 +396,58 @@ def test_gguf_f16_gdn_out_proj_gemv_matches_mm(tokens: int, rows: int, cols: int
         torch.testing.assert_close(actual, reference, atol=0, rtol=0)
     used_gemv = any("qwen4_exp_gemv_gfx906" in e.key for e in profile.key_averages())
     assert not used_gemv
+
+
+@pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 wave64 dot2")
+@torch.inference_mode()
+def test_planar_gdn_q8_preserves_fp16_projection(default_vllm_config):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.model_loader.gguf_adapters import Qwen4ExpGGUFAdapter
+
+    text = SimpleNamespace(
+        hidden_size=2048,
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+    )
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(get_text_config=lambda: text),
+        dtype=torch.float16,
+        enable_sleep_mode=False,
+        original_max_model_len=-1,
+    )
+    torch.manual_seed(7319)
+    blocks = torch.randint(0, 256, (2048, 128, 34), dtype=torch.uint8)
+    blocks[..., :2].view(torch.float16).uniform_(-0.0002, 0.0002)
+    name = "model.layers.0.linear_attn.out_proj.qweight"
+    weights = [
+        (name + "_type", torch.tensor(WeightType.Q8_0)),
+        (name, blocks.view(2048, -1)),
+    ]
+    adapter = Qwen4ExpGGUFAdapter()
+    restored = dict(adapter.transform_weights(iter(weights), config))
+    assert int(restored[name + "_type"]) == WeightType.F16
+    packed = restored[name].cuda()
+    assert packed.dtype == torch.int8 and packed.nbytes == blocks.nbytes
+    config.original_max_model_len = 4096
+    dense = dict(adapter.transform_weights(iter(weights), config))[name].cuda()
+    assert dense.dtype == torch.float16
+    assert torch.equal(torch.ops._rocm_C.gfx906_gdn_q8_unpack(packed), dense)
+
+    def project(x, weight):
+        return _fused_mul_mat_gguf(x, weight, WeightType.F16)
+
+    compiled = torch.compile(project, backend="eager", fullgraph=True, dynamic=True)
+    for tokens in (0, 1, 2, 3, 4, 5, 8, 9, 32, 33, 8192):
+        x = torch.randn(tokens, 4096, device="cuda", dtype=torch.float16)
+        expected = project(x, dense)
+        assert torch.equal(project(x, packed), expected)
+        if tokens in (3, 33):
+            assert torch.equal(compiled(x, packed), expected)
+    x = torch.randn(3, 4104, device="cuda", dtype=torch.float16)[:, 1:4097]
+    assert torch.equal(project(x, packed), project(x, dense))
 
 
 @pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 wave64 dot2")

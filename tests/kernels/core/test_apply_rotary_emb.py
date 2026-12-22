@@ -227,6 +227,29 @@ def test_apply_rotary_emb_xpu_matches_native(
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm vision kernel")
+@pytest.mark.parametrize("heads,dim", [(18, 64), (15, 80)])
+@pytest.mark.parametrize("angle_dtype", [torch.float32, torch.float16])
+def test_packed_neox_rope_matches_fp16_vision(heads, dim, angle_dtype):
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+    from vllm.model_executor.layers.rotary_embedding.packed_qk_rope import (
+        packed_neox_rope_,
+    )
+
+    rng = torch.Generator(device="cuda").manual_seed(42)
+    qkv = torch.randn(
+        257, 3, heads, dim, device="cuda", dtype=torch.half, generator=rng
+    )
+    angles = torch.randn(257, dim // 2, device="cuda", generator=rng)
+    cos = angles.cos().to(angle_dtype)
+    sin = angles.sin().to(angle_dtype)
+    expected = ApplyRotaryEmb.forward_static(qkv[:, :2].transpose(0, 1), cos, sin)
+    values = qkv[:, 2].clone()
+    packed_neox_rope_(qkv, cos, sin)
+    torch.testing.assert_close(qkv[:, :2].transpose(0, 1), expected, atol=0, rtol=0)
+    torch.testing.assert_close(qkv[:, 2], values, atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only test.")
 @pytest.mark.parametrize("num_tokens", [257, 2304])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

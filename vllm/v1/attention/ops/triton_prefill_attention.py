@@ -353,7 +353,6 @@ def context_attention_fwd(
     if sinks is not None:
         assert sinks.shape[0] == head, "Sinks must be num_query_heads size"
 
-    grid = (batch, head, triton.cdiv(max_input_len, BLOCK))
     num_warps = 4 if Lk <= 64 else 8
 
     # BLOCK_M, num_warps and num_stages stay at the shared defaults; min()
@@ -367,7 +366,17 @@ def context_attention_fwd(
     BLOCK_DMODEL_TAIL = 0
     HEAD_STRIDE_ALIGNED_8 = False
 
-    if on_gfx1151() and q.dtype in (torch.bfloat16, torch.float16):
+    split_vit = False
+    if current_platform.is_rocm() and not is_causal and Lk == 72:
+        from vllm.platforms.rocm import on_gfx906
+
+        split_vit = (
+            on_gfx906()
+            and q.dtype == torch.float16
+            and triton.cdiv(max_input_len, 32) <= 65535
+        )
+
+    if split_vit or (on_gfx1151() and q.dtype in (torch.bfloat16, torch.float16)):
         # Cover the head dim as a power-of-2 main block plus a power-of-2 tail
         # instead of padding up to next_power_of_2: 72 runs the dots over
         # 64 + 16 = 80 lanes rather than 128. Only taken when it narrows the
@@ -387,17 +396,20 @@ def context_attention_fwd(
             and o.stride(1) % 8 == 0
         )
 
-        # The 64 + 16 head dims (72 SigLIP/Qwen3-VL, 80 Qwen2.5-VL) are faster
-        # on a narrower KV tile than _prefer_narrow_kv_tile picks, with 4 warps
-        # -- but only once the loads above are vectorized. A padded head
-        # stride cannot assert the alignment, and without it the narrow tile
-        # measures ~9% slower than the wider one.
-        if HEAD_STRIDE_ALIGNED_8 and (BLOCK_DMODEL, BLOCK_DMODEL_TAIL) == (64, 16):
+        if split_vit:
+            # A full query tile spills over 4 KiB per lane on gfx906.
+            # Keep the KV tile and its reduction order for FP16 vision.
+            BLOCK, num_warps = 32, 4
+        elif HEAD_STRIDE_ALIGNED_8 and (BLOCK_DMODEL, BLOCK_DMODEL_TAIL) == (64, 16):
+            # On gfx1151, 72 and 80 benefit from a narrower KV tile with
+            # vectorized loads. A padded head stride loses that alignment
+            # and makes the narrow tile ~9% slower.
             BLOCK_N, num_warps = 16, 4
 
     sliding_window_q = sliding_window_q if sliding_window_q is not None else 0
     sliding_window_k = sliding_window_k if sliding_window_k is not None else 0
 
+    grid = (batch, head, triton.cdiv(max_input_len, BLOCK))
     _fwd_kernel[grid](
         q,
         k,
