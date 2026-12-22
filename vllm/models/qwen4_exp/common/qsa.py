@@ -128,7 +128,14 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         prefill = None
         prefill_row_bound = 0
         if num_prefills and not self.stage_full_prefix:
-            prefill_row_bound = num_prefills * common_attn_metadata.max_seq_len
+            # Long decodes use the hot cache, not the prefill staging buffer.
+            bounds = common_attn_metadata.seq_lens_cpu_upper_bound
+            if num_decodes and bounds is not None:
+                prefill_row_bound = int(
+                    bounds[num_decodes : common_attn_metadata.num_reqs].sum()
+                )
+            else:
+                prefill_row_bound = num_prefills * common_attn_metadata.max_seq_len
         if num_prefills and self.stage_full_prefix:
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None

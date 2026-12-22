@@ -48,9 +48,14 @@ requires_qsa_kernels = pytest.mark.skipif(
 )
 
 
-def _tiered_cache(host, registered, states, group=None, stride=8):
+def _tiered_cache(
+    host, registered, states, group=None, stride=8, top_k=4, verify_rows=2
+):
+    capacity = top_k * verify_rows
     runtime = HiSparseRuntime(
-        ResolvedHiSparseConfig(top_k=4, device_buffer_size=8, max_union_rows=8),
+        ResolvedHiSparseConfig(
+            top_k=top_k, device_buffer_size=capacity, max_union_rows=capacity
+        ),
         max_num_reqs=2,
         row_width=host.shape[1],
         kv_dtype=host.dtype,
@@ -62,18 +67,25 @@ def _tiered_cache(host, registered, states, group=None, stride=8):
     runtime.bind_source_cache(host, registered_host_pool=registered)
     handle = HiSparseCacheHandle(runtime)
     # Resident and hot pages interleave with a second layer in the same slab.
+    pages = (capacity + 3) // 4
+    blocks = 8 + 2 * pages
     backing = torch.zeros(
-        8 * stride * host.stride(0) * host.element_size(),
+        blocks * stride * host.stride(0) * host.element_size(),
         dtype=torch.uint8,
         device="cuda",
     )
     layout = dict(
-        byte_offset=0, block_stride=backing.numel() // 8, num_blocks=8, block_size=4
+        byte_offset=0,
+        block_stride=backing.numel() // blocks,
+        num_blocks=blocks,
+        block_size=4,
     )
     runtime.bind_hot_cache(
         backing,
         **layout,
-        block_table=torch.tensor([[2, 1], [4, 3]], device="cuda", dtype=torch.int32),
+        block_table=torch.arange(8, blocks, device="cuda", dtype=torch.int32)
+        .view(2, pages)
+        .flip(1),
     )
     handle.bind_cache(
         backing,
@@ -420,8 +432,10 @@ def test_hisparse_ordered_prefill_preserves_reduction_groups(monkeypatch):
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("rows", [1728, 4032, 4095, 4096, 4097])
-def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
+@pytest.mark.parametrize(
+    "rows,decodes", [(1728, 0), (4032, 0), (4095, 0), (4096, 0), (4097, 0), (4035, 3)]
+)
+def test_hisparse_window_head_pass_matches_row_stream(rows, decodes, monkeypatch):
     """Cross both shared and private overflow with distinct K/V heads."""
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
     from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAHiSparseMetadata
@@ -433,7 +447,12 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
         set_random_seed(510)
         host = pool.view(torch.float16).view(64, 1024).normal_()
         requests = torch.zeros(rows, dtype=torch.int32, device="cuda")
-        cache = _tiered_cache(host, registered, requests[:2], stride=6)
+        states = requests.new_tensor([1, 0] if decodes else [0, 1])
+        if decodes:
+            requests[decodes:] = 1
+        cache = _tiered_cache(
+            host, registered, states, stride=6, top_k=129, verify_rows=3
+        )
         cache.all_context_pages_resident = False
         cache.view.cache[5].normal_()
         # Only the selected logical pages need source payloads.
@@ -441,6 +460,8 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
         source[0, [0, 1, 16383, 16384, 20480, 20481]] = requests.new_tensor(
             [1, 2, 3, 4, 5, 6]
         )
+        if decodes:
+            source = torch.cat([source.new_full(source.shape, 7), source])
         cache.source_block_table = source
         selected = requests.new_full((rows, 129), -1)
         selected[:, :8] = torch.arange(8, device="cuda")
@@ -448,17 +469,22 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
         selected[:, 16:20] = torch.arange(81924, 81928, device="cuda")
         selected[1::2, 12:16] = torch.arange(81920, 81924, device="cuda")
         selected[0].fill_(-1)
+        if decodes:
+            selected[:decodes, 4:] = -1
+            selected[:decodes, :4] = torch.arange(4, device="cuda")
         metadata = Qwen4ExpQSAHiSparseMetadata(
             num_actual_tokens=rows,
-            max_query_len=rows,
+            max_query_len=rows - decodes,
             block_table=source,
             slot_mapping=requests.new_empty(0),
-            num_reqs=1,
-            num_decodes=0,
-            num_decode_tokens=0,
+            num_reqs=source.shape[0],
+            num_decodes=source.shape[0] - 1,
+            num_decode_tokens=decodes,
             block_size=4,
             req_id_per_token=requests,
-            query_start_loc=requests.new_tensor([0, rows]),
+            query_start_loc=requests.new_tensor(
+                [0, decodes, rows] if decodes else [0, rows]
+            ),
             prefill=None,
             prefill_row_bound=98304,
         )
@@ -475,11 +501,11 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
             caches=[cache],
             prefill_stream=torch.Stream(device="cuda"),
         )
-        cache.prepare_group_for_batch(metadata)
         impl = Qwen4ExpQSAImpl(16, 256, 256**-0.5, 2, "float16")
         query = torch.randn(rows, 16, 256, device="cuda", dtype=torch.float16)
 
         def run():
+            cache.prepare_group_for_batch(metadata)
             return impl.forward(
                 layer,
                 query,
@@ -491,7 +517,7 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
             )
 
         actual = run()
-        sample = torch.tensor([rows - 2], device="cuda")
+        sample = torch.tensor([1, rows - 2] if decodes else [rows - 2], device="cuda")
         impl.draft_rows = sample
         draft = run()
         torch.testing.assert_close(draft[sample], actual[sample], rtol=0, atol=0)
