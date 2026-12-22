@@ -14,9 +14,11 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlockCopy,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     HiSparseHotManager,
     HiSparseResidentManager,
     HiSparseSourceManager,
+    MambaManager,
     SingleTypeKVCacheManager,
 )
 from vllm.v1.hisparse.types import (
@@ -28,6 +30,7 @@ from vllm.v1.hisparse.types import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroupRole,
 )
 from vllm.v1.request import Request
 
@@ -70,6 +73,7 @@ class _HiSparseRequestState:
     # synced_pages, except the stale pages changed since it was sent.
     synced_pages: int = 0
     stale_pages: set[int] = field(default_factory=set)
+    decode_limit: int = 0
 
 
 @dataclass(slots=True)
@@ -126,6 +130,16 @@ class HiSparseCoordinator:
                 manager.coordinator = self
         self.resident_managers = tuple(resident_managers)
         self.hot_managers = tuple(hot_managers)
+        self.mamba_managers = tuple(
+            m for m in managers if isinstance(m, MambaManager) and m.prefix_caching
+        )
+        self.indexers = tuple(
+            m
+            for group, m in zip(groups, managers)
+            if group.role is KVCacheGroupRole.HISPARSE_INDEXER
+        )
+        self.num_rings = sum(isinstance(m, CircularBufferManager) for m in managers)
+        self.max_model_len = max_model_len
         self.host_manager: HiSparseSourceManager | None = None
         self.host_group_id: int | None = None
         self.max_spill_pages = 0
@@ -202,6 +216,61 @@ class HiSparseCoordinator:
             len(manager.req_to_blocks.get(request_id, ()))
             for manager in self.resident_managers
         )
+
+    def _decode_limit(self, request: Request) -> int:
+        """Look one scheduler block ahead even if max_tokens spans the model."""
+        end = min(
+            request.num_prompt_tokens + request.max_tokens,
+            request.num_tokens + self.resident_managers[0].scheduler_block_size,
+        )
+        return min(self.max_model_len, end + self.import_step_tokens)
+
+    def _resident_budget(self, limit: int) -> int:
+        """Peak resident pages and recurrent states before switching to Hot."""
+        resident = self.resident_managers[0]
+        pages = min(
+            cdiv(limit, resident.block_size),
+            resident.max_admission_blocks_per_request,
+            ACTIVE_TAIL_PAGES + cdiv(self.hot_cost, len(self.resident_managers)),
+        )
+        budget = pages * len(self.resident_managers) + self.num_rings
+        for indexer in self.indexers:
+            budget += cdiv(min(limit, pages * resident.block_size), indexer.block_size)
+        for manager in self.mamba_managers:
+            # Current and predecessor, plus a pinned resume state when the
+            # common grid or speculative verification can lag by a block.
+            hold = manager.keep_decode_resume_state and (
+                manager.scheduler_block_size > manager.block_size
+                or manager.num_speculative_blocks > 0
+            )
+            states = min(
+                cdiv(limit, manager.block_size),
+                2 + int(hold or manager.has_prefill_checkpoint_blocks),
+            )
+            budget += states + manager.num_speculative_blocks
+        return budget
+
+    def admission_blocks(self, request: Request, prompt_blocks: int) -> int:
+        """Leave room for in-flight requests to cross decode boundaries."""
+        if request.request_id in self.request_states or not self.request_states:
+            return prompt_blocks
+        reserved = 0
+        for req_id, state in self.request_states.items():
+            if not state.decode_limit or self._can_read_from_host(req_id):
+                continue
+            budget = self._resident_budget(state.decode_limit)
+            pages = self._num_resident_pages(req_id)
+            held = pages * len(self.resident_managers) + self.num_rings
+            held += sum(len(m.req_to_blocks.get(req_id, ())) for m in self.indexers)
+            if held >= budget:
+                continue
+            for manager in self.mamba_managers:
+                held += sum(
+                    not block.is_null for block in manager.req_to_blocks.get(req_id, ())
+                )
+            reserved += max(0, budget - held)
+        incoming = self._resident_budget(self._decode_limit(request))
+        return reserved + max(prompt_blocks, incoming)
 
     def _get_request_state(self, request_id: str) -> _HiSparseRequestState:
         state = self.request_states.get(request_id)
@@ -613,7 +682,10 @@ class HiSparseCoordinator:
             len(request.block_hashes) * manager.block_pool.hash_block_size,
         )
         request_id = request.request_id
-        self._get_request_state(request_id).publication = _PendingPublication(
+        state = self._get_request_state(request_id)
+        if self.mamba_managers and self.resident_managers:
+            state.decode_limit = self._decode_limit(request)
+        state.publication = _PendingPublication(
             request=request,
             num_computed_tokens=num_computed_tokens,
             num_pages=num_computed_tokens // manager.block_size,
@@ -1185,4 +1257,6 @@ def get_hisparse_coordinator(
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
+    if coordinator.mamba_managers and coordinator.resident_managers:
+        kv_cache_manager.admission_blocks = coordinator.admission_blocks
     return coordinator
