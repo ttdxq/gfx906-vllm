@@ -2215,6 +2215,86 @@ def test_auto_prefill_shares_one_mixed_budget():
     assert sorted(output.num_scheduled_tokens.values()) == [1, 128, 384]
 
 
+def test_auto_hisparse_interleaves_long_prefills_with_decode():
+    scheduler = create_scheduler(max_num_batched_tokens=1024)
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 1024
+    scheduler.has_mamba_layers = True
+
+    def step():
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=list(scheduled),
+                sampled_token_ids=[
+                    [] if scheduler.requests[r].is_prefill_chunk else [1]
+                    for r in scheduled
+                ],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        return scheduled
+
+    for req in create_requests(
+        num_requests=3, num_tokens=1152, max_tokens=400, req_ids=["a", "b", "c"]
+    ):
+        scheduler.add_request(req)
+    assert step() == {"a": 1024}
+    # Keep the long tail separate from the next prompt's first chunk.
+    assert step() == {"a": 128}
+    assert step() == {"a": 1}
+    assert step() == {"a": 1}
+    # A backlog must neither disable decode progress nor starve prefill.
+    for _ in range(256):
+        scheduled = step()
+        assert scheduled["a"] == 1
+        if "b" in scheduled:
+            break
+    assert 0 < scheduled["b"] < 512
+    assert "c" not in scheduled
+    assert step() == {"a": 1}
+    scheduler.finish_requests(["a"], RequestStatus.FINISHED_ABORTED)
+    assert step() == {"b": 1024}
+
+
+@pytest.mark.parametrize("interval,length", [(1, 1152), (1, 64), (2, 64)])
+def test_auto_hisparse_prefill_boundary(interval, length):
+    scheduler = create_scheduler(max_num_batched_tokens=1024)
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.scheduler_config.prefill_schedule_interval = interval
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 1024
+    scheduler.has_mamba_layers = True
+    (long,) = create_requests(num_requests=1, num_tokens=1152, req_ids=["long"])
+    scheduler.add_request(long)
+    assert scheduler.schedule().num_scheduled_tokens == {"long": 1024}
+    (other,) = create_requests(num_requests=1, num_tokens=length, req_ids=["other"])
+    scheduler.add_request(other)
+    expected = {"long": 128}
+    if interval > 1:
+        # An explicit schedule retains the caller's chunking policy.
+        expected["other"] = length
+    assert scheduler.schedule().num_scheduled_tokens == expected
+
+
+def test_auto_hisparse_interval_counts_active_decoders():
+    from vllm.v1.core.sched.prefill_utils import hisparse_prefill_budget
+
+    scheduler = create_scheduler(max_num_batched_tokens=1024)
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 1024
+    scheduler.has_mamba_layers = True
+    for request in create_requests(num_requests=4, num_tokens=16):
+        scheduler.add_request(request)
+    scheduler.schedule()
+    scheduler.current_step = 64
+    assert hisparse_prefill_budget(scheduler, 512, 1) == 0
+    scheduler.current_step += 1
+    assert hisparse_prefill_budget(scheduler, 512, 1) == 128
+
+
 def test_long_prefill_threshold_ignored_when_alone():
     """A lone long prefill is not capped by the threshold: it has no other
     request to starve."""

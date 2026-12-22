@@ -7,6 +7,38 @@ from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+
+def hisparse_prefill_budget(
+    scheduler: "Scheduler", mixed_budget: int | None, last_step: int
+) -> int | None:
+    """Return the long-prompt quota, or None to use ordinary batching.
+
+    A second prompt forces host-backed attention out of its single-request
+    staging window. Give decoders a bounded turn between these chunks even
+    under backlog. With no active decode, keep the full prefill throughput.
+    """
+    if (
+        scheduler.kv_cache_config.hisparse_host_num_blocks is None
+        or not scheduler.has_mamba_layers
+        or scheduler.use_pp
+        or scheduler.scheduler_config.prefill_schedule_interval != 1
+    ):
+        return None
+    if mixed_budget is None:
+        return scheduler.max_num_scheduled_tokens
+    if last_step:
+        # Scale the interval down with concurrent decode work. In-flight
+        # completions cannot make progress and must never hold up a prompt.
+        decoders = sum(
+            not r.is_prefill_chunk and not scheduler._needs_no_more_steps(r)
+            for r in scheduler.running
+        )
+        if decoders and (scheduler.current_step - last_step) * decoders < 256:
+            return 0
+    chunk = max(scheduler.block_size, scheduler.max_num_scheduled_tokens // 8)
+    return min(mixed_budget, chunk)
 
 
 class WaitingPrefillEstimator:
