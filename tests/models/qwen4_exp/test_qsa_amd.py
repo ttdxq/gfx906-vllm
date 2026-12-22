@@ -334,9 +334,13 @@ def test_ordered_prefill_device(arch, allocator, capturing, eligible, monkeypatc
     [
         ((1024, 16, 256), 2, torch.float16, True),
         ((8192, 16, 256), 2, torch.float16, True),
-        ((1023, 16, 256), 2, torch.float16, False),
+        ((512, 16, 256), 2, torch.float16, False),
+        ((513, 16, 256), 2, torch.float16, True),
+        ((1023, 16, 256), 2, torch.float16, True),
         ((8193, 16, 256), 2, torch.float16, False),
         ((1024, 8, 256), 1, torch.float16, False),
+        ((512, 8, 256), 1, torch.float16, False),
+        ((576, 8, 256), 1, torch.float16, False),
         ((4096, 8, 256), 1, torch.float16, False),
         ((4097, 8, 256), 1, torch.float16, False),
         ((8192, 8, 256), 1, torch.float16, False),
@@ -353,7 +357,7 @@ def test_ordered_prefill_geometry(shape, kv_heads, dtype, eligible, monkeypatch)
     q = torch.empty(shape, device="meta", dtype=q_dtype)
     kv = torch.empty(1, 1, 1024, device="meta", dtype=dtype)
     assert qsa_ops.supports_qsa_window(q, kv, kv_heads) == eligible
-    head_pass = shape[1:] == (8, 256) and 1024 <= shape[0] <= 8192 and kv_heads == 1
+    head_pass = shape[1:] == (8, 256) and 512 < shape[0] <= 8192 and kv_heads == 1
     assert qsa_ops.supports_qsa_window(q, kv, kv_heads, staged=True) == (
         eligible or head_pass
     )
