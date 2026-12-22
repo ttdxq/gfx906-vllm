@@ -334,7 +334,10 @@ def test_ordered_prefill_device(arch, allocator, capturing, eligible, monkeypatc
     [
         ((1024, 16, 256), 2, torch.float16, True),
         ((8192, 16, 256), 2, torch.float16, True),
-        ((512, 16, 256), 2, torch.float16, False),
+        ((256, 16, 256), 2, torch.float16, False),
+        ((257, 16, 256), 2, torch.float16, True),
+        ((320, 16, 256), 2, torch.float16, True),
+        ((512, 16, 256), 2, torch.float16, True),
         ((513, 16, 256), 2, torch.float16, True),
         ((1023, 16, 256), 2, torch.float16, True),
         ((8193, 16, 256), 2, torch.float16, False),
@@ -437,7 +440,8 @@ def test_hisparse_ordered_prefill_preserves_reduction_groups(monkeypatch):
 
 @requires_qsa_kernels
 @pytest.mark.parametrize(
-    "rows,decodes", [(1728, 0), (4032, 0), (4095, 0), (4096, 0), (4097, 0), (4035, 3)]
+    "rows,decodes",
+    [(1728, 0), (4032, 0), (4095, 0), (4096, 0), (4097, 0), (4035, 3), (323, 3)],
 )
 def test_hisparse_window_head_pass_matches_row_stream(rows, decodes, monkeypatch):
     """Cross both shared and private overflow with distinct K/V heads."""
@@ -454,8 +458,10 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, decodes, monkeypatch
         states = requests.new_tensor([1, 0] if decodes else [0, 1])
         if decodes:
             requests[decodes:] = 1
+        # The short tail still needs enough selections to amortize staging.
+        width = 2051 if rows - decodes <= 512 else 129
         cache = _tiered_cache(
-            host, registered, states, stride=6, top_k=129, verify_rows=3
+            host, registered, states, stride=6, top_k=width, verify_rows=3
         )
         cache.all_context_pages_resident = False
         cache.view.cache[5].normal_()
@@ -467,7 +473,7 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, decodes, monkeypatch
         if decodes:
             source = torch.cat([source.new_full(source.shape, 7), source])
         cache.source_block_table = source
-        selected = requests.new_full((rows, 129), -1)
+        selected = requests.new_full((rows, width), -1)
         selected[:, :8] = torch.arange(8, device="cuda")
         selected[:, 8:16] = torch.arange(65532, 65540, device="cuda")
         selected[:, 16:20] = torch.arange(81924, 81928, device="cuda")

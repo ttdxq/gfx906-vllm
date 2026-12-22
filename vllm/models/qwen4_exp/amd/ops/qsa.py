@@ -1834,8 +1834,9 @@ def supports_qsa_window(
 ) -> bool:
     return (
         q.ndim == 3
-        # Even the one-KV-head pass must use a single split.
-        and 512 < q.shape[0] <= 8192
+        # Each pass must use the single-split 16-column reduction.
+        and q.shape[0] * kv_heads > 512
+        and q.shape[0] <= 8192
         and (kv_heads == 2 or (staged and kv_heads == 1))
         and q.shape[1:] == (8 * kv_heads, 256)
         and q.dtype == kv.dtype == torch.float16

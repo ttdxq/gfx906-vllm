@@ -751,7 +751,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 metadata.prefill_row_bound,
                 16,
                 (self.num_heads, self.head_size + 4),
-                split_heads=True,
+                # Short tails need both KV heads in the same pass.
+                split_heads=query.shape[0] - decodes > 512,
             )
         if workspace is not None:
             # The indexer emits complete groups in position order, followed
