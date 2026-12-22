@@ -1171,15 +1171,16 @@ def test_q8_0_mmq_full_tiles_match_partial_batch(tokens, rows, cols):
 def test_small_planar_mmq_matches_full_tile(qtype):
     """Partial activation tiles must preserve the full MMQ dot-product order."""
     torch.manual_seed(431)
-    for rows, cols in ((512, 512), (544, 2048), (2048, 4096)):
-        data = np.tile(_quantized_test_rows(qtype, 512, cols), (4, 1))[:rows]
+    for rows, cols in ((512, 512), (544, 2048), (2048, 4096), (8224, 2048)):
+        repeats = (rows + 511) // 512
+        data = np.tile(_quantized_test_rows(qtype, 512, cols), (repeats, 1))[:rows]
         raw = torch.tensor(data, device="cuda")
         packed = torch.ops._C.ggml_planar_pack(raw, int(qtype), rows, cols)
         _TEST_WEIGHT_STORAGE.extend([raw, packed])
         x = torch.randn(64, cols, device="cuda", dtype=torch.float16)
         x[8::7].zero_()
         expected = ops.ggml_mul_mat_a8(packed, x, int(qtype), rows)
-        for tokens in (8, 9, 12, 16, 23, 32, 33):
+        for tokens in (8, 9, 12, 16, 23, 24, 25, 32, 33):
             actual = ops.ggml_mul_mat_a8(packed, x[:tokens], int(qtype), rows)
             torch.testing.assert_close(actual, expected[:tokens], atol=0, rtol=0)
 
