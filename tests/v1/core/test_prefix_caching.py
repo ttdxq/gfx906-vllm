@@ -1675,6 +1675,21 @@ def test_hisparse_resident_request_can_grow_without_hot_capacity():
     assert manager.get_block_ids(request.request_id)[3] == []
 
 
+def test_hisparse_short_decode_keeps_resident_pages_under_pressure():
+    """The active tail cannot fund a hot buffer even after write-back."""
+    manager = make_hisparse_kv_cache_manager(10, 16, num_resident_groups=3)
+    req = make_request("short", list(range(24)), HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, req, 24) is not None
+    _publish_hisparse_pages(manager)
+    req.num_computed_tokens = 24
+    req.append_output_token_ids(55)
+    assert _allocate_scheduled(manager, req, 1) is not None
+    assert manager.block_pool.get_num_free_blocks() == 1
+    assert get_hisparse_coordinator(manager).all_context_pages_resident(
+        (("short", 24, 1),)
+    )
+
+
 def test_hisparse_capacity_query_does_not_require_hot_blocks():
     """A read-only capacity query must not mutate hot-block requirements."""
     manager = make_hisparse_kv_cache_manager(16, 16)

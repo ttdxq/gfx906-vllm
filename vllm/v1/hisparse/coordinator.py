@@ -159,8 +159,10 @@ class HiSparseCoordinator:
             self.max_spill_pages = max_model_len // resident_block_size
             # Requests start reading from host once the shared pool runs this
             # low, so admissions find evictable pages rather than pinned ones.
-            hot_cost = sum(manager.blocks_per_request for manager in hot_managers)
-            self.transition_watermark = max(hot_cost, kv_cache_config.num_blocks // 10)
+            self.hot_cost = sum(m.blocks_per_request for m in hot_managers)
+            self.transition_watermark = max(
+                self.hot_cost, kv_cache_config.num_blocks // 10
+            )
 
         # Host copies handed to the worker, by destination block id, until it
         # reports having run them.
@@ -536,9 +538,11 @@ class HiSparseCoordinator:
         state = self._get_request_state(request_id)
         self._adopt_pending_copies(request_id, state)
         if not self._can_read_from_host(request_id):
-            if (
+            # A low watermark alone must not force every short request to buy
+            # a hot region larger than the resident pages it could release.
+            if not self._fills_admission_window(request_id) and (
                 self.gpu_pool.get_num_free_blocks() >= self.transition_watermark
-                and not self._fills_admission_window(request_id)
+                or self.get_num_reclaimable_blocks(request_id) <= self.hot_cost
             ):
                 return
             for manager in self.hot_managers:
