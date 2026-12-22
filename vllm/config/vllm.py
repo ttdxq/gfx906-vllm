@@ -3033,7 +3033,13 @@ class VllmConfig:
             if (
                 not legacy_sizes
                 and not uses_split_sizes
-                and self.speculative_config is None
+                and (
+                    self.speculative_config is None
+                    or (
+                        self.speculative_config.method == "mtp"
+                        and len(target_query_lens) == 1
+                    )
+                )
                 and compilation_config.cudagraph_mode.decode_mode()
                 == CUDAGraphMode.FULL
                 and self.model_config.quantization == "gguf"
@@ -3044,9 +3050,11 @@ class VllmConfig:
                 from vllm.platforms.rocm import on_gfx906
 
                 if on_gfx906():
-                    # Avoid padding a small batch to eight routed rows. Keep
-                    # the prefill grid and the decode memory ceiling intact.
-                    limit = min(8, max_num_seqs, shared_max)
+                    # Preserve exact small batches through two 8-row tiles.
+                    # Rounding five MTP-2 requests up to six routes 18 rows
+                    # instead of 15 and adds a third projection tile.
+                    query_len = max(target_query_lens)
+                    limit = min(8, max_num_seqs, min(16, shared_max) // query_len)
                     decode_sizes = sorted(set(decode_sizes).union(range(1, limit + 1)))
         compilation_config.prefill_cudagraph_capture_token_sizes = prefill_sizes
         compilation_config.max_prefill_cudagraph_capture_tokens = max(
