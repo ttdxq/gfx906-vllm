@@ -420,7 +420,7 @@ def test_hisparse_ordered_prefill_preserves_reduction_groups(monkeypatch):
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("rows", [1728, 4032, 4096, 4097])
+@pytest.mark.parametrize("rows", [1728, 4032, 4095, 4096, 4097])
 def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
     """Cross both shared and private overflow with distinct K/V heads."""
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
