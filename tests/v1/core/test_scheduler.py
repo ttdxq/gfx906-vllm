@@ -2261,6 +2261,56 @@ def test_auto_hisparse_qsa_late_arrival_catches_up():
     assert abs(first.num_computed_tokens - second.num_computed_tokens) <= 32
 
 
+@pytest.mark.parametrize("count", [2, 4])
+def test_auto_hisparse_qsa_rotates_full_tiles_and_joins_tails(count):
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-Next-80B-A3B-Instruct",
+        max_model_len=131072,
+        skip_tokenizer_init=True,
+        max_num_batched_tokens=8192,
+        enable_prefix_caching=True,
+        kv_cache_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 32000
+    scheduler._qsa_windows = True
+    requests = create_requests(num_requests=count, num_tokens=94719, max_tokens=1)
+    scheduler.add_request(requests[0])
+    _model_output(scheduler, scheduler.schedule(), [[]])
+    for req in requests[1:]:
+        scheduler.add_request(req)
+    if count > 2:
+        for _ in range(10):
+            output = scheduler.schedule()
+            assert output.num_scheduled_tokens == {requests[0].request_id: 8192}
+            _model_output(scheduler, output, [[]])
+    output = scheduler.schedule()
+    assert len(output.num_scheduled_tokens) == count
+    group = requests if count == 2 else requests[1:]
+    _model_output(scheduler, output, [[]] * count)
+    if count > 2:
+        # Mamba clipped the head at its last cacheable position. Let it
+        # finish before rotating the rest of the queue.
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {requests[0].request_id: 15}
+        _model_output(scheduler, output, [[7]])
+    for _ in range(count * 13):
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens
+        assert 0 < sum(scheduled.values()) <= 8192
+        if any(not req.is_prefill_chunk for req in group):
+            assert all(not req.is_prefill_chunk for req in group)
+            assert len(scheduled) == len(group)
+            return
+        if min(r.num_tokens - r.num_computed_tokens for r in group) > 8192:
+            assert list(scheduled.values()) == [8192]
+        _model_output(scheduler, output, [[]] * len(scheduled))
+    pytest.fail("Long prompts did not finish together")
+
+
 @pytest.mark.parametrize("host_pages", [11842, 11841])
 def test_auto_hisparse_qsa_uses_long_tail_for_admission(host_pages):
     scheduler = create_scheduler(
@@ -2272,12 +2322,12 @@ def test_auto_hisparse_qsa_uses_long_tail_for_admission(host_pages):
     scheduler.has_mamba_layers = True
     scheduler._qsa_windows = True
     first, peer = create_requests(num_requests=2, num_tokens=94719)
-    for req in (first, peer):
-        scheduler.add_request(req)
+    scheduler.add_request(first)
     for _ in range(11):
         output = scheduler.schedule()
         assert output.num_scheduled_tokens == {first.request_id: 8192}
         _model_output(scheduler, output, [[]])
+    scheduler.add_request(peer)
     expected = {first.request_id: 4607}
     if host_pages == 11842:
         expected[peer.request_id] = 3585

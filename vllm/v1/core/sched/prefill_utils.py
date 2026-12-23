@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.math_utils import cdiv
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -43,8 +43,51 @@ def hisparse_prefill_budget(
     return min(mixed_budget, chunk)
 
 
+def _long_qsa_shares(group: list[Request], budget: int, block: int) -> dict[str, int]:
+    """Rotate whole chunks, leaving aligned stops for one joint final forward."""
+    head = group[0]
+    admitted = [r for r in group if r.status == RequestStatus.RUNNING]
+    if len(admitted) < 2:
+        # Keep the first response early under backlog. A fresh pair can
+        # start together, but do not hold up a prompt already well underway.
+        if len(group) == 2 and head.num_computed_tokens <= budget:
+            return {r.request_id: budget // 2 for r in group}
+        left = head.num_tokens - head.num_computed_tokens
+        peers = min(len(group) - 1, (budget - left) // block)
+        if peers <= 0:
+            return {}
+        quota = (budget - left) // peers
+        if peers > 1:
+            quota -= quota % block
+        shares = {r.request_id: quota for r in group[1 : peers + 1]}
+        shares[head.request_id] = left
+        return shares
+
+    # Never skip a running request in favour of a pending admission that
+    # could fail. Preserve a final slice of each prompt for joint decode.
+    remaining = {r.request_id: r.num_tokens - r.num_computed_tokens for r in admitted}
+    if sum(remaining.values()) <= budget:
+        return remaining
+    # The first prompt may have stopped at its last Mamba checkpoint on
+    # the admission step. Do not hold its short tail for a full peer prefill.
+    if remaining[head.request_id] <= budget and max(remaining.values()) > 2 * budget:
+        return {head.request_id: remaining[head.request_id]}
+    tail = budget // len(admitted)
+    shares = dict.fromkeys(remaining, 0)
+    for req in sorted(admitted, key=lambda r: remaining[r.request_id], reverse=True):
+        start = req.num_computed_tokens
+        stop = cdiv(req.num_tokens - tail, block) * block
+        end = min(stop, (start + budget) // block * block)
+        if end > start:
+            shares[req.request_id] = end - start
+            budget -= end - start
+        if budget < block:
+            break
+    return shares
+
+
 def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
-    """Share compact histories and fill spare tail capacity on larger ones."""
+    """Share compact histories and avoid repeated long-window scans."""
     budget = scheduler.max_num_scheduled_tokens
     block = scheduler.cache_config.block_size
     # Avoid narrow tiles that spend most of a step staging QSA histories.
@@ -68,17 +111,10 @@ def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
         if host_pages is not None and pages > host_pages:
             break
         group.append(request)
-        # For long histories, sharing every chunk repeatedly scans both
-        # windows. Give the head a full chunk and use only its spare tail
-        # capacity to begin the next prompt before decode starts.
-        if len(group) == 2 and max(r.num_prompt_tokens for r in group) > 65536:
-            head, peer = group
-            left = head.num_tokens - head.num_computed_tokens
-            if left > budget - block:
-                return {}
-            return {head.request_id: left, peer.request_id: budget - left}
     if len(group) < 2:
         return {}
+    if max(r.num_prompt_tokens for r in group) > 65536:
+        return _long_qsa_shares(group, budget, block)
     # The first request can be a full chunk ahead when peers arrive. Aim
     # for equal remaining work, preserving FCFS progress if admission fails.
     remaining = [r.num_tokens - r.num_computed_tokens for r in group]
