@@ -1956,6 +1956,8 @@ class MambaManager(SingleTypeKVCacheManager):
         self.keep_decode_resume_state = (
             self.enable_caching and self.retention_interval is not None
         )
+        # HiSparse can publish a completed boundary before request teardown.
+        self.evictable_decode_resume = False
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
@@ -2184,7 +2186,10 @@ class MambaManager(SingleTypeKVCacheManager):
             ):
                 # Hold one common-boundary state; `_remove_blocks_in_range`
                 # retires the previous one and the states in between.
-                self._decode_resume_blocks[request_id] = resume_idx
+                if self.evictable_decode_resume and blocks[resume_idx].block_hash:
+                    self._decode_resume_blocks.pop(request_id, None)
+                else:
+                    self._decode_resume_blocks[request_id] = resume_idx
         super().remove_skipped_blocks(
             request_id, processed_computed_tokens, num_prompt_tokens
         )
@@ -2554,6 +2559,13 @@ class MambaManager(SingleTypeKVCacheManager):
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
+        if self.evictable_decode_resume:
+            # remove_skipped_blocks only pins committed, full states. Once a
+            # subsequent token has completed, the worker reads a newer state.
+            # Publish before releasing the pin on the next retirement pass.
+            idx = self._decode_resume_blocks.get(request.request_id)
+            if idx is not None and idx < num_cached_blocks_before:
+                self._cache_decode_boundary(request, idx)
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
             partial_hash = self._cache_partial_tail_block(
@@ -2601,35 +2613,35 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return idx
 
+    def _cache_decode_boundary(self, request: Request, idx: int) -> None:
+        blocks = self.req_to_blocks.get(request.request_id, [])
+        num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
+        if (
+            idx < len(blocks)
+            and not blocks[idx].is_null
+            and blocks[idx].block_hash is None
+            and num_hashed_tokens >= (idx + 1) * self.block_size
+        ):
+            self.block_pool.cache_full_blocks(
+                request=request,
+                blocks=blocks,
+                num_cached_blocks=idx,
+                num_full_blocks=idx + 1,
+                block_size=self.block_size,
+                kv_cache_group_id=self.kv_cache_group_id,
+            )
+            self._record_tip(request.request_id, blocks[idx])
+
     def cache_blocks_on_free(self, request: Request) -> None:
-        """Cache the held latest decode-crossed boundary state and deprioritize
-        superseded states."""
+        """Cache the latest decode boundary and deprioritize superseded states."""
         if self.keep_decode_resume_state:
-            blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(
                 request.request_id,
                 max(0, request.num_computed_tokens - request.num_in_flight_tokens),
                 request.num_prompt_tokens,
             )
-            num_hashed_tokens = (
-                len(request.block_hashes) * self.block_pool.hash_block_size
-            )
-            if (
-                idx is not None
-                and idx < len(blocks)
-                and not blocks[idx].is_null
-                and blocks[idx].block_hash is None
-                and num_hashed_tokens >= (idx + 1) * self.block_size
-            ):
-                self.block_pool.cache_full_blocks(
-                    request=request,
-                    blocks=blocks,
-                    num_cached_blocks=idx,
-                    num_full_blocks=idx + 1,
-                    block_size=self.block_size,
-                    kv_cache_group_id=self.kv_cache_group_id,
-                )
-                self._record_tip(request.request_id, blocks[idx])
+            if idx is not None:
+                self._cache_decode_boundary(request, idx)
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 

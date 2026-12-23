@@ -74,6 +74,7 @@ class _HiSparseRequestState:
     synced_pages: int = 0
     stale_pages: set[int] = field(default_factory=set)
     decode_limit: int = 0
+    prefill_pending: bool = True
 
 
 @dataclass(slots=True)
@@ -133,6 +134,16 @@ class HiSparseCoordinator:
         self.mamba_managers = tuple(
             m for m in managers if isinstance(m, MambaManager) and m.prefix_caching
         )
+        for manager in self.mamba_managers:
+            # A full state must be hashable and retired before the next
+            # speculative boundary. Leave narrow or dense grids unchanged.
+            manager.evictable_decode_resume = (
+                manager.keep_decode_resume_state
+                and manager.scheduler_block_size > manager.block_size
+                and manager.block_size
+                > 2 * (1 + manager.num_speculative_blocks)
+                + manager.block_pool.num_hash_lookahead_tokens
+            )
         self.indexers = tuple(
             m
             for group, m in zip(groups, managers)
@@ -225,7 +236,7 @@ class HiSparseCoordinator:
         )
         return min(self.max_model_len, end + self.import_step_tokens)
 
-    def _resident_budget(self, limit: int) -> int:
+    def _resident_budget(self, limit: int, prefill_pending: bool) -> int:
         """Peak resident pages and recurrent states before switching to Hot."""
         resident = self.resident_managers[0]
         pages = min(
@@ -239,13 +250,20 @@ class HiSparseCoordinator:
         for manager in self.mamba_managers:
             # Current and predecessor, plus a pinned resume state when the
             # common grid or speculative verification can lag by a block.
-            hold = manager.keep_decode_resume_state and (
-                manager.scheduler_block_size > manager.block_size
-                or manager.num_speculative_blocks > 0
+            hold = (
+                manager.keep_decode_resume_state
+                and not manager.evictable_decode_resume
+                and (
+                    manager.scheduler_block_size > manager.block_size
+                    or manager.num_speculative_blocks > 0
+                )
             )
             states = min(
                 cdiv(limit, manager.block_size),
-                2 + int(hold or manager.has_prefill_checkpoint_blocks),
+                2
+                + int(
+                    hold or (prefill_pending and manager.has_prefill_checkpoint_blocks)
+                ),
             )
             budget += states + manager.num_speculative_blocks
         return budget
@@ -258,7 +276,7 @@ class HiSparseCoordinator:
         for req_id, state in self.request_states.items():
             if not state.decode_limit or self._can_read_from_host(req_id):
                 continue
-            budget = self._resident_budget(state.decode_limit)
+            budget = self._resident_budget(state.decode_limit, state.prefill_pending)
             pages = self._num_resident_pages(req_id)
             held = pages * len(self.resident_managers) + self.num_rings
             held += sum(len(m.req_to_blocks.get(req_id, ())) for m in self.indexers)
@@ -269,7 +287,7 @@ class HiSparseCoordinator:
                     not block.is_null for block in manager.req_to_blocks.get(req_id, ())
                 )
             reserved += max(0, budget - held)
-        incoming = self._resident_budget(self._decode_limit(request))
+        incoming = self._resident_budget(self._decode_limit(request), True)
         return reserved + max(prompt_blocks, incoming)
 
     def _get_request_state(self, request_id: str) -> _HiSparseRequestState:
@@ -685,6 +703,10 @@ class HiSparseCoordinator:
         state = self._get_request_state(request_id)
         if self.mamba_managers and self.resident_managers:
             state.decode_limit = self._decode_limit(request)
+            state.prefill_pending = (
+                request.num_computed_tokens - request.num_in_flight_tokens
+                <= request.num_prompt_tokens
+            )
         state.publication = _PendingPublication(
             request=request,
             num_computed_tokens=num_computed_tokens,

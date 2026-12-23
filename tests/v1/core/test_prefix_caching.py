@@ -1742,6 +1742,53 @@ def test_hisparse_admission_reserves_short_speculative_decode(capacity, admitted
     assert admit(second) is not None
 
 
+def test_hisparse_decode_resume_is_evictable_after_commit():
+    config = make_hisparse_kv_cache_config(64, 32)
+    _replace_group(config, 1, 32)
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["mamba"],
+            _mamba_layer(
+                block_size=16,
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                enable_prefix_caching=True,
+                num_speculative_blocks=2,
+            ),
+        )
+    )
+    _replace_group(config, 4, num_prefill_checkpoint_blocks=1)
+    manager = make_kv_cache_manager(
+        config, max_model_len=128, hash_block_size=16, retention_interval=0
+    )
+    mamba = get_hisparse_coordinator(manager).mamba_managers[0]
+    assert mamba.evictable_decode_resume
+    req = make_request("first", [1] * 18, 16, sha256)
+    assert _allocate_scheduled(manager, req, 18) is not None
+    _publish_hisparse_pages(manager)
+    blocks = mamba.req_to_blocks[req.request_id]
+    snapshot = blocks[1]
+    for pos in range(18, 78):
+        req.num_computed_tokens = pos
+        req.append_output_token_ids(pos)
+        manager.new_step_starts()
+        assert _allocate_scheduled(manager, req, 3, num_lookahead_tokens=2) is not None
+        _publish_hisparse_pages(manager)
+        assert sum(not b.is_null for b in blocks) <= 4
+        if pos == 31:
+            assert snapshot.block_hash is None
+        if pos == 32:
+            assert snapshot.ref_cnt == 1
+        if pos == 35:
+            assert blocks[1].is_null and snapshot.ref_cnt == 0
+            assert snapshot.block_hash_num_tokens == 32
+            assert manager.block_pool.get_cached_block(
+                req.block_hashes[1], [mamba.kv_cache_group_id]
+            ) == [snapshot]
+    manager.free(req)
+    assert manager.block_pool.get_num_free_blocks() == config.num_blocks - 1
+
+
 def test_hisparse_capacity_query_does_not_require_hot_blocks():
     """A read-only capacity query must not mutate hot-block requirements."""
     manager = make_hisparse_kv_cache_manager(16, 16)
