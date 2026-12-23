@@ -2410,6 +2410,35 @@ def test_auto_hisparse_interval_counts_active_decoders():
     assert hisparse_prefill_budget(scheduler, 512, 1) == 128
 
 
+@pytest.mark.parametrize("offset, length, first_chunk", [(0, 12, 16), (8, 16, 1023)])
+def test_auto_hisparse_qsa_limits_complete_media_refills(offset, length, first_chunk):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        max_model_len=4096,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 1024
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    (decode,) = create_requests(num_requests=1, num_tokens=16, req_ids=["decode"])
+    scheduler.add_request(decode)
+    _model_output(scheduler, scheduler.schedule(), [[7]])
+    (image,) = create_requests(
+        num_requests=1,
+        num_tokens=2048,
+        mm_positions=[[PlaceholderRange(offset=offset, length=length)]],
+        req_ids=["image"],
+    )
+    scheduler.add_request(image)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"decode": 1, "image": first_chunk}
+    assert output.scheduled_encoder_inputs == {"image": [0]}
+    _model_output(scheduler, output, [[7], []])
+    assert scheduler.schedule().num_scheduled_tokens == {"decode": 1}
+
+
 @pytest.mark.parametrize("image_offset, first_chunk", [(0, 1023), (1408, 128)])
 def test_auto_hisparse_mixed_prefill_only_exempts_chunks_with_media(
     image_offset: int, first_chunk: int

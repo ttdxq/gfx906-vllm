@@ -939,7 +939,8 @@ class Scheduler(SchedulerInterface):
                     request,
                     request.num_computed_tokens,
                     num_new_tokens,
-                    hisparse=long_chunk is not None,
+                    long_chunk,
+                    mixed_budget,
                 )
             ):
                 if (
@@ -1518,7 +1519,8 @@ class Scheduler(SchedulerInterface):
                         request,
                         num_computed_tokens,
                         min(num_new_tokens, request_token_budget),
-                        hisparse=long_chunk is not None,
+                        long_chunk,
+                        mixed_budget,
                     )
                     if (
                         long_chunk is not None

@@ -127,19 +127,43 @@ def can_limit_prefill(
     request: Request,
     start: int,
     num_tokens: int,
-    hisparse: bool,
+    long_chunk: int | None,
+    mixed_budget: int | None,
 ) -> bool:
-    """Keep a chunk that can reach encoder placeholders on the media path."""
+    """Limit mixed QSA chunks when their aligned quota fits whole media items."""
     if not request.has_encoder_inputs:
         return True
-    if not hisparse or scheduler.is_encoder_decoder or scheduler.is_mm_encoder_only:
+    if (
+        long_chunk is None
+        or scheduler.is_encoder_decoder
+        or scheduler.is_mm_encoder_only
+    ):
         return False
+    limit_media = scheduler._qsa_windows and mixed_budget is not None
+    if limit_media:
+        assert mixed_budget is not None
+        num_tokens = min(num_tokens, mixed_budget)
+        if request.num_prompt_tokens > scheduler.max_num_scheduled_tokens:
+            num_tokens = min(num_tokens, long_chunk)
+        if not num_tokens:
+            return True  # Decode-only turn. No placeholder will be consumed.
+        if (
+            scheduler.need_mamba_block_aligned_split
+            and start + num_tokens < request.num_tokens
+        ):
+            num_tokens -= (start + num_tokens) % scheduler.cache_config.block_size
+            if num_tokens <= 0:
+                return False
+    end = start + num_tokens
     lo, hi = get_mm_features_in_window(
         request.mm_features,
         start=start,
-        end=start + num_tokens + scheduler.num_prefill_lookahead,
+        end=end + scheduler.num_prefill_lookahead,
     )
-    return lo == hi
+    if lo == hi:
+        return True
+    last = request.mm_features[hi - 1].mm_position
+    return limit_media and last.offset + last.length <= end
 
 
 class WaitingPrefillEstimator:
