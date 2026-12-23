@@ -56,7 +56,12 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
-from vllm.v1.core.sched.prefill_utils import can_limit_prefill, hisparse_prefill_budget
+from vllm.v1.core.sched.prefill_utils import (
+    can_limit_prefill,
+    hisparse_prefill_budget,
+    qsa_prefill_shares,
+    qsa_refill_budget,
+)
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
@@ -436,6 +441,9 @@ class Scheduler(SchedulerInterface):
         # is disabled in this case.
         self.prefill_capacity_bound = False
         self._last_long_prefill_step = 0
+        self._qsa_windows = getattr(
+            vllm_config.model_config.hf_text_config, "model_type", None
+        ) in ("qwen4_exp", "qwen4_exp_text")
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -862,6 +870,17 @@ class Scheduler(SchedulerInterface):
                 self, mixed_budget, self._last_long_prefill_step
             )
 
+        shares: dict[str, int] = {}
+        pace_refills = long_chunk is not None and self._qsa_windows
+        if pace_refills:
+            if mixed_budget is None:
+                shares = qsa_prefill_shares(self)
+            else:
+                mixed_budget = min(
+                    mixed_budget, qsa_refill_budget(self, self._last_long_prefill_step)
+                )
+        prefill_slots = len(shares) or 1
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -927,11 +946,18 @@ class Scheduler(SchedulerInterface):
                     long_chunk is not None
                     and request.num_prompt_tokens > self.max_num_scheduled_tokens
                 ):
-                    if prefill_scheduled or not long_chunk:
+                    quota = shares.get(request.request_id, long_chunk)
+                    if (
+                        not prefill_slots
+                        or not quota
+                        or (prefill_scheduled and request.request_id not in shares)
+                    ):
                         req_index += 1
                         continue
                     long_prefill = True
-                    num_new_tokens = min(num_new_tokens, long_chunk)
+                    if mixed_budget is not None:
+                        quota = min(quota, mixed_budget)
+                    num_new_tokens = min(num_new_tokens, quota)
                 elif mixed_budget is not None:
                     num_new_tokens = min(num_new_tokens, mixed_budget)
 
@@ -1115,11 +1141,13 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             if long_prefill:
-                # A second prefill loses the single-request staging window,
-                # even on the last partial chunk of the previous prompt.
-                mixed_budget = 0
+                prefill_slots -= 1
+                if not prefill_slots:
+                    mixed_budget = 0
                 self._last_long_prefill_step = self.current_step
             elif mixed_budget is not None and request.is_prefill_chunk:
+                if pace_refills:
+                    self._last_long_prefill_step = self.current_step
                 mixed_budget = max(0, mixed_budget - num_new_tokens)
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
@@ -1497,10 +1525,16 @@ class Scheduler(SchedulerInterface):
                         and limit_prefill
                         and num_new_tokens > self.max_num_scheduled_tokens
                     ):
-                        if prefill_scheduled or scheduled_new_reqs or long_chunk == 0:
+                        if not prefill_slots or long_chunk == 0:
+                            break
+                        if (
+                            prefill_scheduled or scheduled_new_reqs
+                        ) and request_id not in shares:
                             break
                         long_prefill = True
-                        request_token_budget = min(request_token_budget, long_chunk)
+                        request_token_budget = min(
+                            request_token_budget, shares.get(request_id, long_chunk)
+                        )
 
                     # Pad new decode requests to uniform spec decoding size to
                     # preserve full cudagraph for this step.
@@ -1794,9 +1828,13 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 if long_prefill:
-                    mixed_budget = 0
+                    prefill_slots -= 1
+                    if not prefill_slots:
+                        mixed_budget = 0
                     self._last_long_prefill_step = self.current_step
                 elif mixed_budget is not None and not pad_spec_decode:
+                    if pace_refills:
+                        self._last_long_prefill_step = self.current_step
                     mixed_budget = max(0, mixed_budget - num_new_tokens)
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING

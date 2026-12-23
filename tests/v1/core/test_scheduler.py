@@ -2215,6 +2215,121 @@ def test_auto_prefill_shares_one_mixed_budget():
     assert sorted(output.num_scheduled_tokens.values()) == [1, 128, 384]
 
 
+@pytest.mark.parametrize("count", [2, 4, 8])
+def test_auto_hisparse_qsa_shares_long_prefill(count):
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B", max_num_batched_tokens=8192, max_model_len=32768
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    for req in create_requests(num_requests=count, num_tokens=16384):
+        scheduler.add_request(req)
+    slots = min(count, 4)
+    for _ in range(2 * slots):
+        output = scheduler.schedule()
+        assert list(output.num_scheduled_tokens.values()) == [8192 // slots] * slots
+        _model_output(
+            scheduler,
+            output,
+            [
+                [] if scheduler.requests[r].is_prefill_chunk else [1]
+                for r in output.num_scheduled_tokens
+            ],
+        )
+    assert len(scheduler.running) == slots
+    assert all(not req.is_prefill_chunk for req in scheduler.running)
+
+
+def test_auto_hisparse_qsa_late_arrival_catches_up():
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B", max_num_batched_tokens=8192, max_model_len=32768
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    first, second = create_requests(num_requests=2, num_tokens=16384)
+    scheduler.add_request(first)
+    _model_output(scheduler, scheduler.schedule(), [[]])
+    scheduler.add_request(second)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[first.request_id] > 0
+    assert output.num_scheduled_tokens[second.request_id] > 4096
+    _model_output(scheduler, output, [[], []])
+    assert abs(first.num_computed_tokens - second.num_computed_tokens) <= 32
+
+
+@pytest.mark.parametrize("host_pages", [11842, 11841])
+def test_auto_hisparse_qsa_uses_long_tail_for_admission(host_pages):
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B", max_num_batched_tokens=8192, num_blocks=30000
+    )
+    scheduler.max_model_len = 131072
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = host_pages
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    first, peer = create_requests(num_requests=2, num_tokens=94719)
+    for req in (first, peer):
+        scheduler.add_request(req)
+    for _ in range(11):
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {first.request_id: 8192}
+        _model_output(scheduler, output, [[]])
+    expected = {first.request_id: 4607}
+    if host_pages == 11842:
+        expected[peer.request_id] = 3585
+    assert scheduler.schedule().num_scheduled_tokens == expected
+
+
+def test_auto_hisparse_qsa_short_refill_leaves_decode_turns():
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B", max_num_batched_tokens=8192, max_model_len=16384
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    for length, name in [(1024, "decode"), (4096, "refill")]:
+        (req,) = create_requests(num_requests=1, num_tokens=length, req_ids=[name])
+        scheduler.add_request(req)
+        output = scheduler.schedule()
+        if name == "refill":
+            assert output.num_scheduled_tokens == {
+                "decode": 1,
+                "refill": scheduler.cache_config.block_size,
+            }
+        _model_output(scheduler, output, [[1]] if name == "decode" else [[1], []])
+    assert scheduler.schedule().num_scheduled_tokens == {"decode": 1}
+
+
+def test_auto_hisparse_qsa_amortizes_concurrent_refill():
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B", max_num_batched_tokens=8192, max_model_len=16384
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    for req in create_requests(num_requests=2, num_tokens=1024, max_tokens=100):
+        scheduler.add_request(req)
+    _model_output(scheduler, scheduler.schedule(), [[1], [1]])
+    (refill,) = create_requests(num_requests=1, num_tokens=4096, req_ids=["refill"])
+    scheduler.add_request(refill)
+    for step in range(33):
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens
+        if step in (0, 32):
+            assert scheduled["refill"] == 2 * scheduler.block_size
+        else:
+            assert "refill" not in scheduled
+        _model_output(
+            scheduler, output, [[] if r == "refill" else [1] for r in scheduled]
+        )
+
+
 def test_auto_hisparse_interleaves_long_prefills_with_decode():
     scheduler = create_scheduler(max_num_batched_tokens=1024)
     scheduler.scheduler_config.auto_prefill_chunk_size = True
