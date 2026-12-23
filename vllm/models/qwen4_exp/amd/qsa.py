@@ -727,69 +727,82 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             )
             attend_physical(slice(0, decodes), flat, physical)
 
-        workspace = None
-        if (
-            rows is None
-            and metadata.num_reqs - metadata.num_decodes == 1
-            # Block-aligned prefills may have fewer rows than the scheduler
-            # budget. Two selections per position still amortize staging.
-            and 65536 < metadata.prefill_row_bound <= selected[decodes:].numel() // 2
-            and supports_qsa_window(
-                query[decodes:], cache.view.cache, self.num_kv_heads
-            )
-            and selected.dtype == requests.dtype == torch.int32
-            and selected.device == requests.device == query.device
-            and selected.is_contiguous()
-            and requests.is_contiguous()
-            and selected.ndim == 2
-            and selected.shape[0] == query.shape[0]
-            and requests.shape == (query.shape[0],)
-        ):
-            workspace = try_allocate_ordered_prefill(
-                runtime.cache_ops.host,
-                selected[decodes:],
-                metadata.prefill_row_bound,
-                16,
-                (self.num_heads, self.head_size + 4),
-                # Short tails need both KV heads in the same pass.
-                split_heads=query.shape[0] - decodes > 512,
-            )
-        if workspace is not None:
-            # The indexer emits complete groups in position order, followed
-            # by a causal tail. Preserve the single-split 16-column reduction.
-            tile, heads, _ = workspace.state.shape
-            kv = workspace.slots.unflatten(-1, (-1, 2 * self.head_size)).transpose(1, 2)
-            for start in range(decodes, query.shape[0], tile):
-                part = slice(start, start + tile)
-                for index, indices, bounds in stream_ordered_prefill(
-                    cache, selected[part], requests[part], workspace, 16
-                ):
-                    head = slice(index * heads, (index + 1) * heads)
-                    self._attend(
-                        layer,
-                        query[part, head],
-                        kv,
-                        indices,
-                        table,
-                        zero_req[part],
-                        output[part, head],
-                        None,
-                        window_bounds=bounds,
-                        window_state=workspace.state[: indices.shape[0]],
-                    )
-            return
-        if decodes < query.shape[0]:
+        resident = cache.view.cache
+
+        def attend_span(begin: int, end: int, bound: int) -> None:
+            # Drop this window before allocating the next request's workspace.
+            workspace = None
+            if (
+                rows is None
+                and (
+                    metadata.prefill_spans
+                    or metadata.num_reqs - metadata.num_decodes == 1
+                )
+                # Block-aligned prefills may have fewer rows than the scheduler
+                # budget. Two selections per position still amortize staging.
+                and 65536 < bound <= selected[begin:end].numel() // 2
+                and supports_qsa_window(query[begin:end], resident, self.num_kv_heads)
+                and selected.dtype == requests.dtype == torch.int32
+                and selected.device == requests.device == query.device
+                and selected.is_contiguous()
+                and requests.is_contiguous()
+                and selected.ndim == 2
+                and selected.shape[0] == query.shape[0]
+                and requests.shape == (query.shape[0],)
+            ):
+                workspace = try_allocate_ordered_prefill(
+                    runtime.cache_ops.host,
+                    selected[begin:end],
+                    bound,
+                    16,
+                    (self.num_heads, self.head_size + 4),
+                    # Short tails need both KV heads in the same pass.
+                    split_heads=end - begin > 512,
+                )
+            if workspace is not None:
+                # The indexer emits complete groups in position order, followed
+                # by a causal tail. Preserve the single-split 16-column reduction.
+                tile, heads, _ = workspace.state.shape
+                kv = workspace.slots.unflatten(-1, (-1, 2 * self.head_size)).transpose(
+                    1, 2
+                )
+                for start in range(begin, end, tile):
+                    part = slice(start, min(start + tile, end))
+                    for index, indices, bounds in stream_ordered_prefill(
+                        cache, selected[part], requests[part], workspace, 16
+                    ):
+                        head = slice(index * heads, (index + 1) * heads)
+                        self._attend(
+                            layer,
+                            query[part, head],
+                            kv,
+                            indices,
+                            table,
+                            zero_req[part],
+                            output[part, head],
+                            None,
+                            window_bounds=bounds,
+                            window_state=workspace.state[: indices.shape[0]],
+                        )
+                return
             assert group.prefill_stream is not None
             for tile, payload, indices in stream_prefill(
                 cache,
-                selected[decodes:],
-                requests[decodes:],
+                selected[begin:end],
+                requests[begin:end],
                 group.prefill_stream,
-                metadata.prefill_row_bound,
+                bound,
             ):
-                part = slice(decodes + tile.start, decodes + tile.stop)
+                part = slice(begin + tile.start, begin + tile.stop)
                 attend_physical(part, payload, indices)
                 self._kv_view_cache = None
+
+        if decodes < query.shape[0]:
+            if rows is None and metadata.prefill_spans:
+                for span in metadata.prefill_spans:
+                    attend_span(*span)
+            else:
+                attend_span(decodes, query.shape[0], metadata.prefill_row_bound)
         if rows is not None:
             full_output.index_copy_(0, rows, output)
 

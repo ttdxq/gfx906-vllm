@@ -440,10 +440,21 @@ def test_hisparse_ordered_prefill_preserves_reduction_groups(monkeypatch):
 
 @requires_qsa_kernels
 @pytest.mark.parametrize(
-    "rows,decodes",
-    [(1728, 0), (4032, 0), (4095, 0), (4096, 0), (4097, 0), (4035, 3), (323, 3)],
+    "rows,decodes,split",
+    [
+        (1728, 0, 0),
+        (4032, 0, 0),
+        (4095, 0, 0),
+        (4096, 0, 0),
+        (4097, 0, 0),
+        (4035, 3, 0),
+        (323, 3, 0),
+        (3457, 0, 1728),
+    ],
 )
-def test_hisparse_window_head_pass_matches_row_stream(rows, decodes, monkeypatch):
+def test_hisparse_window_head_pass_matches_row_stream(
+    rows, decodes, split, monkeypatch
+):
     """Cross both shared and private overflow with distinct K/V heads."""
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
     from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAHiSparseMetadata
@@ -456,6 +467,8 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, decodes, monkeypatch
         host = pool.view(torch.float16).view(64, 1024).normal_()
         requests = torch.zeros(rows, dtype=torch.int32, device="cuda")
         states = requests.new_tensor([1, 0] if decodes else [0, 1])
+        if split:
+            requests[split:] = 1
         if decodes:
             requests[decodes:] = 1
         # The short tail still needs enough selections to amortize staging.
@@ -472,6 +485,8 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, decodes, monkeypatch
         )
         if decodes:
             source = torch.cat([source.new_full(source.shape, 7), source])
+        if split:
+            source = torch.cat([source, source.new_full(source.shape, 7)])
         cache.source_block_table = source
         selected = requests.new_full((rows, width), -1)
         selected[:, :8] = torch.arange(8, device="cuda")
@@ -488,15 +503,16 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, decodes, monkeypatch
             block_table=source,
             slot_mapping=requests.new_empty(0),
             num_reqs=source.shape[0],
-            num_decodes=source.shape[0] - 1,
+            num_decodes=int(bool(decodes)),
             num_decode_tokens=decodes,
             block_size=4,
             req_id_per_token=requests,
             query_start_loc=requests.new_tensor(
-                [0, decodes, rows] if decodes else [0, rows]
+                [0, decodes or split, rows] if decodes or split else [0, rows]
             ),
             prefill=None,
-            prefill_row_bound=98304,
+            prefill_row_bound=196608 if split else 98304,
+            prefill_spans=((0, split, 98304), (split, rows, 98304)) if split else (),
         )
         layer = torch.nn.Module()
         layer.topk_indices_buffer = selected
@@ -526,8 +542,22 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, decodes, monkeypatch
                 query_positions=requests.long() + 98303,
             )
 
+        windows = []
+        allocate = rocm.try_allocate_ordered_prefill
+
+        def record(host, indices, *args, **kwargs):
+            workspace = allocate(host, indices, *args, **kwargs)
+            if workspace is not None:
+                windows.append(indices.shape[0])
+            return workspace
+
+        monkeypatch.setattr(rocm, "try_allocate_ordered_prefill", record)
         actual = run()
+        if split:
+            assert windows == [split, rows - split]
         sample = torch.tensor([1, rows - 2] if decodes else [rows - 2], device="cuda")
+        if split:
+            sample = requests.new_tensor([split - 1, rows - 2], dtype=torch.long)
         impl.draft_rows = sample
         draft = run()
         torch.testing.assert_close(draft[sample], actual[sample], rtol=0, atol=0)

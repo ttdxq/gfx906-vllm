@@ -91,6 +91,7 @@ class Qwen4ExpQSAHiSparseMetadata(Qwen4ExpQSAMetadata):
     query_start_loc: torch.Tensor
     prefill: Qwen4ExpQSAHiSparsePrefillMetadata | None
     prefill_row_bound: int = 0
+    prefill_spans: tuple[tuple[int, int, int], ...] = ()
 
 
 class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
@@ -127,15 +128,31 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         block_size = self.kv_cache_spec.block_size
         prefill = None
         prefill_row_bound = 0
+        prefill_spans: tuple[tuple[int, int, int], ...] = ()
         if num_prefills and not self.stage_full_prefix:
             # Long decodes use the hot cache, not the prefill staging buffer.
             bounds = common_attn_metadata.seq_lens_cpu_upper_bound
-            if num_decodes and bounds is not None:
+            if bounds is not None:
                 prefill_row_bound = int(
                     bounds[num_decodes : common_attn_metadata.num_reqs].sum()
                 )
             else:
                 prefill_row_bound = num_prefills * common_attn_metadata.max_seq_len
+            if num_prefills > 1 and prefill_row_bound > 65536:
+                # Position-indexed slots are private to a request. Use CPU
+                # offsets so splitting long histories never synchronizes HIP.
+                offsets = common_attn_metadata.query_start_loc_cpu.tolist()
+                prefill_spans = tuple(
+                    (
+                        offsets[i],
+                        offsets[i + 1],
+                        int(bounds[i])
+                        if bounds is not None
+                        else common_attn_metadata.max_seq_len,
+                    )
+                    for i in range(num_decodes, common_attn_metadata.num_reqs)
+                    if offsets[i] < offsets[i + 1]
+                )
         if num_prefills and self.stage_full_prefix:
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
@@ -161,4 +178,5 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
             query_start_loc=common_attn_metadata.query_start_loc,
             prefill=prefill,
             prefill_row_bound=prefill_row_bound,
+            prefill_spans=prefill_spans,
         )
