@@ -2295,6 +2295,50 @@ def test_auto_hisparse_interval_counts_active_decoders():
     assert hisparse_prefill_budget(scheduler, 512, 1) == 128
 
 
+@pytest.mark.parametrize("image_offset, first_chunk", [(0, 1023), (1408, 128)])
+def test_auto_hisparse_mixed_prefill_only_exempts_chunks_with_media(
+    image_offset: int, first_chunk: int
+):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        max_model_len=4096,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 1024
+    scheduler.has_mamba_layers = True
+
+    def step():
+        output = scheduler.schedule()
+        _model_output(
+            scheduler, output,
+            [[7] if rid == "decode" else [] for rid in output.num_scheduled_tokens],
+        )
+        return output
+
+    (decode,) = create_requests(num_requests=1, num_tokens=16, req_ids=["decode"])
+    scheduler.add_request(decode)
+    assert step().num_scheduled_tokens == {"decode": 16}
+    (long,) = create_requests(
+        num_requests=1,
+        num_tokens=2048,
+        mm_positions=[[PlaceholderRange(offset=image_offset, length=160)]],
+        req_ids=["long"],
+    )
+    scheduler.add_request(long)
+    output = step()
+    assert output.num_scheduled_tokens == {"decode": 1, "long": first_chunk}
+    if image_offset == 0:
+        assert output.scheduled_encoder_inputs == {"long": [0]}
+        output = step()
+        assert output.num_scheduled_tokens == {"decode": 1, "long": 128}
+        assert output.scheduled_encoder_inputs == {}
+    else:
+        assert output.scheduled_encoder_inputs == {}
+    assert step().num_scheduled_tokens == {"decode": 1}
+
+
 def test_long_prefill_threshold_ignored_when_alone():
     """A lone long prefill is not capped by the threshold: it has no other
     request to starve."""

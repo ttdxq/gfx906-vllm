@@ -3,6 +3,7 @@
 import weakref
 from typing import TYPE_CHECKING
 
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
@@ -39,6 +40,26 @@ def hisparse_prefill_budget(
             return 0
     chunk = max(scheduler.block_size, scheduler.max_num_scheduled_tokens // 8)
     return min(mixed_budget, chunk)
+
+
+def can_limit_prefill(
+    scheduler: "Scheduler",
+    request: Request,
+    start: int,
+    num_tokens: int,
+    hisparse: bool,
+) -> bool:
+    """Keep a chunk that can reach encoder placeholders on the media path."""
+    if not request.has_encoder_inputs:
+        return True
+    if not hisparse or scheduler.is_encoder_decoder or scheduler.is_mm_encoder_only:
+        return False
+    lo, hi = get_mm_features_in_window(
+        request.mm_features,
+        start=start,
+        end=start + num_tokens + scheduler.num_prefill_lookahead,
+    )
+    return lo == hi
 
 
 class WaitingPrefillEstimator:

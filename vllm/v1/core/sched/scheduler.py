@@ -56,7 +56,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
-from vllm.v1.core.sched.prefill_utils import hisparse_prefill_budget
+from vllm.v1.core.sched.prefill_utils import can_limit_prefill, hisparse_prefill_budget
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
@@ -912,7 +912,17 @@ class Scheduler(SchedulerInterface):
             )
 
             long_prefill = False
-            if request.is_prefill_chunk and not request.has_encoder_inputs:
+            if (
+                request.is_prefill_chunk
+                and (long_chunk is not None or mixed_budget is not None)
+                and can_limit_prefill(
+                    self,
+                    request,
+                    request.num_computed_tokens,
+                    num_new_tokens,
+                    hisparse=long_chunk is not None,
+                )
+            ):
                 if (
                     long_chunk is not None
                     and request.num_prompt_tokens > self.max_num_scheduled_tokens
@@ -1473,9 +1483,18 @@ class Scheduler(SchedulerInterface):
                     # `request.num_prompt_tokens` to consider the resumed
                     # requests, which have output tokens.
                     num_new_tokens = request.num_tokens - num_computed_tokens
+                    limit_prefill = (
+                        long_chunk is not None or mixed_budget is not None
+                    ) and can_limit_prefill(
+                        self,
+                        request,
+                        num_computed_tokens,
+                        min(num_new_tokens, request_token_budget),
+                        hisparse=long_chunk is not None,
+                    )
                     if (
                         long_chunk is not None
-                        and not request.has_encoder_inputs
+                        and limit_prefill
                         and num_new_tokens > self.max_num_scheduled_tokens
                     ):
                         if prefill_scheduled or scheduled_new_reqs or long_chunk == 0:
@@ -1509,9 +1528,9 @@ class Scheduler(SchedulerInterface):
 
                     if (
                         mixed_budget is not None
+                        and limit_prefill
                         and num_new_tokens > 1
                         and not pad_spec_decode
-                        and not request.has_encoder_inputs
                     ):
                         if not mixed_budget:
                             break
