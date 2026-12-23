@@ -593,6 +593,8 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         num_new_local_computed_tokens: int = 0,
         num_external_computed_tokens: int = 0,
+        *,
+        decode_limited_budget: int | None = None,
     ) -> int:
         """Clip a prefill chunk so it ends where Mamba state must be cached.
 
@@ -653,6 +655,14 @@ class Scheduler(SchedulerInterface):
             long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
             if long_prefill_threshold > 0:
                 max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
+            if (
+                decode_limited_budget is not None
+                and self.scheduler_config.enable_chunked_prefill
+                and not request.has_encoder_inputs
+            ):
+                # Let the first text prefill reach a block boundary over multiple
+                # steps even when ongoing decode leaves less than one block.
+                max_prefill_tokens = min(max_prefill_tokens, decode_limited_budget)
             aligned_end = end // block_size * block_size
             if aligned_end > start or block_size <= max_prefill_tokens:
                 end = aligned_end
@@ -927,7 +937,13 @@ class Scheduler(SchedulerInterface):
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
-                    request, num_new_tokens
+                    request,
+                    num_new_tokens,
+                    decode_limited_budget=(
+                        min(token_budget, input_budget - draft_slots)
+                        if scheduled_running_reqs and not prefill_scheduled
+                        else None
+                    ),
                 )
 
             # Schedule encoder inputs.
@@ -1526,6 +1542,13 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             num_new_local_computed_tokens,
                             num_external_computed_tokens,
+                            decode_limited_budget=(
+                                min(token_budget, input_budget - draft_slots)
+                                if scheduled_running_reqs
+                                and not prefill_scheduled
+                                and not scheduled_new_reqs
+                                else None
+                            ),
                         )
                         if num_new_tokens == 0:
                             break

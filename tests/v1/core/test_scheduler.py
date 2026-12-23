@@ -3912,10 +3912,10 @@ def test_spec_decode_padding_dropped_when_recurrent_alignment_clips(
     scheduler.need_mamba_block_aligned_split = True
     original_split = scheduler._mamba_block_aligned_split
 
-    def align_prompt_tail(request, num_new_tokens, *args):
+    def align_prompt_tail(request, num_new_tokens, *args, **kwargs):
         if request is r2:
             return aligned_tokens
-        return original_split(request, num_new_tokens, *args)
+        return original_split(request, num_new_tokens, *args, **kwargs)
 
     scheduler._mamba_block_aligned_split = (  # type: ignore[method-assign]
         align_prompt_tail
@@ -6076,6 +6076,42 @@ def test_scheduler_no_ec_connector_by_default():
     """Test scheduler doesn't have EC connector by default."""
     scheduler = create_scheduler()
     assert scheduler.ec_connector is None
+
+
+def test_mamba_align_makes_progress_when_decode_leaves_a_partial_block():
+    block_size = 16
+    scheduler = create_scheduler(
+        max_num_seqs=2,
+        max_num_batched_tokens=block_size,
+        block_size=block_size,
+        enable_prefix_caching=True,
+        kv_cache_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+    )
+    (decode,) = create_requests(num_requests=1, num_tokens=4, req_ids=["decode"])
+    (prefill,) = create_requests(
+        num_requests=1, num_tokens=2 * block_size, req_ids=["prefill"]
+    )
+    scheduler.add_request(decode)
+    scheduler.add_request(prefill)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"decode": 4}
+    _model_output(scheduler, first, [[1]])
+
+    partial = scheduler.schedule()
+    assert partial.num_scheduled_tokens == {"decode": 1, "prefill": block_size - 1}
+    cache_manager = scheduler.kv_cache_manager
+    (state_block,) = cache_manager.get_blocks(prefill.request_id).blocks[0]
+    assert state_block.block_hash_num_tokens is None
+    _model_output(scheduler, partial, [[1], []])
+
+    boundary = scheduler.schedule()
+    assert boundary.num_scheduled_tokens == {"decode": 1, "prefill": 1}
+    assert cache_manager.get_blocks(prefill.request_id).blocks[0] == [state_block]
+    _model_output(scheduler, boundary, [[1], []])
+    assert state_block.block_hash_num_tokens == block_size
 
 
 def test_mamba_align_encoder_cache_cap_makes_progress():
