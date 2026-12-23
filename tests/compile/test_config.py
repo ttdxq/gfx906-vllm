@@ -807,6 +807,7 @@ def test_gfx906_gguf_small_decode_graphs(monkeypatch, seqs, drafts):
     assert default.decode_cudagraph_capture_request_sizes == sorted(
         set(sparse.decode_cudagraph_capture_request_sizes)
         | set(range(1, min(seqs, 8, 16 // (drafts + 1)) + 1))
+        | ({12} if drafts == 2 and seqs >= 12 else set())
     )
     explicit = resolve(decode_cudagraph_capture_request_sizes=[1, 2])
     assert explicit.decode_cudagraph_capture_request_sizes == [1, 2]

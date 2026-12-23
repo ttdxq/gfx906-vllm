@@ -3055,7 +3055,12 @@ class VllmConfig:
                     # instead of 15 and adds a third projection tile.
                     query_len = max(target_query_lens)
                     limit = min(8, max_num_seqs, min(16, shared_max) // query_len)
-                    decode_sizes = sorted(set(decode_sizes).union(range(1, limit + 1)))
+                    exact = set(range(1, limit + 1))
+                    # Twelve MTP-2 requests fit the shared recurrent pool.
+                    # Padding to fourteen routes six unused verification rows.
+                    if query_len == 3 and max_num_seqs >= 12 and shared_max >= 36:
+                        exact.add(12)
+                    decode_sizes = sorted(set(decode_sizes) | exact)
         compilation_config.prefill_cudagraph_capture_token_sizes = prefill_sizes
         compilation_config.max_prefill_cudagraph_capture_tokens = max(
             prefill_sizes, default=0
