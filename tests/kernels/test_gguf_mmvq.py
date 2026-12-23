@@ -3051,6 +3051,32 @@ def test_q8_m1_preserves_math_graph_and_multivec_fallback(monkeypatch, dtype):
     assert any("q8_0_q8_1_row_tile<" in n and ", true>" in n for n in names), names
 
 
+@pytest.mark.parametrize("tokens", [5, 6, 7, 8])
+@torch.inference_mode()
+def test_q8_verify_tiles_preserve_padded_stride(tokens):
+    """A second wave tile must start at the padded activation boundary."""
+    if not gguf_layer._gguf_gfx906_small_batch_mmvq_enabled():
+        pytest.skip("Requires gfx906 MMVQ")
+    torch.manual_seed(17)
+    rows, cols = 4097, 1568
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    weight = _packed_moe_test_weights(qtype, 1, rows, cols)[0]
+    x = torch.randn(9, cols, device="cuda", dtype=torch.float16)
+    q = ops.ggml_quantize_row_q8_1(x)
+    result = x.new_empty(tokens, rows)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ops.ggml_mul_mat_vec_q8_out(weight, q[:tokens], result, qtype, rows, cols)
+    for _ in range(2):
+        q.copy_(ops.ggml_quantize_row_q8_1(x.normal_()))
+        graph.replay()
+        # Nine rows use the untiled kernel.
+        expected = ops.ggml_mul_mat_vec_q8(weight, q, qtype, rows, cols, x.dtype)[
+            :tokens
+        ]
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+
 def _q2_0_test_rows(rows, cols, seed):
     rng = np.random.default_rng(seed)
     return gguf.quantize(

@@ -1868,14 +1868,18 @@ static void ggml_mul_mat_vec_q8_dispatch(
   if (vecs > 4) {
     const bool planar = type >= 12 && type <= 14 && planar_k_enabled() &&
                         gguf_planar_is_planar(W);
-    bool tile_iq = false;
+    bool tile_decode = false;
 #if defined(USE_ROCM)
-    if (vecs <= 8 && ((type >= 16 && type <= 23) || type == 29)) {
+    // Avoid rereading a wide Q8 projection once per verification row.
+    // Narrow projections cannot amortize the second launch.
+    const bool wide_q8 = type == 8 && row >= q8_0_row_tile_min_rows() &&
+                         col >= 1024 && q8_0_row_tile() == 4;
+    if (vecs <= 8 && (wide_q8 || (type >= 16 && type <= 23) || type == 29)) {
       const auto* props = at::cuda::getCurrentDeviceProperties();
-      tile_iq = std::string(props->gcnArchName).find("gfx906") == 0;
+      tile_decode = std::string_view(props->gcnArchName).starts_with("gfx906");
     }
 #endif
-    if (planar || tile_iq) {
+    if (planar || tile_decode) {
       const int blocks = ((col + 511) / 512 * 512) / QK8_1;
       const auto* input = static_cast<const block_q8_1*>(quant_X);
       for (int start = 0; start < vecs; start += 4) {
