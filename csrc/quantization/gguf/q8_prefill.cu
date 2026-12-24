@@ -49,7 +49,7 @@ __device__ int dot16(int4 a, int4 b, int sum) {
 __global__ __launch_bounds__(512, 2) void q8_prefill_kernel(
     const block_q8_0* __restrict__ weights,
     const block_q8_1* __restrict__ activations, half* __restrict__ output,
-    int rows, int blocks) {
+    int tokens, int rows, int blocks) {
   __shared__ Q8Tile<kRows> w;
   __shared__ Q8Tile<kTokens> x;
   // Reuse the same weight tile across eight adjacent token tiles for
@@ -70,8 +70,8 @@ __global__ __launch_bounds__(512, 2) void q8_prefill_kernel(
     const auto& weight = weights[(row_base + index) * blocks + start + offset];
     w.store(offset, index, weight.qs, weight.d);
     if (index < kTokens) {
-      const auto& act =
-          activations[(token_base + index) * blocks + start + offset];
+      const int act_row = min(token_base + index, tokens - 1);
+      const auto& act = activations[act_row * blocks + start + offset];
       x.store(offset, index, act.qs, act.ds.x);
     }
     __syncthreads();
@@ -100,9 +100,11 @@ __global__ __launch_bounds__(512, 2) void q8_prefill_kernel(
 
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
+    const int out_token = token_base + token + 2 * i;
+    if (out_token >= tokens) continue;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      output[(token_base + token + 2 * i) * rows + row_base + row + 32 * j] =
+      output[out_token * rows + row_base + row + 32 * j] =
           __float2half(sums[i][j]);
     }
   }
@@ -111,9 +113,9 @@ __global__ __launch_bounds__(512, 2) void q8_prefill_kernel(
 
 void ggml_q8_prefill(const void* weights, const void* activations, void* output,
                      int tokens, int rows, int cols, cudaStream_t stream) {
-  const dim3 grid(rows / kRows, tokens / kTokens);
+  const dim3 grid(rows / kRows, (tokens + kTokens - 1) / kTokens);
   q8_prefill_kernel<<<grid, 512, 0, stream>>>(
       static_cast<const block_q8_0*>(weights),
       static_cast<const block_q8_1*>(activations), static_cast<half*>(output),
-      rows, cols / QK8_0);
+      tokens, rows, cols / QK8_0);
 }

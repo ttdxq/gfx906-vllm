@@ -819,8 +819,9 @@ def test_grouped_moe_prefill_k_tile_threshold(monkeypatch, qtype, rows):
     monkeypatch.setenv("VLLM_GGUF_MOE_WIDE_MMQ", "1")
     x = torch.empty(1, 512, device="cuda", dtype=torch.float16)
     select = gguf_layer._gguf_moe_prefill_token_tile
-    assert select(x, qtype, 48 * 13 - 1, 13, rows) == 0
-    assert select(x, qtype, 48 * 13, 13, rows) == (32 if wide else 0)
+    threshold = 24 if qtype == 12 else 16
+    assert select(x, qtype, threshold * 13 - 1, 13, rows) == 0
+    assert select(x, qtype, threshold * 13, 13, rows) == (32 if wide else 0)
 
 
 @pytest.mark.parametrize("cols,rows", [(256, 1024), (512, 2048)])
@@ -1149,7 +1150,16 @@ def test_mmq_k_tail_ignores_adjacent_storage(qtype, cols, rows, num_tokens):
 
 @pytest.mark.parametrize(
     ("tokens", "rows", "cols"),
-    [(4096, 512, 512), (8192, 1024, 2048), (4096, 4224, 512), (4160, 4096, 512)],
+    [
+        (512, 512, 512),
+        (579, 2048, 4096),
+        (1176, 4096, 512),
+        (4032, 4224, 512),
+        (4096, 512, 512),
+        (4160, 4096, 512),
+        (8067, 1024, 2048),
+        (8192, 1024, 2048),
+    ],
 )
 @torch.inference_mode()
 def test_q8_0_mmq_full_tiles_match_partial_batch(tokens, rows, cols):
@@ -1159,10 +1169,12 @@ def test_q8_0_mmq_full_tiles_match_partial_batch(tokens, rows, cols):
     packed = gguf.quantize(rng.standard_normal((rows, cols)).astype(np.float32), qtype)
     weight = torch.tensor(packed, device="cuda")
     torch.manual_seed(42)
-    x = torch.randn(tokens + 1, cols, device="cuda", dtype=torch.float16)
+    # 8193 rows stay on the generic MMQ kernel and serve as exact reference.
+    ref_tokens = 8193
+    x = torch.randn(ref_tokens, cols, device="cuda", dtype=torch.float16)
     x[::64].zero_()
-    expected = ops.ggml_mul_mat_a8(weight, x, qtype, rows)[:-1]
-    actual = ops.ggml_mul_mat_a8(weight, x[:-1], qtype, rows)
+    expected = ops.ggml_mul_mat_a8(weight, x, qtype, rows)[:tokens]
+    actual = ops.ggml_mul_mat_a8(weight, x[:tokens], qtype, rows)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
@@ -3051,15 +3063,48 @@ def test_q8_m1_preserves_math_graph_and_multivec_fallback(monkeypatch, dtype):
     assert any("q8_0_q8_1_row_tile<" in n and ", true>" in n for n in names), names
 
 
-@pytest.mark.parametrize("tokens", [5, 6, 7, 8])
+@pytest.mark.parametrize("tokens", [5, 6, 7, 8, 9, 12, 15, 24, 36, 48])
 @torch.inference_mode()
 def test_q8_verify_tiles_preserve_padded_stride(tokens):
-    """A second wave tile must start at the padded activation boundary."""
+    """Tiled verification launches must start at the padded activation boundary."""
     if not gguf_layer._gguf_gfx906_small_batch_mmvq_enabled():
         pytest.skip("Requires gfx906 MMVQ")
     torch.manual_seed(17)
     rows, cols = 4097, 1568
     qtype = gguf.GGMLQuantizationType.Q8_0
+    weight = _packed_moe_test_weights(qtype, 1, rows, cols)[0]
+    x = torch.randn(49, cols, device="cuda", dtype=torch.float16)
+    q = ops.ggml_quantize_row_q8_1(x)
+    result = x.new_empty(tokens, rows)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ops.ggml_mul_mat_vec_q8_out(weight, q[:tokens], result, qtype, rows, cols)
+    for _ in range(2):
+        q.copy_(ops.ggml_quantize_row_q8_1(x.normal_()))
+        graph.replay()
+        # 49 rows use the untiled kernel.
+        expected = ops.ggml_mul_mat_vec_q8(weight, q, qtype, rows, cols, x.dtype)[
+            :tokens
+        ]
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "qtype",
+    [
+        gguf.GGMLQuantizationType.Q4_K,
+        gguf.GGMLQuantizationType.Q5_K,
+        gguf.GGMLQuantizationType.Q6_K,
+    ],
+)
+@pytest.mark.parametrize("tokens", [5, 6, 7, 8])
+@torch.inference_mode()
+def test_kquant_verify_tiles_preserve_padded_stride(qtype, tokens):
+    """Wide K-quant verification tiles must match untiled MMVQ with padded Q8_1."""
+    if not gguf_layer._gguf_gfx906_small_batch_mmvq_enabled():
+        pytest.skip("Requires gfx906 MMVQ")
+    torch.manual_seed(23)
+    rows, cols = 4097, 1280
     weight = _packed_moe_test_weights(qtype, 1, rows, cols)[0]
     x = torch.randn(9, cols, device="cuda", dtype=torch.float16)
     q = ops.ggml_quantize_row_q8_1(x)
@@ -3070,7 +3115,6 @@ def test_q8_verify_tiles_preserve_padded_stride(tokens):
     for _ in range(2):
         q.copy_(ops.ggml_quantize_row_q8_1(x.normal_()))
         graph.replay()
-        # Nine rows use the untiled kernel.
         expected = ops.ggml_mul_mat_vec_q8(weight, q, qtype, rows, cols, x.dtype)[
             :tokens
         ]

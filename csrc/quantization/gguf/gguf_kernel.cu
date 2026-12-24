@@ -1870,11 +1870,13 @@ static void ggml_mul_mat_vec_q8_dispatch(
                         gguf_planar_is_planar(W);
     bool tile_decode = false;
 #if defined(USE_ROCM)
-    // Avoid rereading a wide Q8 projection once per verification row.
+    // Avoid rereading wide Q8/K-quant projections once per verification row.
     // Narrow projections cannot amortize the second launch.
     const bool wide_q8 = type == 8 && row >= q8_0_row_tile_min_rows() &&
                          col >= 1024 && q8_0_row_tile() == 4;
-    if (vecs <= 8 && (wide_q8 || (type >= 16 && type <= 23) || type == 29)) {
+    const bool wide_k = type >= 12 && type <= 14 && row >= 4096 && col >= 1024;
+    if ((wide_q8 && vecs <= 48) ||
+        (vecs <= 8 && (wide_k || (type >= 16 && type <= 23) || type == 29))) {
       const auto* props = at::cuda::getCurrentDeviceProperties();
       tile_decode = std::string_view(props->gcnArchName).starts_with("gfx906");
     }
@@ -3181,9 +3183,8 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
         break;
       case 8:
 #ifdef USE_ROCM
-        if (X.scalar_type() == at::kHalf && batch >= 4096 && batch <= 8192 &&
-            batch % 64 == 0 && row >= 512 && row % 128 == 0 && col == padded &&
-            col > 0 &&
+        if (X.scalar_type() == at::kHalf && batch >= 512 && batch <= 8192 &&
+            row >= 512 && row % 128 == 0 && col == padded && col > 0 &&
             std::string_view(
                 at::cuda::getCurrentDeviceProperties()->gcnArchName)
                 .starts_with("gfx906")) {

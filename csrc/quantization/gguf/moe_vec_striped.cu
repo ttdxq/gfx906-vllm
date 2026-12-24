@@ -42,7 +42,7 @@ bool try_moe_vec_striped(const void* weights, const void* quantized,
         const dim3 block(wave, rows_per_block);
         if constexpr (!Indirect && (std::is_same_v<Weight, block_q4_K> ||
                                     std::is_same_v<Weight, block_q5_K>)) {
-          if (tokens == 3 && top_k == 8 && rows == 1024 && cols == 2048) {
+          if (tokens >= 2 && top_k == 8 && rows == 1024 && cols == 2048) {
             const dim3 grid(stripe / (2 * rows_per_block), tokens * top_k,
                             rows / stripe);
             moe_vec_q_two_rows<Weight, qi, vdr, dot>
