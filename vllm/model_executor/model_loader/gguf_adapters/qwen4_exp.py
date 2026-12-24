@@ -95,7 +95,6 @@ def _use_planar_gdn_q8(model_config: ModelConfig) -> bool:
         config is None
         or not current_platform.is_rocm()
         or model_config.dtype != torch.float16
-        or model_config.original_max_model_len != -1
         or model_config.enable_sleep_mode
         or config.parallel_config.world_size != 1
         or config.weight_transfer_config is not None

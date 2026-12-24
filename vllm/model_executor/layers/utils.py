@@ -186,7 +186,7 @@ def _small_m_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 def use_gfx906_prefill_gemv(tokens: int, rows: int, k: int) -> bool:
     # Long reductions with narrow outputs launch too few GEMM workgroups.
-    limit = 64 if rows <= 512 else 32
+    limit = 64 if rows <= 512 else 36
     return 8 < tokens <= limit and 256 <= rows <= 2048 and 4096 <= k <= 8192
 
 
