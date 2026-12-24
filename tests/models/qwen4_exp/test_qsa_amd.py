@@ -1856,6 +1856,7 @@ def test_qsa_prefill_peak_fits_one_score_slice(
         pytest.param(513, 3, 1, 1024, id="tp8_p513"),
         pytest.param(112, 16, 2, 576, id="gfx906_tp1_wide"),
         pytest.param(256, 16, 2, 576, id="gfx906_tp1_wide_tail"),
+        pytest.param(257, 16, 2, 576, id="gfx906_tp1_prefill"),
         pytest.param(32, 12, 1, 16, id="gfx906_tp2_32"),
         pytest.param(192, 12, 1, 16, id="gfx906_tp2_192"),
         pytest.param(217, 12, 1, 16, id="gfx906_tp2_tail"),
@@ -2418,3 +2419,58 @@ def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
         kv_cache_dtype=kv_cache_dtype,
     )
     assert impl.kv_cache_dtype == kv_cache_dtype
+
+
+@requires_qsa_kernels
+def test_qsa_mqa_paged_single_request_batch_nonzero_req() -> None:
+    """Single-request specialization indexes the active request in a multi-req table."""
+    torch.manual_seed(7)
+    num_rows, num_heads, head_dim = 33, 4, 128
+    num_requests, num_pages_per_req, page_size = 3, 4, 32
+    k_cache = torch.randn(
+        num_requests * num_pages_per_req,
+        page_size,
+        1,
+        head_dim,
+        device="cuda",
+        dtype=torch.float16,
+    )
+    q = torch.randn(num_rows, num_heads, head_dim, device="cuda", dtype=torch.float16)
+    page_table = (
+        torch.randperm(num_requests * num_pages_per_req, device="cuda")
+        .reshape(num_requests, num_pages_per_req)
+        .to(torch.int32)
+    )
+    token_to_req = torch.full((num_rows,), 2, device="cuda", dtype=torch.int32)
+    seq_lens = torch.tensor([64, 96, 400], device="cuda", dtype=torch.int32)
+    query_positions = torch.arange(
+        300, 300 + num_rows, device="cuda", dtype=torch.int32
+    )
+
+    expected_logits, expected_vis = qsa_ops.qsa_mqa_paged(
+        q,
+        k_cache,
+        page_table,
+        token_to_req,
+        query_positions,
+        seq_lens,
+        compress_ratio=4,
+        single_request_batch=False,
+    )
+    actual_logits, actual_vis = qsa_ops.qsa_mqa_paged(
+        q,
+        k_cache,
+        page_table,
+        token_to_req,
+        query_positions,
+        seq_lens,
+        compress_ratio=4,
+        single_request_batch=True,
+    )
+    torch.testing.assert_close(actual_vis, expected_vis, rtol=0, atol=0)
+    valid = (
+        torch.arange(actual_logits.shape[1], device="cuda") < actual_vis[:, None]
+    )
+    torch.testing.assert_close(
+        actual_logits[valid], expected_logits[valid], rtol=1e-4, atol=1e-4
+    )

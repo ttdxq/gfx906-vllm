@@ -14,6 +14,14 @@ torch::Tensor gfx906_gemv(const at::Tensor& x, const at::Tensor& weight);
 
 torch::Tensor gfx906_gdn_q8_unpack(const at::Tensor& weight);
 
+void qsa_fp16_prefill_gfx906(
+    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
+    const at::Tensor& indices, const at::Tensor& block_table,
+    const at::Tensor& token_to_req, at::Tensor& out,
+    const std::optional<at::Tensor>& query_positions,
+    const std::optional<at::Tensor>& window_bounds,
+    const std::optional<at::Tensor>& window_state);
+
 torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
                        const std::optional<at::Tensor>& in_bias,
                        const int64_t CuCount);

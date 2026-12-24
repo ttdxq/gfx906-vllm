@@ -28,6 +28,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("gfx906_gemv", torch::kCUDA, &gfx906_gemv);
   rocm_ops.def("gfx906_gdn_q8_unpack(Tensor weight) -> Tensor");
   rocm_ops.impl("gfx906_gdn_q8_unpack", torch::kCUDA, &gfx906_gdn_q8_unpack);
+  rocm_ops.def(
+      "qsa_fp16_prefill_gfx906(Tensor q, Tensor k_cache, Tensor v_cache, "
+      "Tensor indices, Tensor block_table, Tensor token_to_req, Tensor! out, "
+      "Tensor? query_positions=None, Tensor? window_bounds=None, "
+      "Tensor? window_state=None) -> ()");
+  rocm_ops.impl("qsa_fp16_prefill_gfx906", torch::kCUDA,
+                &qsa_fp16_prefill_gfx906);
   // Custom gemm op for matrix-vector multiplication
   rocm_ops.def(
       "LLMM1(Tensor in_a, Tensor in_b, int rows_per_block) -> "
