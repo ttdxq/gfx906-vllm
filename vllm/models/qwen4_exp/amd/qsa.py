@@ -94,6 +94,10 @@ from ..common.qsa_indexer import (
 )
 from .qsa_indexer import QSAIndexer
 
+
+class _CacheOnlyPrefillComplete(Exception):
+    """Internal early exit once cache-only MTP prefill finishes KV/index writes."""
+
 _QSA_ROPE_CACHE: WeakValueDictionary[tuple[Any, ...], RotaryEmbedding] = (
     WeakValueDictionary()
 )
@@ -1062,6 +1066,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
 
         self.index_group: HiSparseMLAIndexGroup | None = None
         self.hisparse_cache = None
+        self._cache_only_prefill: bool = False
         if vllm_config.attention_config.hisparse_config is not None:
             if self.impl.octave_fmt is not None:
                 raise NotImplementedError(
@@ -1228,6 +1233,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             main_kv_cache = self.impl.kv_view(resident)
         elif (
             main_metadata.is_mm_prefill
+            and not self._cache_only_prefill
             and self.kv_cache_dtype == "int8_per_token_head"
             and self.use_fused_qsa_prepare
             and qkv is not None
@@ -1315,6 +1321,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             return
         if self.hisparse_cache is not None:
             self.hisparse_cache.finish_kv_update()
+        if self._cache_only_prefill:
+            raise _CacheOnlyPrefillComplete()
         assert query is not None
         query_positions = None
         if indexer_metadata.num_prefills and not self.indexer.skip_topk and on_gfx906():

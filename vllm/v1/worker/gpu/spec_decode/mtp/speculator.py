@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import nullcontext
+
 import torch.nn as nn
 
+from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
@@ -81,3 +84,34 @@ class MTPSpeculator(TargetDependentARSpeculator):
     def on_multi_step_decode_end(self, num_reqs: int) -> None:
         if self.share_mtp_topk_indices:
             self.model.model.set_skip_topk(False)
+
+    def _prefill(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        attn_metadata,
+        slot_mappings,
+        num_tokens_across_dp,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        mm_inputs=None,
+        skip_sample: bool = False,
+    ) -> None:
+        cache_only = (
+            skip_sample
+            and cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and mm_inputs is None
+            and self.pcp_manager is None
+            and hasattr(self.model.model, "cache_only_prefill")
+        )
+        ctx = self.model.model.cache_only_prefill() if cache_only else nullcontext()
+        with ctx:
+            super()._prefill(
+                num_reqs,
+                num_tokens,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp=num_tokens_across_dp,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                mm_inputs=mm_inputs,
+                skip_sample=skip_sample,
+            )
