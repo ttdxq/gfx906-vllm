@@ -71,7 +71,10 @@ def _qsa_mqa_paged_kernel(
     safe_requests = tl.minimum(tl.maximum(requests, 0), num_requests - 1)
     query_positions = tl.load(query_positions_ptr + rows, mask=row_valid, other=0)
     if SINGLE_REQUEST:
-        sequence_lengths = tl.where(request_valid, tl.load(sequence_lengths_ptr), 0)
+        req0 = tl.minimum(tl.maximum(tl.load(token_to_req_ptr), 0), num_requests - 1)
+        sequence_lengths = tl.where(
+            request_valid, tl.load(sequence_lengths_ptr + req0), 0
+        )
     else:
         sequence_lengths = tl.load(
             sequence_lengths_ptr + safe_requests,
@@ -97,9 +100,9 @@ def _qsa_mqa_paged_kernel(
 
     # Rows are request-major. The single-request specialization scores one
     # page table directly, while mixed tiles visit each represented request.
-    request_limit = 1 if SINGLE_REQUEST else num_requests
+    request_limit = (req0 + 1) if SINGLE_REQUEST else num_requests
     request = (
-        0
+        req0
         if SINGLE_REQUEST
         else tl.min(tl.where(request_valid, safe_requests, num_requests), axis=0)
     )
@@ -1350,6 +1353,7 @@ def qsa_mqa_paged(
     single_row_decode: bool = False,
     *,
     workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
+    single_request_batch: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute QSA scores directly from a paged compressed-key cache.
 
@@ -1493,7 +1497,9 @@ def qsa_mqa_paged(
         return logits, visible_blocks
     # The gfx906 single-request specialization can reuse each key across
     # 16 queries without spilling. Keep mixed-request tiles narrow.
-    single_request = tiled_gfx906 and page_table.shape[0] == 1
+    single_request = tiled_gfx906 and (
+        page_table.shape[0] == 1 or single_request_batch
+    )
     block_m = 8 if tiled_gfx906 and not single_request else 16
     block_n = 64
     warps = 2 if tiled_gfx906 else 4
@@ -1616,6 +1622,7 @@ def qsa_select_paged_tokens(
     single_row_decode: bool = False,
     max_seq_len: int | None = None,
     draft_rows: torch.Tensor | None = None,
+    single_request_batch: bool = False,
 ) -> torch.Tensor:
     """Score and expand indices. Only the sampled row is valid in draft mode."""
     rows = q.shape[0]
@@ -1705,6 +1712,7 @@ def qsa_select_paged_tokens(
             num_columns=columns,
             single_row_decode=single_row_decode,
             workspace=score_workspace,
+            single_request_batch=single_request_batch,
         )
         blocks = blocks_buffer[: row_end - row_start]
         use_cooperative_topk = (
@@ -1834,7 +1842,9 @@ def supports_qsa_window(
 ) -> bool:
     return (
         q.ndim == 3
-        and 1024 <= q.shape[0] <= 8192
+        # Each pass must use the single-split 16-column reduction.
+        and q.shape[0] * kv_heads > 512
+        and q.shape[0] <= 8192
         and (kv_heads == 2 or (staged and kv_heads == 1))
         and q.shape[1:] == (8 * kv_heads, 256)
         and q.dtype == kv.dtype == torch.float16
@@ -2065,9 +2075,28 @@ def qsa_sparse_paged_attention(
             target_splits = 4
         else:
             target_splits = 1
-    gfx906_small_decode = (
+    gfx906_fp16_decode = (
         on_gfx906()
-        and (is_int4 or k_cache.dtype == torch.float16)
+        and k_cache.dtype == torch.float16
+        and q.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and logical_indices.shape[1] > 1024
+        and base_programs <= 256
+    )
+    if gfx906_fp16_decode:
+        block_n, partial_warps = 16, 2
+        if base_programs <= small_profile_limit:
+            target_splits = 64
+        elif base_programs <= 24:
+            target_splits = 32
+        elif base_programs <= 48:
+            target_splits = 16
+        else:
+            target_splits = 8
+    gfx906_small_decode = gfx906_fp16_decode or (
+        on_gfx906()
+        and is_int4
         and q.dtype == torch.float16
         and head_dim == 256
         and group_size == 8
@@ -2235,6 +2264,56 @@ def qsa_sparse_paged_attention(
             launch_options["llvm_fn_attrs"] = "amdgpu-sched-strategy=iterative-ilp"
         launch_options["window_bounds"] = window_bounds
         launch_options["window_state"] = window_state
+    if (
+        num_splits == 1
+        and on_gfx906()
+        and q.dtype == k_cache.dtype == v_cache.dtype == out.dtype == torch.float16
+        and head_dim == 256
+        and group_size == 8
+        and q.shape[0] <= 65535
+        and q.data_ptr() % 8 == 0
+        and out.data_ptr() % 8 == 0
+        and k_cache.data_ptr() % 8 == 0
+        and v_cache.data_ptr() % 8 == 0
+        and q.stride(0) % 4 == 0
+        and q.stride(1) % 4 == 0
+        and out.stride(0) % 4 == 0
+        and out.stride(1) % 4 == 0
+        and k_cache.stride(1) == v_cache.stride(1)
+        and k_cache.stride(1) % 8 == 0
+        and k_cache.stride(2) % 4 == 0
+        and v_cache.stride(2) % 4 == 0
+        and (
+            k_cache.shape[0] == 1
+            or (
+                k_cache.stride(0) == v_cache.stride(0)
+                and k_cache.stride(0) % 8 == 0
+            )
+        )
+        and (k_cache.shape[0] - 1) * k_cache.stride(0)
+        + (k_cache.shape[1] - 1) * k_cache.stride(1)
+        < (1 << 34)
+        and (
+            query_positions is None
+            or query_positions.dtype in (torch.int32, torch.int64)
+        )
+        and (window_state is None or window_state.data_ptr() % 16 == 0)
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "qsa_fp16_prefill_gfx906")
+    ):
+        torch.ops._rocm_C.qsa_fp16_prefill_gfx906(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            out,
+            query_positions,
+            window_bounds,
+            window_state,
+        )
+        return out
     partial_kernel = (
         _qsa_sparse_paged_gqa_int8_gfx906_kernel
         if use_gfx906_int8 or (is_int4 and on_gfx906())

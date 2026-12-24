@@ -94,6 +94,10 @@ from ..common.qsa_indexer import (
 )
 from .qsa_indexer import QSAIndexer
 
+
+class _CacheOnlyPrefillComplete(Exception):
+    """Internal early exit once cache-only MTP prefill finishes KV/index writes."""
+
 _QSA_ROPE_CACHE: WeakValueDictionary[tuple[Any, ...], RotaryEmbedding] = (
     WeakValueDictionary()
 )
@@ -651,16 +655,21 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         requests = metadata.req_id_per_token[: query.shape[0]]
         batch_rows = query.shape[0]
         full_output = output
+        decodes = metadata.num_decode_tokens
         rows = self.draft_rows
         if (
             rows is not None
             and positions is not None
-            and metadata.num_decode_tokens == 0
+            and decodes < batch_rows
             and batch_rows > rows.numel()
         ):
             # KV writes cover the full chunk. Only the sampled draft rows
             # need host reads, with the original batch's reduction order.
-            rows = rows[: metadata.num_reqs]
+            rows = rows[metadata.num_decodes : metadata.num_reqs]
+            if decodes:
+                # Keep the original verification rows and their request IDs
+                # together when resolving the hot-cache union.
+                rows = torch.cat((torch.arange(decodes, device=rows.device), rows))
             query = query.index_select(0, rows)
             selected = selected.index_select(0, rows)
             requests = requests.index_select(0, rows)
@@ -668,10 +677,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             output = torch.empty_like(query)
         else:
             rows = None
-        if (
-            cache.all_context_pages_resident
-            and metadata.num_decode_tokens < query.shape[0]
-        ):
+        if cache.all_context_pages_resident and decodes < query.shape[0]:
             states = runtime.request_state_indices[requests.long()]
             self._attend(
                 layer,
@@ -706,56 +712,6 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 batch_rows=batch_rows,
             )
 
-        decodes = metadata.num_decode_tokens
-        workspace = None
-        if (
-            rows is None
-            and metadata.num_reqs == 1
-            and not decodes
-            # Block-aligned prefills may have fewer rows than the scheduler
-            # budget. Two selections per position still amortize staging.
-            and 65536 < metadata.prefill_row_bound <= selected.numel() // 2
-            and supports_qsa_window(query, cache.view.cache, self.num_kv_heads)
-            and selected.dtype == requests.dtype == torch.int32
-            and selected.device == requests.device == query.device
-            and selected.is_contiguous()
-            and requests.is_contiguous()
-            and selected.ndim == 2
-            and selected.shape[0] == query.shape[0]
-            and requests.shape == (query.shape[0],)
-        ):
-            workspace = try_allocate_ordered_prefill(
-                runtime.cache_ops.host,
-                selected,
-                metadata.prefill_row_bound,
-                16,
-                (self.num_heads, self.head_size + 4),
-                split_heads=True,
-            )
-        if workspace is not None:
-            # The indexer emits complete groups in position order, followed
-            # by a causal tail. Preserve the single-split 16-column reduction.
-            tile, heads, _ = workspace.state.shape
-            kv = workspace.slots.unflatten(-1, (-1, 2 * self.head_size)).transpose(1, 2)
-            for start in range(0, query.shape[0], tile):
-                part = slice(start, start + tile)
-                for index, indices, bounds in stream_ordered_prefill(
-                    cache, selected[part], requests[part], workspace, 16
-                ):
-                    head = slice(index * heads, (index + 1) * heads)
-                    self._attend(
-                        layer,
-                        query[part, head],
-                        kv,
-                        indices,
-                        table,
-                        zero_req[part],
-                        output[part, head],
-                        None,
-                        window_bounds=bounds,
-                        window_state=workspace.state[: indices.shape[0]],
-                    )
-            return
         if decodes:
             physical = group.convert_logical_to_physical_topk(
                 0,
@@ -774,18 +730,83 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 (length * runtime.row_width, runtime.row_width, 1),
             )
             attend_physical(slice(0, decodes), flat, physical)
-        if decodes < query.shape[0]:
+
+        resident = cache.view.cache
+
+        def attend_span(begin: int, end: int, bound: int) -> None:
+            # Drop this window before allocating the next request's workspace.
+            workspace = None
+            if (
+                rows is None
+                and (
+                    metadata.prefill_spans
+                    or metadata.num_reqs - metadata.num_decodes == 1
+                )
+                # Block-aligned prefills may have fewer rows than the scheduler
+                # budget. Two selections per position still amortize staging.
+                and 65536 < bound <= selected[begin:end].numel() // 2
+                and supports_qsa_window(query[begin:end], resident, self.num_kv_heads)
+                and selected.dtype == requests.dtype == torch.int32
+                and selected.device == requests.device == query.device
+                and selected.is_contiguous()
+                and requests.is_contiguous()
+                and selected.ndim == 2
+                and selected.shape[0] == query.shape[0]
+                and requests.shape == (query.shape[0],)
+            ):
+                workspace = try_allocate_ordered_prefill(
+                    runtime.cache_ops.host,
+                    selected[begin:end],
+                    bound,
+                    16,
+                    (self.num_heads, self.head_size + 4),
+                    # Short tails need both KV heads in the same pass.
+                    split_heads=end - begin > 512,
+                )
+            if workspace is not None:
+                # The indexer emits complete groups in position order, followed
+                # by a causal tail. Preserve the single-split 16-column reduction.
+                tile, heads, _ = workspace.state.shape
+                kv = workspace.slots.unflatten(-1, (-1, 2 * self.head_size)).transpose(
+                    1, 2
+                )
+                for start in range(begin, end, tile):
+                    part = slice(start, min(start + tile, end))
+                    for index, indices, bounds in stream_ordered_prefill(
+                        cache, selected[part], requests[part], workspace, 16
+                    ):
+                        head = slice(index * heads, (index + 1) * heads)
+                        self._attend(
+                            layer,
+                            query[part, head],
+                            kv,
+                            indices,
+                            table,
+                            zero_req[part],
+                            output[part, head],
+                            None,
+                            window_bounds=bounds,
+                            window_state=workspace.state[: indices.shape[0]],
+                        )
+                return
             assert group.prefill_stream is not None
             for tile, payload, indices in stream_prefill(
                 cache,
-                selected[decodes:],
-                requests[decodes:],
+                selected[begin:end],
+                requests[begin:end],
                 group.prefill_stream,
-                metadata.prefill_row_bound,
+                bound,
             ):
-                part = slice(decodes + tile.start, decodes + tile.stop)
+                part = slice(begin + tile.start, begin + tile.stop)
                 attend_physical(part, payload, indices)
                 self._kv_view_cache = None
+
+        if decodes < query.shape[0]:
+            if rows is None and metadata.prefill_spans:
+                for span in metadata.prefill_spans:
+                    attend_span(*span)
+            else:
+                attend_span(decodes, query.shape[0], metadata.prefill_row_bound)
         if rows is not None:
             full_output.index_copy_(0, rows, output)
 
@@ -1045,6 +1066,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
 
         self.index_group: HiSparseMLAIndexGroup | None = None
         self.hisparse_cache = None
+        self._cache_only_prefill: bool = False
         if vllm_config.attention_config.hisparse_config is not None:
             if self.impl.octave_fmt is not None:
                 raise NotImplementedError(
@@ -1211,6 +1233,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             main_kv_cache = self.impl.kv_view(resident)
         elif (
             main_metadata.is_mm_prefill
+            and not self._cache_only_prefill
             and self.kv_cache_dtype == "int8_per_token_head"
             and self.use_fused_qsa_prepare
             and qkv is not None
@@ -1298,6 +1321,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             return
         if self.hisparse_cache is not None:
             self.hisparse_cache.finish_kv_update()
+        if self._cache_only_prefill:
+            raise _CacheOnlyPrefillComplete()
         assert query is not None
         query_positions = None
         if indexer_metadata.num_prefills and not self.indexer.skip_topk and on_gfx906():

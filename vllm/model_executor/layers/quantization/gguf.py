@@ -784,15 +784,18 @@ def _gguf_moe_decode_fused_cached(
 ) -> torch.Tensor | None:
     if not hasattr(torch.ops._C, "ggml_moe_a8_vec_silu_q8_weighted_sum_out"):
         return None
+    # w1_output, quant_x, and quant_w1_output are strictly transient scratch
+    # consumed within this single synchronous C++ op; share across layers to
+    # avoid allocating 40 copies per captured graph size.
     w1_output = _get_gguf_tensor_buffer(
-        ("_gguf_moe_host_fused_w1_out", w1.data_ptr(), w1_row, num_tokens, top_k),
+        ("_gguf_moe_host_fused_w1_out", w1_row, num_tokens, top_k),
         (num_tokens * top_k, w1_row),
         x.dtype,
         x.device,
     )
     quant_x = _get_gguf_q8_1_buffer(
         None,
-        ("_gguf_moe_host_fused_quant_x", w1.data_ptr(), num_tokens, x.shape[1]),
+        ("_gguf_moe_host_fused_quant_x", num_tokens, x.shape[1]),
         num_tokens,
         x.shape[1],
         x.device,
@@ -801,7 +804,6 @@ def _gguf_moe_decode_fused_cached(
         None,
         (
             "_gguf_moe_host_fused_quant_w1_out",
-            w2.data_ptr(),
             num_tokens,
             top_k,
             w1_row,
@@ -1010,7 +1012,15 @@ MOE_MMQ_QUANT_TYPES = (
 def _gguf_moe_use_mmq(qweight_type: int, num_tokens: int) -> bool:
     if qweight_type not in MOE_MMQ_QUANT_TYPES:
         return False
-    if num_tokens < _gguf_moe_mmq_min_tokens():
+    min_tokens = _gguf_moe_mmq_min_tokens()
+    if (
+        min_tokens == 9
+        and os.getenv("VLLM_GGUF_MOE_MMQ_MIN_TOKENS") is None
+        and _gguf_gfx906_small_batch_mmvq_enabled()
+        and qweight_type in (WeightType.Q4_K, WeightType.Q5_K, WeightType.Q6_K)
+    ):
+        min_tokens = 13
+    if num_tokens < min_tokens:
         return False
     return qweight_type not in IQ_MOE_MMQ_QUANT_TYPES or (
         ENABLE_GGUF_IQ_MOE_MMQ and num_tokens >= _gguf_iq_moe_mmq_min_tokens()
@@ -1032,7 +1042,7 @@ def _gguf_moe_prefill_token_tile(
         return 0
     from vllm.platforms.rocm import on_gfx906
 
-    if not on_gfx906() or routed_tokens < 24 * experts:
+    if not on_gfx906() or routed_tokens < 16 * experts:
         return 0
     # Q4_K gains from wider tiles only with full 128-row output groups.
     if quant_type == WeightType.Q8_0 or (quant_type == WeightType.Q4_K and rows % 128):
@@ -1045,7 +1055,9 @@ def _gguf_moe_prefill_token_tile(
         and routed_tokens >= 32 * experts
     ):
         return 32
-    if quant_type in (2, 3, 10, 12, 13, 14, 20, 23) and routed_tokens < 48 * experts:
+    if quant_type == WeightType.Q4_K and routed_tokens < 24 * experts:
+        return 0
+    if quant_type in (2, 3, 10, 20, 23) and routed_tokens < 48 * experts:
         return 0
     # Amortize unpacking across 64 routes when padding is a small fraction
     # of the batch. Both projections can reuse the same route alignment.
@@ -1105,13 +1117,33 @@ def _iq_mmq_beats_dequant(
     return x.shape[1] > qweight.shape[0]
 
 
+def _gguf_q8_gfx906_mmvq_max_batch(rows: int, cols: int) -> int:
+    # A 64-token MMQ tile underfills gfx906 when decode batches have 9-48
+    # verification rows. Keep narrow-K or tall-N shapes on MMQ once tiled
+    # 4-row MMVQ launches exceed MMQ's fixed tile cost.
+    if cols >= 4096 and rows <= 2048:
+        return 48
+    if cols == 2048:
+        if rows <= 512:
+            return 64
+        if rows <= 2048:
+            return 48
+        if rows <= 4096:
+            return 24
+        if rows <= 8192:
+            return 18
+        return 12
+    return 8
+
+
 def _use_gfx906_prefill_mmvq(x: torch.Tensor, weight: torch.Tensor) -> bool:
     # A 64-token MMQ tile underfills the GPU for short, narrow projections.
     rows = weight.shape[0]
+    cols = x.shape[1]
     return (
-        8 < x.shape[0] <= (64 if rows <= 512 else 32)
-        and 32 <= rows <= 1024
-        and x.shape[1] == 2048
+        8 < x.shape[0] <= _gguf_q8_gfx906_mmvq_max_batch(rows, cols)
+        and rows >= 32
+        and cols in (2048, 4096)
         and x.dtype == torch.float16
         and x.is_cuda
         and x.device == weight.device
@@ -1142,7 +1174,7 @@ def _fused_mul_mat_gguf(
             if (
                 envs.VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV
                 and x.ndim == 2
-                and x.shape[0] <= 4
+                and x.shape[0] <= 36
                 and x.is_contiguous()
                 and x.data_ptr() % 16 == 0
             ):
@@ -1152,7 +1184,7 @@ def _fused_mul_mat_gguf(
             envs.VLLM_QWEN4EXP_GDN_OUT_PROJ_GEMV
             and current_platform.is_rocm()
             and x.ndim == 2
-            and x.shape[0] <= 32
+            and x.shape[0] <= 36
             and qweight.ndim == 2
             and 1024 <= qweight.shape[0] <= 8192
             and 512 <= qweight.shape[1] <= 8192
@@ -2140,7 +2172,18 @@ def try_gguf_rms_norm_gated_out_proj_mmvq(
         return None
     if weight.numel() != x.shape[2]:
         return None
-    if x.shape[0] > _mmvq_safe_batch(qweight, qweight_type):
+    max_batch = _mmvq_safe_batch(qweight, qweight_type)
+    if (
+        qweight_type == WeightType.Q8_0
+        and x.dtype == torch.float16
+        and _gguf_gfx906_small_batch_mmvq_enabled()
+        and _gguf_gfx906_mmvq_max_batch() == 8
+        and not envs.VLLM_BATCH_INVARIANT
+    ):
+        max_batch = max(
+            max_batch, _gguf_q8_gfx906_mmvq_max_batch(qweight.shape[0], col)
+        )
+    if x.shape[0] > max_batch:
         return None
 
     if ENABLE_GGUF_LINEAR_PROFILE:
@@ -2229,7 +2272,18 @@ def try_gguf_sigmoid_gated_out_proj_mmvq(
         return None
 
     col = x.shape[1]
-    if x.shape[0] > _mmvq_safe_batch(qweight, qweight_type):
+    max_batch = _mmvq_safe_batch(qweight, qweight_type)
+    if (
+        qweight_type == WeightType.Q8_0
+        and x.dtype == torch.float16
+        and _gguf_gfx906_small_batch_mmvq_enabled()
+        and _gguf_gfx906_mmvq_max_batch() == 8
+        and not envs.VLLM_BATCH_INVARIANT
+    ):
+        max_batch = max(
+            max_batch, _gguf_q8_gfx906_mmvq_max_batch(qweight.shape[0], col)
+        )
+    if x.shape[0] > max_batch:
         return None
 
     if ENABLE_GGUF_LINEAR_PROFILE:
@@ -2680,6 +2734,49 @@ def _fused_moe_gguf_impl(
                 band_rows = N
             out = x.new_empty((0, input_cols))
         else:
+            (
+                fused_act_quant_available,
+                fused_w2_weighted_sum_available,
+                _,
+            ) = _gguf_moe_ops_available()
+            if (
+                activation == "silu"
+                and use_fused_act_quant
+                and use_fused_w2_weighted_sum
+                and top_k <= fused_w2_weighted_sum_max_topk
+                and fused_act_quant_available
+                and fused_w2_weighted_sum_available
+                and out.is_contiguous()
+                and topk_ids.dtype == torch.int32
+                and topk_ids.is_contiguous()
+                and topk_weights.is_contiguous()
+            ):
+                quant_w2 = timer.record(
+                    "act",
+                    lambda: ops.ggml_silu_and_mul_quantize_row_q8_1(
+                        out.reshape(num_tokens * top_k, N)
+                    ),
+                )
+                staged_w2 = (
+                    staging.stage(w2, w2_offloaded) if staging is not None else w2
+                )
+                out_hidden_states = timer.record(
+                    "w2",
+                    lambda: ops.ggml_moe_q8_vec_weighted_sum(
+                        quant_w2,
+                        staged_w2,
+                        topk_ids,
+                        topk_weights,
+                        top_k,
+                        qweight_type2,
+                        w2.shape[1],
+                        num_tokens,
+                        N // 2,
+                        x.dtype,
+                    ),
+                )
+                timer.report()
+                return out_hidden_states
             out = timer.record("act", lambda: act(out))
         if band_rows < down_rows:
             staged = staging.stage(w2, w2_offloaded) if staging is not None else w2

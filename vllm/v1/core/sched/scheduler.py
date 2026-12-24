@@ -56,6 +56,12 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
+from vllm.v1.core.sched.prefill_utils import (
+    can_limit_prefill,
+    hisparse_prefill_budget,
+    qsa_prefill_shares,
+    qsa_refill_budget,
+)
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
@@ -434,6 +440,10 @@ class Scheduler(SchedulerInterface):
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
         self.prefill_capacity_bound = False
+        self._last_long_prefill_step = 0
+        self._qsa_windows = getattr(
+            vllm_config.model_config.hf_text_config, "model_type", None
+        ) in ("qwen4_exp", "qwen4_exp_text")
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -591,6 +601,8 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         num_new_local_computed_tokens: int = 0,
         num_external_computed_tokens: int = 0,
+        *,
+        decode_limited_budget: int | None = None,
     ) -> int:
         """Clip a prefill chunk so it ends where Mamba state must be cached.
 
@@ -651,6 +663,14 @@ class Scheduler(SchedulerInterface):
             long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
             if long_prefill_threshold > 0:
                 max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
+            if (
+                decode_limited_budget is not None
+                and self.scheduler_config.enable_chunked_prefill
+                and not request.has_encoder_inputs
+            ):
+                # Let the first text prefill reach a block boundary over multiple
+                # steps even when ongoing decode leaves less than one block.
+                max_prefill_tokens = min(max_prefill_tokens, decode_limited_budget)
             aligned_end = end // block_size * block_size
             if aligned_end > start or block_size <= max_prefill_tokens:
                 end = aligned_end
@@ -815,6 +835,8 @@ class Scheduler(SchedulerInterface):
         # request there is nobody to starve, so let it use the whole budget.
         num_running, num_waiting = self.get_request_counts()
         num_eligible_reqs = num_running + num_waiting
+        if not num_running:
+            self._last_long_prefill_step = 0
         long_prefill_token_threshold = (
             self.scheduler_config.long_prefill_token_threshold
             if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
@@ -830,17 +852,34 @@ class Scheduler(SchedulerInterface):
         # Mixed steps share a single prefill quota across running and new
         # requests. Keep explicit chunk limits and unsplittable media intact.
         mixed_budget = None
-        if (
+        auto_chunk = (
             self.scheduler_config.auto_prefill_chunk_size
             and self.scheduler_config.enable_chunked_prefill
             and not long_prefill_token_threshold
             and num_eligible_reqs > 1
-            and any(not req.is_prefill_chunk for req in self.running)
-        ):
+        )
+        if auto_chunk and any(not req.is_prefill_chunk for req in self.running):
             forward_limit = self.scheduler_config.max_num_forward_tokens or input_budget
             mixed_budget = min(forward_limit, max(1, token_budget // 2))
             if self.need_mamba_block_aligned_split:
                 mixed_budget = max(1, mixed_budget // self.block_size) * self.block_size
+
+        long_chunk = None
+        if auto_chunk:
+            long_chunk = hisparse_prefill_budget(
+                self, mixed_budget, self._last_long_prefill_step
+            )
+
+        shares: dict[str, int] = {}
+        pace_refills = long_chunk is not None and self._qsa_windows
+        if pace_refills:
+            if mixed_budget is None:
+                shares = qsa_prefill_shares(self)
+            else:
+                mixed_budget = min(
+                    mixed_budget, qsa_refill_budget(self, self._last_long_prefill_step)
+                )
+        prefill_slots = len(shares) or 1
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -891,12 +930,37 @@ class Scheduler(SchedulerInterface):
                 self._request_prefill_budget(request),
             )
 
+            long_prefill = False
             if (
-                mixed_budget is not None
-                and request.is_prefill_chunk
-                and not request.has_encoder_inputs
+                request.is_prefill_chunk
+                and (long_chunk is not None or mixed_budget is not None)
+                and can_limit_prefill(
+                    self,
+                    request,
+                    request.num_computed_tokens,
+                    num_new_tokens,
+                    long_chunk,
+                    mixed_budget,
+                )
             ):
-                num_new_tokens = min(num_new_tokens, mixed_budget)
+                if (
+                    long_chunk is not None
+                    and request.num_prompt_tokens > self.max_num_scheduled_tokens
+                ):
+                    quota = shares.get(request.request_id, long_chunk)
+                    if (
+                        not prefill_slots
+                        or not quota
+                        or (prefill_scheduled and request.request_id not in shares)
+                    ):
+                        req_index += 1
+                        continue
+                    long_prefill = True
+                    if mixed_budget is not None:
+                        quota = min(quota, mixed_budget)
+                    num_new_tokens = min(num_new_tokens, quota)
+                elif mixed_budget is not None:
+                    num_new_tokens = min(num_new_tokens, mixed_budget)
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -910,7 +974,13 @@ class Scheduler(SchedulerInterface):
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
-                    request, num_new_tokens
+                    request,
+                    num_new_tokens,
+                    decode_limited_budget=(
+                        min(token_budget, input_budget - draft_slots)
+                        if scheduled_running_reqs and not prefill_scheduled
+                        else None
+                    ),
                 )
 
             # Schedule encoder inputs.
@@ -1071,7 +1141,14 @@ class Scheduler(SchedulerInterface):
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
-            if mixed_budget is not None and request.is_prefill_chunk:
+            if long_prefill:
+                prefill_slots -= 1
+                if not prefill_slots:
+                    mixed_budget = 0
+                self._last_long_prefill_step = self.current_step
+            elif mixed_budget is not None and request.is_prefill_chunk:
+                if pace_refills:
+                    self._last_long_prefill_step = self.current_step
                 mixed_budget = max(0, mixed_budget - num_new_tokens)
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
@@ -1386,6 +1463,7 @@ class Scheduler(SchedulerInterface):
                 duplicate_encoder_inputs = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
+                long_prefill = False
 
                 # SWA bounded replay: recompute the tail of the hit without
                 # rewriting its cached KV. An async load replays once the KV
@@ -1434,6 +1512,31 @@ class Scheduler(SchedulerInterface):
                     # `request.num_prompt_tokens` to consider the resumed
                     # requests, which have output tokens.
                     num_new_tokens = request.num_tokens - num_computed_tokens
+                    limit_prefill = (
+                        long_chunk is not None or mixed_budget is not None
+                    ) and can_limit_prefill(
+                        self,
+                        request,
+                        num_computed_tokens,
+                        min(num_new_tokens, request_token_budget),
+                        long_chunk,
+                        mixed_budget,
+                    )
+                    if (
+                        long_chunk is not None
+                        and limit_prefill
+                        and num_new_tokens > self.max_num_scheduled_tokens
+                    ):
+                        if not prefill_slots or long_chunk == 0:
+                            break
+                        if (
+                            prefill_scheduled or scheduled_new_reqs
+                        ) and request_id not in shares:
+                            break
+                        long_prefill = True
+                        request_token_budget = min(
+                            request_token_budget, shares.get(request_id, long_chunk)
+                        )
 
                     # Pad new decode requests to uniform spec decoding size to
                     # preserve full cudagraph for this step.
@@ -1461,9 +1564,9 @@ class Scheduler(SchedulerInterface):
 
                     if (
                         mixed_budget is not None
+                        and limit_prefill
                         and num_new_tokens > 1
                         and not pad_spec_decode
-                        and not request.has_encoder_inputs
                     ):
                         if not mixed_budget:
                             break
@@ -1494,6 +1597,13 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             num_new_local_computed_tokens,
                             num_external_computed_tokens,
+                            decode_limited_budget=(
+                                min(token_budget, input_budget - draft_slots)
+                                if scheduled_running_reqs
+                                and not prefill_scheduled
+                                and not scheduled_new_reqs
+                                else None
+                            ),
                         )
                         if num_new_tokens == 0:
                             break
@@ -1719,7 +1829,14 @@ class Scheduler(SchedulerInterface):
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
-                if mixed_budget is not None and not pad_spec_decode:
+                if long_prefill:
+                    prefill_slots -= 1
+                    if not prefill_slots:
+                        mixed_budget = 0
+                    self._last_long_prefill_step = self.current_step
+                elif mixed_budget is not None and not pad_spec_decode:
+                    if pace_refills:
+                        self._last_long_prefill_step = self.current_step
                     mixed_budget = max(0, mixed_budget - num_new_tokens)
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING

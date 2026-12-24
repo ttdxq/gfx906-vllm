@@ -497,42 +497,53 @@ torch::Tensor gfx906_gemv(const at::Tensor& x, const at::Tensor& weight) {
       "gfx906 GEMV requires aligned contiguous FP16 input of width "
       "4096 and dense FP16 or planar GDN Q8_0 weights on one GPU");
   const int64_t rows = weight.size(0);
+  const int64_t tokens = x.size(0);
+  const int64_t max_tokens = packed ? 36 : 4;
   TORCH_CHECK(
-      x.size(0) >= (packed ? 1 : 2) && x.size(0) <= 4 && rows >= 1024 &&
+      tokens >= (packed ? 1 : 2) && tokens <= max_tokens && rows >= 1024 &&
           rows <= 8192 && rows % 2 == 0,
-      "gfx906 GEMV requires 2-4 tokens (1-4 for Q8_0) and 1024-8192 even rows");
+      "gfx906 GEMV requires 2-4 tokens (1-36 for Q8_0) and 1024-8192 even rows");
   const at::cuda::OptionalCUDAGuard guard(device_of(x));
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(std::string(props->gcnArchName).find("gfx906") == 0 &&
                   props->warpSize == 64,
               "gfx906 GEMV requires gfx906 wave64 execution");
-  auto out = torch::empty({x.size(0), rows}, x.options());
+  auto out = torch::empty({tokens, rows}, x.options());
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const auto launch = [&]<int Tokens, bool Packed>() {
+  constexpr int64_t kVecsPerRow = 4096 / 8;
+  const auto launch = [&]<int Tokens, bool Packed>(const float4* x_chunk,
+                                                    half* out_chunk) {
     gfx906_gemv_kernel<Tokens, Packed><<<rows / 2, 256, 0, stream>>>(
-        static_cast<const float4*>(x.data_ptr()), weight.data_ptr(),
-        static_cast<half*>(out.data_ptr()));
+        x_chunk, weight.data_ptr(), out_chunk);
   };
-  const auto dispatch = [&]<bool Packed>() {
-    switch (x.size(0)) {
+  const auto dispatch = [&]<bool Packed>(int64_t count, const float4* x_chunk,
+                                         half* out_chunk) {
+    switch (count) {
       case 1:
-        if constexpr (Packed) launch.template operator()<1, true>();
+        if constexpr (Packed) launch.template operator()<1, true>(x_chunk, out_chunk);
         break;
       case 2:
-        launch.template operator()<2, Packed>();
+        launch.template operator()<2, Packed>(x_chunk, out_chunk);
         break;
       case 3:
-        launch.template operator()<3, Packed>();
+        launch.template operator()<3, Packed>(x_chunk, out_chunk);
         break;
       case 4:
-        launch.template operator()<4, Packed>();
+        launch.template operator()<4, Packed>(x_chunk, out_chunk);
         break;
     }
   };
-  if (packed)
-    dispatch.template operator()<true>();
-  else
-    dispatch.template operator()<false>();
+  const auto* x_ptr = static_cast<const float4*>(x.data_ptr());
+  auto* out_ptr = static_cast<half*>(out.data_ptr());
+  if (packed) {
+    for (int64_t start = 0; start < tokens; start += 4) {
+      const int64_t chunk = std::min<int64_t>(4, tokens - start);
+      dispatch.template operator()<true>(chunk, x_ptr + start * kVecsPerRow,
+                                         out_ptr + start * rows);
+    }
+  } else {
+    dispatch.template operator()<false>(tokens, x_ptr, out_ptr);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

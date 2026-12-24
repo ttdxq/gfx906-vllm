@@ -1868,14 +1868,20 @@ static void ggml_mul_mat_vec_q8_dispatch(
   if (vecs > 4) {
     const bool planar = type >= 12 && type <= 14 && planar_k_enabled() &&
                         gguf_planar_is_planar(W);
-    bool tile_iq = false;
+    bool tile_decode = false;
 #if defined(USE_ROCM)
-    if (vecs <= 8 && ((type >= 16 && type <= 23) || type == 29)) {
+    // Avoid rereading wide Q8/K-quant projections once per verification row.
+    // Narrow projections cannot amortize the second launch.
+    const bool wide_q8 = type == 8 && row >= q8_0_row_tile_min_rows() &&
+                         col >= 1024 && q8_0_row_tile() == 4;
+    const bool wide_k = type >= 12 && type <= 14 && row >= 4096 && col >= 1024;
+    if ((wide_q8 && vecs <= 48) ||
+        (vecs <= 8 && (wide_k || (type >= 16 && type <= 23) || type == 29))) {
       const auto* props = at::cuda::getCurrentDeviceProperties();
-      tile_iq = std::string(props->gcnArchName).find("gfx906") == 0;
+      tile_decode = std::string_view(props->gcnArchName).starts_with("gfx906");
     }
 #endif
-    if (planar || tile_iq) {
+    if (planar || tile_decode) {
       const int blocks = ((col + 511) / 512 * 512) / QK8_1;
       const auto* input = static_cast<const block_q8_1*>(quant_X);
       for (int start = 0; start < vecs; start += 4) {
@@ -3140,10 +3146,13 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
                            col, batch, stream);
 
 #ifdef USE_ROCM
-    if (type >= 12 && type <= 14 && X.scalar_type() == at::kHalf &&
-        batch > 8 && batch <= 32 && row >= 512 && row <= 8192 &&
-        row % 32 == 0 && col == padded && col > 0 &&
-        !gguf_mmq_gridswap_enabled() && gguf_planar_is_planar(W.data_ptr()) &&
+    // Wide projections also benefit from avoiding a padded 64-token tile.
+    // Beyond three 8-token tiles the extra weight reads offset the savings.
+    const int small_batch_limit = row <= 8192 ? 32 : 24;
+    if (type >= 12 && type <= 14 && X.scalar_type() == at::kHalf && batch > 8 &&
+        batch <= small_batch_limit && row >= 512 && row % 32 == 0 &&
+        col == padded && col > 0 && !gguf_mmq_gridswap_enabled() &&
+        gguf_planar_is_planar(W.data_ptr()) &&
         std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)
             .starts_with("gfx906")) {
       ggml_small_planar_mmq(W.data_ptr(), quant_X.data_ptr(), Y.data_ptr(),
@@ -3174,9 +3183,8 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
         break;
       case 8:
 #ifdef USE_ROCM
-        if (X.scalar_type() == at::kHalf && batch >= 4096 && batch <= 8192 &&
-            batch % 64 == 0 && row >= 512 && row % 128 == 0 && col == padded &&
-            col > 0 &&
+        if (X.scalar_type() == at::kHalf && batch >= 512 && batch <= 8192 &&
+            row >= 512 && row % 128 == 0 && col == padded && col > 0 &&
             std::string_view(
                 at::cuda::getCurrentDeviceProperties()->gcnArchName)
                 .starts_with("gfx906")) {

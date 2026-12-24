@@ -305,6 +305,34 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         for attention in self._iter_qsa_attentions():
             attention.indexer.skip_topk = skip
 
+    def cache_only_prefill(self):
+        """Exit after KV and index writes when a prefill chunk samples no drafts."""
+        from contextlib import contextmanager
+
+        from .qsa import _CacheOnlyPrefillComplete
+
+        @contextmanager
+        def _guard():
+            attentions = (
+                list(self._iter_qsa_attentions()) if len(self.layers) == 1 else []
+            )
+            if len(attentions) != 1 or not attentions[0].use_fused_qsa_prepare:
+                yield
+                return
+            attention = attentions[0]
+            prev_skip = attention.indexer.skip_topk
+            attention._cache_only_prefill = True
+            attention.indexer.skip_topk = True
+            try:
+                yield
+            except _CacheOnlyPrefillComplete:
+                pass
+            finally:
+                attention._cache_only_prefill = False
+                attention.indexer.skip_topk = prev_skip
+
+        return _guard()
+
     def set_prefill_rows(self, rows: torch.Tensor) -> None:
         """Read attention only for rows the speculator may sample or recycle."""
         from vllm.platforms.rocm import on_gfx906

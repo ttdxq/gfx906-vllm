@@ -1332,6 +1332,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   if(VLLM_SKINNY_ARCHES)
     message(STATUS "Building skinny_gemms for archs: ${VLLM_SKINNY_ARCHES}")
     set(VLLM_SKINNY_SRC
+      "csrc/rocm/qsa_fp16_prefill_gfx906.cu"
       "csrc/rocm/skinny_gemms_llmm1.cu"
       "csrc/rocm/skinny_gemms_swmmac.cu"
       "csrc/rocm/skinny_gemms_wvsplitk.cu"

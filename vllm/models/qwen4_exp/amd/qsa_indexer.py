@@ -383,6 +383,9 @@ class QSAIndexer(nn.Module):
             ),
             max_seq_len=metadata.max_seq_len if max_seq_len is None else max_seq_len,
             draft_rows=draft_rows,
+            single_request_batch=(
+                metadata.num_prefills == 1 and metadata.num_decodes == 0
+            ),
         )
 
     def forward(

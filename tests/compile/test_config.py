@@ -780,7 +780,8 @@ _CAPTURE_SIZE_FIELDS = (
 
 
 @pytest.mark.parametrize("seqs", [3, 5, 8, 16])
-def test_gfx906_gguf_small_decode_graphs(monkeypatch, seqs):
+@pytest.mark.parametrize("drafts", [0, 2])
+def test_gfx906_gguf_small_decode_graphs(monkeypatch, seqs, drafts):
     from vllm.config.offload import OffloadConfig
 
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
@@ -790,7 +791,7 @@ def test_gfx906_gguf_small_decode_graphs(monkeypatch, seqs):
         cc = CompilationConfig(
             cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE, **settings
         )
-        config = _mock_config_for_cudagraph_sizes(seqs, 0, 256, cc)
+        config = _mock_config_for_cudagraph_sizes(seqs, drafts, 256, cc, method="mtp")
         config.model_config.quantization = "gguf"
         config.offload_config = OffloadConfig()
         config.offload_config.uva.cpu_offload_gb = offload
@@ -805,11 +806,12 @@ def test_gfx906_gguf_small_decode_graphs(monkeypatch, seqs):
     )
     assert default.decode_cudagraph_capture_request_sizes == sorted(
         set(sparse.decode_cudagraph_capture_request_sizes)
-        | set(range(1, min(seqs, 8) + 1))
+        | set(range(1, min(seqs, 8, 16 // (drafts + 1)) + 1))
+        | ({12} if drafts == 2 and seqs >= 12 else set())
     )
     explicit = resolve(decode_cudagraph_capture_request_sizes=[1, 2])
     assert explicit.decode_cudagraph_capture_request_sizes == [1, 2]
-    legacy = resolve(cudagraph_capture_sizes=[1, 2])
+    legacy = resolve(cudagraph_capture_sizes=[drafts + 1, 2 * (drafts + 1)])
     assert legacy.decode_cudagraph_capture_request_sizes == [1, 2]
 
 

@@ -603,35 +603,39 @@ def test_residency_updates_persist_by_state_row():
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm hot row lookup")
 @pytest.mark.parametrize(("width", "capacity"), [(257, 771), (2051, 8204)])
-def test_hisparse_single_request_replay_matches_batch_lru(width, capacity):
+@pytest.mark.parametrize("batch", [1, 4])
+def test_hisparse_direct_replay_matches_batch_lru(width, capacity, batch):
     """Repeated verification rows must preserve both the plan and future evictions."""
     from vllm.platforms.rocm import on_gfx906
     from vllm.v1.hisparse.rocm import ROCmCacheOps
 
     if not on_gfx906():
-        pytest.skip("Single-request direct lookup requires gfx906")
+        pytest.skip("Direct lookup requires gfx906")
 
     page = 128
-    pages = 8 * capacity // page
+    # Four requests span multiple directory groups and share host prefixes.
+    pages = 8 * capacity // page if batch == 1 else 9000
     host = torch.empty((pages * page, 16), dtype=torch.uint8, pin_memory=True)
     ops = ROCmCacheOps(host)
     assert ops.use_direct_lookup
     with torch.device("cuda"):
         num_blocks = (capacity + page - 1) // page
-        hot = torch.empty((num_blocks + 2, page, 16), dtype=torch.uint8)
-        table = torch.arange(num_blocks, 0, -1, dtype=torch.int32)[None]
-        source = torch.arange(1, pages, dtype=torch.int32)[None]
+        hot = torch.empty((batch * num_blocks + 2, page, 16), dtype=torch.uint8)
+        table = torch.arange(batch * num_blocks, 0, -1, dtype=torch.int32).view(
+            batch, -1
+        )
+        source = torch.arange(1, pages, dtype=torch.int32).repeat(batch, 1)
         resident = torch.zeros_like(source)
-        resident[:, ::7] = num_blocks + 1
-        ids = torch.full((3, width), -1, dtype=torch.int32)
-        requests = torch.zeros(3, dtype=torch.int32)
+        resident[:, ::7] = batch * num_blocks + 1
+        ids = torch.full((batch * 3, width), -1, dtype=torch.int32)
+        requests = torch.arange(batch, dtype=torch.int32).repeat_interleave(3)
         valid = torch.tensor([3], dtype=torch.int32)
-        states = torch.tensor([0], dtype=torch.int32)
+        states = torch.arange(batch, dtype=torch.int32)
         lengths = torch.empty_like(requests)
         plan = dict(
             gpu_rows=ids.clone(),
-            tags=torch.full((1, capacity), -1, dtype=torch.int32),
-            lru=torch.arange(capacity, dtype=torch.int32).short()[None],
+            tags=torch.full((batch, capacity), -1, dtype=torch.int32),
+            lru=torch.arange(capacity, dtype=torch.int32).short().repeat(batch, 1),
             stats=torch.zeros(2, dtype=torch.int64),
             physical=ids.clone(),
             swap_src=ids.clone(),
@@ -648,7 +652,7 @@ def test_hisparse_single_request_replay_matches_batch_lru(width, capacity):
             ids,
             states=states,
             region_stride=capacity,
-            max_union_rows=ids.numel(),
+            max_union_rows=3 * width,
             attention_stride=2 * page,
             requests=requests,
             source=source,
@@ -670,10 +674,19 @@ def test_hisparse_single_request_replay_matches_batch_lru(width, capacity):
     torch.cuda.current_stream().wait_stream(stream)
     offsets = torch.arange(ids.numel(), device="cuda", dtype=torch.int32).view_as(ids)
     for step, rows in enumerate((3, 2, 3, 0, 3, 3, 1)):
-        valid.fill_(rows)
-        states.fill_(-1 if step == 5 else 0)
+        valid.fill_(rows * batch)
+        states.copy_(torch.arange(batch, device="cuda", dtype=torch.int32).roll(step))
+        if step == 5:
+            states[0] = -1
+        if step == 2 and batch > 1:
+            requests[2] = 1
+            requests[5] = 2
+            requests[8] = 3
+            valid.fill_(batch * 3 - 1)
+        else:
+            requests.copy_(torch.arange(batch, device="cuda").repeat_interleave(3))
         ids.copy_((pages - 1) * page - 1 - (offsets + step * width))
-        ids[1, ::2] = ids[0, ::2]
+        ids[1::3, ::2] = ids[0, ::2]
         ids[:, ::11] = -1
         ids[0, 1] = (pages - 1) * page - 1
         graph.replay()

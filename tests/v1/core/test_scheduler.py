@@ -2215,6 +2215,324 @@ def test_auto_prefill_shares_one_mixed_budget():
     assert sorted(output.num_scheduled_tokens.values()) == [1, 128, 384]
 
 
+@pytest.mark.parametrize("count", [2, 4, 8])
+def test_auto_hisparse_qsa_shares_long_prefill(count):
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B", max_num_batched_tokens=8192, max_model_len=32768
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    for req in create_requests(num_requests=count, num_tokens=16384):
+        scheduler.add_request(req)
+    slots = min(count, 4)
+    for _ in range(2 * slots):
+        output = scheduler.schedule()
+        assert list(output.num_scheduled_tokens.values()) == [8192 // slots] * slots
+        _model_output(
+            scheduler,
+            output,
+            [
+                [] if scheduler.requests[r].is_prefill_chunk else [1]
+                for r in output.num_scheduled_tokens
+            ],
+        )
+    assert len(scheduler.running) == slots
+    assert all(not req.is_prefill_chunk for req in scheduler.running)
+
+
+def test_auto_hisparse_qsa_late_arrival_catches_up():
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B", max_num_batched_tokens=8192, max_model_len=32768
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    first, second = create_requests(num_requests=2, num_tokens=16384)
+    scheduler.add_request(first)
+    _model_output(scheduler, scheduler.schedule(), [[]])
+    scheduler.add_request(second)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[first.request_id] > 0
+    assert output.num_scheduled_tokens[second.request_id] > 4096
+    _model_output(scheduler, output, [[], []])
+    assert abs(first.num_computed_tokens - second.num_computed_tokens) <= 32
+
+
+@pytest.mark.parametrize("count", [2, 4])
+def test_auto_hisparse_qsa_rotates_full_tiles_and_joins_tails(count):
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-Next-80B-A3B-Instruct",
+        max_model_len=131072,
+        skip_tokenizer_init=True,
+        max_num_batched_tokens=8192,
+        enable_prefix_caching=True,
+        kv_cache_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 32000
+    scheduler._qsa_windows = True
+    requests = create_requests(num_requests=count, num_tokens=94719, max_tokens=1)
+    scheduler.add_request(requests[0])
+    _model_output(scheduler, scheduler.schedule(), [[]])
+    for req in requests[1:]:
+        scheduler.add_request(req)
+    if count > 2:
+        for _ in range(10):
+            output = scheduler.schedule()
+            assert output.num_scheduled_tokens == {requests[0].request_id: 8192}
+            _model_output(scheduler, output, [[]])
+    output = scheduler.schedule()
+    assert len(output.num_scheduled_tokens) == count
+    group = requests if count == 2 else requests[1:]
+    _model_output(scheduler, output, [[]] * count)
+    if count > 2:
+        # Mamba clipped the head at its last cacheable position. Let it
+        # finish before rotating the rest of the queue.
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {requests[0].request_id: 15}
+        _model_output(scheduler, output, [[7]])
+    for _ in range(count * 13):
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens
+        assert 0 < sum(scheduled.values()) <= 8192
+        if any(not req.is_prefill_chunk for req in group):
+            assert all(not req.is_prefill_chunk for req in group)
+            assert len(scheduled) == len(group)
+            return
+        if min(r.num_tokens - r.num_computed_tokens for r in group) > 8192:
+            assert list(scheduled.values()) == [8192]
+        _model_output(scheduler, output, [[]] * len(scheduled))
+    pytest.fail("Long prompts did not finish together")
+
+
+@pytest.mark.parametrize("host_pages", [11842, 11841])
+def test_auto_hisparse_qsa_uses_long_tail_for_admission(host_pages):
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B", max_num_batched_tokens=8192, num_blocks=30000
+    )
+    scheduler.max_model_len = 131072
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = host_pages
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    first, peer = create_requests(num_requests=2, num_tokens=94719)
+    scheduler.add_request(first)
+    for _ in range(11):
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {first.request_id: 8192}
+        _model_output(scheduler, output, [[]])
+    scheduler.add_request(peer)
+    expected = {first.request_id: 4607}
+    if host_pages == 11842:
+        expected[peer.request_id] = 3585
+    assert scheduler.schedule().num_scheduled_tokens == expected
+
+
+def test_auto_hisparse_qsa_short_refill_leaves_decode_turns():
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B", max_num_batched_tokens=8192, max_model_len=16384
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    for length, name in [(1024, "decode"), (4096, "refill")]:
+        (req,) = create_requests(num_requests=1, num_tokens=length, req_ids=[name])
+        scheduler.add_request(req)
+        output = scheduler.schedule()
+        if name == "refill":
+            assert output.num_scheduled_tokens == {
+                "decode": 1,
+                "refill": scheduler.cache_config.block_size,
+            }
+        _model_output(scheduler, output, [[1]] if name == "decode" else [[1], []])
+    assert scheduler.schedule().num_scheduled_tokens == {"decode": 1}
+
+
+def test_auto_hisparse_qsa_amortizes_concurrent_refill():
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B", max_num_batched_tokens=8192, max_model_len=16384
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    for req in create_requests(num_requests=2, num_tokens=1024, max_tokens=100):
+        scheduler.add_request(req)
+    _model_output(scheduler, scheduler.schedule(), [[1], [1]])
+    (refill,) = create_requests(num_requests=1, num_tokens=4096, req_ids=["refill"])
+    scheduler.add_request(refill)
+    for step in range(33):
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens
+        if step in (0, 32):
+            assert scheduled["refill"] == 2 * scheduler.block_size
+        else:
+            assert "refill" not in scheduled
+        _model_output(
+            scheduler, output, [[] if r == "refill" else [1] for r in scheduled]
+        )
+
+
+def test_auto_hisparse_interleaves_long_prefills_with_decode():
+    scheduler = create_scheduler(max_num_batched_tokens=1024)
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 1024
+    scheduler.has_mamba_layers = True
+
+    def step():
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=list(scheduled),
+                sampled_token_ids=[
+                    [] if scheduler.requests[r].is_prefill_chunk else [1]
+                    for r in scheduled
+                ],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        return scheduled
+
+    for req in create_requests(
+        num_requests=3, num_tokens=1152, max_tokens=400, req_ids=["a", "b", "c"]
+    ):
+        scheduler.add_request(req)
+    assert step() == {"a": 1024}
+    # Keep the long tail separate from the next prompt's first chunk.
+    assert step() == {"a": 128}
+    assert step() == {"a": 1}
+    assert step() == {"a": 1}
+    # A backlog must neither disable decode progress nor starve prefill.
+    for _ in range(256):
+        scheduled = step()
+        assert scheduled["a"] == 1
+        if "b" in scheduled:
+            break
+    assert 0 < scheduled["b"] < 512
+    assert "c" not in scheduled
+    assert step() == {"a": 1}
+    scheduler.finish_requests(["a"], RequestStatus.FINISHED_ABORTED)
+    assert step() == {"b": 1024}
+
+
+@pytest.mark.parametrize("interval,length", [(1, 1152), (1, 64), (2, 64)])
+def test_auto_hisparse_prefill_boundary(interval, length):
+    scheduler = create_scheduler(max_num_batched_tokens=1024)
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.scheduler_config.prefill_schedule_interval = interval
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 1024
+    scheduler.has_mamba_layers = True
+    (long,) = create_requests(num_requests=1, num_tokens=1152, req_ids=["long"])
+    scheduler.add_request(long)
+    assert scheduler.schedule().num_scheduled_tokens == {"long": 1024}
+    (other,) = create_requests(num_requests=1, num_tokens=length, req_ids=["other"])
+    scheduler.add_request(other)
+    expected = {"long": 128}
+    if interval > 1:
+        # An explicit schedule retains the caller's chunking policy.
+        expected["other"] = length
+    assert scheduler.schedule().num_scheduled_tokens == expected
+
+
+def test_auto_hisparse_interval_counts_active_decoders():
+    from vllm.v1.core.sched.prefill_utils import hisparse_prefill_budget
+
+    scheduler = create_scheduler(max_num_batched_tokens=1024)
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 1024
+    scheduler.has_mamba_layers = True
+    for request in create_requests(num_requests=4, num_tokens=16):
+        scheduler.add_request(request)
+    scheduler.schedule()
+    scheduler.current_step = 64
+    assert hisparse_prefill_budget(scheduler, 512, 1) == 0
+    scheduler.current_step += 1
+    assert hisparse_prefill_budget(scheduler, 512, 1) == 128
+
+
+@pytest.mark.parametrize("offset, length, first_chunk", [(0, 12, 16), (8, 16, 1023)])
+def test_auto_hisparse_qsa_limits_complete_media_refills(offset, length, first_chunk):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        max_model_len=4096,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 1024
+    scheduler.has_mamba_layers = True
+    scheduler._qsa_windows = True
+    (decode,) = create_requests(num_requests=1, num_tokens=16, req_ids=["decode"])
+    scheduler.add_request(decode)
+    _model_output(scheduler, scheduler.schedule(), [[7]])
+    (image,) = create_requests(
+        num_requests=1,
+        num_tokens=2048,
+        mm_positions=[[PlaceholderRange(offset=offset, length=length)]],
+        req_ids=["image"],
+    )
+    scheduler.add_request(image)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"decode": 1, "image": first_chunk}
+    assert output.scheduled_encoder_inputs == {"image": [0]}
+    _model_output(scheduler, output, [[7], []])
+    assert scheduler.schedule().num_scheduled_tokens == {"decode": 1}
+
+
+@pytest.mark.parametrize("image_offset, first_chunk", [(0, 1023), (1408, 128)])
+def test_auto_hisparse_mixed_prefill_only_exempts_chunks_with_media(
+    image_offset: int, first_chunk: int
+):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        max_model_len=4096,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 1024
+    scheduler.has_mamba_layers = True
+
+    def step():
+        output = scheduler.schedule()
+        _model_output(
+            scheduler, output,
+            [[7] if rid == "decode" else [] for rid in output.num_scheduled_tokens],
+        )
+        return output
+
+    (decode,) = create_requests(num_requests=1, num_tokens=16, req_ids=["decode"])
+    scheduler.add_request(decode)
+    assert step().num_scheduled_tokens == {"decode": 16}
+    (long,) = create_requests(
+        num_requests=1,
+        num_tokens=2048,
+        mm_positions=[[PlaceholderRange(offset=image_offset, length=160)]],
+        req_ids=["long"],
+    )
+    scheduler.add_request(long)
+    output = step()
+    assert output.num_scheduled_tokens == {"decode": 1, "long": first_chunk}
+    if image_offset == 0:
+        assert output.scheduled_encoder_inputs == {"long": [0]}
+        output = step()
+        assert output.num_scheduled_tokens == {"decode": 1, "long": 128}
+        assert output.scheduled_encoder_inputs == {}
+    else:
+        assert output.scheduled_encoder_inputs == {}
+    assert step().num_scheduled_tokens == {"decode": 1}
+
+
 def test_long_prefill_threshold_ignored_when_alone():
     """A lone long prefill is not capped by the threshold: it has no other
     request to starve."""
@@ -3832,10 +4150,10 @@ def test_spec_decode_padding_dropped_when_recurrent_alignment_clips(
     scheduler.need_mamba_block_aligned_split = True
     original_split = scheduler._mamba_block_aligned_split
 
-    def align_prompt_tail(request, num_new_tokens, *args):
+    def align_prompt_tail(request, num_new_tokens, *args, **kwargs):
         if request is r2:
             return aligned_tokens
-        return original_split(request, num_new_tokens, *args)
+        return original_split(request, num_new_tokens, *args, **kwargs)
 
     scheduler._mamba_block_aligned_split = (  # type: ignore[method-assign]
         align_prompt_tail
@@ -5996,6 +6314,42 @@ def test_scheduler_no_ec_connector_by_default():
     """Test scheduler doesn't have EC connector by default."""
     scheduler = create_scheduler()
     assert scheduler.ec_connector is None
+
+
+def test_mamba_align_makes_progress_when_decode_leaves_a_partial_block():
+    block_size = 16
+    scheduler = create_scheduler(
+        max_num_seqs=2,
+        max_num_batched_tokens=block_size,
+        block_size=block_size,
+        enable_prefix_caching=True,
+        kv_cache_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+    )
+    (decode,) = create_requests(num_requests=1, num_tokens=4, req_ids=["decode"])
+    (prefill,) = create_requests(
+        num_requests=1, num_tokens=2 * block_size, req_ids=["prefill"]
+    )
+    scheduler.add_request(decode)
+    scheduler.add_request(prefill)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"decode": 4}
+    _model_output(scheduler, first, [[1]])
+
+    partial = scheduler.schedule()
+    assert partial.num_scheduled_tokens == {"decode": 1, "prefill": block_size - 1}
+    cache_manager = scheduler.kv_cache_manager
+    (state_block,) = cache_manager.get_blocks(prefill.request_id).blocks[0]
+    assert state_block.block_hash_num_tokens is None
+    _model_output(scheduler, partial, [[1], []])
+
+    boundary = scheduler.schedule()
+    assert boundary.num_scheduled_tokens == {"decode": 1, "prefill": 1}
+    assert cache_manager.get_blocks(prefill.request_id).blocks[0] == [state_block]
+    _model_output(scheduler, boundary, [[1], []])
+    assert state_block.block_hash_num_tokens == block_size
 
 
 def test_mamba_align_encoder_cache_cap_makes_progress():

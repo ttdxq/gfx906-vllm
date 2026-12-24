@@ -431,7 +431,7 @@ def test_planar_gdn_q8_preserves_fp16_projection(default_vllm_config):
     assert int(restored[name + "_type"]) == WeightType.F16
     packed = restored[name].cuda()
     assert packed.dtype == torch.int8 and packed.nbytes == blocks.nbytes
-    config.original_max_model_len = 4096
+    config.enable_sleep_mode = True
     dense = dict(adapter.transform_weights(iter(weights), config))[name].cuda()
     assert dense.dtype == torch.float16
     assert torch.equal(torch.ops._rocm_C.gfx906_gdn_q8_unpack(packed), dense)
@@ -440,11 +440,11 @@ def test_planar_gdn_q8_preserves_fp16_projection(default_vllm_config):
         return _fused_mul_mat_gguf(x, weight, WeightType.F16)
 
     compiled = torch.compile(project, backend="eager", fullgraph=True, dynamic=True)
-    for tokens in (0, 1, 2, 3, 4, 5, 8, 9, 32, 33, 8192):
+    for tokens in (0, 1, 2, 3, 4, 5, 8, 9, 12, 24, 32, 36, 37, 8192):
         x = torch.randn(tokens, 4096, device="cuda", dtype=torch.float16)
         expected = project(x, dense)
         assert torch.equal(project(x, packed), expected)
-        if tokens in (3, 33):
+        if tokens in (3, 12, 36, 37):
             assert torch.equal(compiled(x, packed), expected)
     x = torch.randn(3, 4104, device="cuda", dtype=torch.float16)[:, 1:4097]
     assert torch.equal(project(x, packed), project(x, dense))
@@ -504,7 +504,7 @@ def test_gguf_f16_gdn_out_proj_preserves_compiled_boundary(
 
 @pytest.mark.parametrize(
     "tokens,rows",
-    [(9, 32), (16, 512), (32, 1024), (33, 1024), (37, 32), (64, 512), (65, 32)],
+    [(9, 32), (16, 512), (32, 1024), (48, 1024), (49, 1024), (64, 512), (65, 32)],
 )
 @torch.inference_mode()
 def test_short_prefill_q8_matches_mmq(tokens: int, rows: int):
@@ -518,12 +518,12 @@ def test_short_prefill_q8_matches_mmq(tokens: int, rows: int):
     actual = _fused_mul_mat_gguf(x, weight, WeightType.Q8_0)
     expected = ops.ggml_mul_mat_a8(weight, x, WeightType.Q8_0, rows)
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
-    if on_gfx906() and tokens <= (32 if rows == 1024 else 64):
+    if on_gfx906() and tokens <= (48 if rows == 1024 else 64):
         expected = ops.ggml_mul_mat_vec_a8(weight, x, WeightType.Q8_0, rows)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("tokens", [9, 16, 32, 37, 64, 65])
+@pytest.mark.parametrize("tokens", [9, 16, 32, 36, 37, 64, 65])
 @torch.inference_mode()
 def test_short_prefill_projection_matches_fp32(tokens: int):
     from vllm.model_executor.layers import utils
@@ -539,7 +539,7 @@ def test_short_prefill_projection_matches_fp32(tokens: int):
         expected = torch.nn.functional.linear(x.float(), w.float()).half()
         torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
         reference = x @ w.T
-        if on_gfx906() and tokens <= (64 if rows == 272 else 32):
+        if on_gfx906() and tokens <= (64 if rows == 272 else 36):
             reference = torch.cat([_hc_gemv(part, w) for part in x.split(8)])
         torch.testing.assert_close(actual, reference, atol=0, rtol=0)
 

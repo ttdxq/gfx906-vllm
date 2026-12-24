@@ -12,7 +12,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 from vllm.v1.core.sched.prefill_budget import PREFILL_RUNTIME_HEADROOM
 from vllm.v1.hisparse.backend import TorchHiSparseBackend
-from vllm.v1.hisparse.rocm_hot import MAX_HOST_ROWS, replace_single_request
+from vllm.v1.hisparse.rocm_hot import MAX_HOST_ROWS, replace_rows_direct
 
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseRuntime
@@ -374,17 +374,19 @@ class ROCmCacheOps:
             self.host.shape[0],
             hot,
         )
-        # _resolve masks inactive and resident rows. With one state, all
-        # remaining references share one LRU, even during draft verification.
+        # _resolve masks inactive and resident rows. A request's verification
+        # rows share one LRU, independent of its current batch position.
         if (
             self.use_direct_lookup
-            and states.numel() == tags.shape[0] == 1
-            and 0 < host_rows.numel() <= max_union_rows <= tags.shape[1] <= 32768
+            and states.numel() == tags.shape[0]
+            and 0 < host_rows.shape[0] <= 256
+            and 0 < host_rows.shape[1] <= max_union_rows <= tags.shape[1] <= 32768
+            and (states.numel() > 1 or host_rows.numel() <= max_union_rows)
             and valid_counts is None
             and hot_table.stride(1) == 1
             and physical.is_contiguous()
         ):
-            replace_single_request(
+            replace_rows_direct(
                 host_rows,
                 gpu_rows,
                 hot_table,
@@ -398,6 +400,10 @@ class ROCmCacheOps:
                 swap_dst,
                 counts,
                 self.host.shape[0],
+                requests,
+                states,
+                valid_rows,
+                max_union_rows,
             )
             return
         _replace_rows(

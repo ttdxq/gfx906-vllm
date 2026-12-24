@@ -1675,6 +1675,120 @@ def test_hisparse_resident_request_can_grow_without_hot_capacity():
     assert manager.get_block_ids(request.request_id)[3] == []
 
 
+def test_hisparse_short_decode_keeps_resident_pages_under_pressure():
+    """The active tail cannot fund a hot buffer even after write-back."""
+    manager = make_hisparse_kv_cache_manager(10, 16, num_resident_groups=3)
+    req = make_request("short", list(range(24)), HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, req, 24) is not None
+    _publish_hisparse_pages(manager)
+    req.num_computed_tokens = 24
+    req.append_output_token_ids(55)
+    assert _allocate_scheduled(manager, req, 1) is not None
+    assert manager.block_pool.get_num_free_blocks() == 1
+    assert get_hisparse_coordinator(manager).all_context_pages_resident(
+        (("short", 24, 1),)
+    )
+
+
+@pytest.mark.parametrize("capacity,admitted", [(21, False), (22, True)])
+def test_hisparse_admission_reserves_short_speculative_decode(capacity, admitted):
+    """Reserve one decode window, even if max_tokens spans the full model."""
+    config = make_hisparse_kv_cache_config(capacity + 1, 32)
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["mamba"],
+            _mamba_layer(
+                block_size=16,
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                enable_prefix_caching=True,
+                num_speculative_blocks=2,
+            ),
+        )
+    )
+    manager = make_kv_cache_manager(
+        config, max_model_len=128, hash_block_size=16, retention_interval=0
+    )
+    first, second = [
+        make_request(
+            str(i), [i] * 18, 16, sha256, sampling_params=SamplingParams(max_tokens=110)
+        )
+        for i in range(2)
+    ]
+
+    def admit(req):
+        return _allocate_scheduled(
+            manager, req, 18, num_lookahead_tokens=2, full_sequence_must_fit=True
+        )
+
+    assert admit(first) is not None
+    _publish_hisparse_pages(manager)
+    # Per request, three indexer and three resident pages, three recurrent
+    # states (including a resume point), and two draft states.
+    assert (admit(second) is not None) == admitted
+    if admitted:
+        manager.free(second)
+        _publish_hisparse_pages(manager)
+    first.num_computed_tokens = 18
+    for token in range(18, 57):
+        first.append_output_token_ids(token)
+        assert (
+            _allocate_scheduled(manager, first, 3, num_lookahead_tokens=2) is not None
+        )
+        first.num_computed_tokens += 1
+        _publish_hisparse_pages(manager)
+    manager.free(first)
+    assert manager.block_pool.get_num_free_blocks() == config.num_blocks - 1
+    assert admit(second) is not None
+
+
+def test_hisparse_decode_resume_is_evictable_after_commit():
+    config = make_hisparse_kv_cache_config(64, 32)
+    _replace_group(config, 1, 32)
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["mamba"],
+            _mamba_layer(
+                block_size=16,
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                enable_prefix_caching=True,
+                num_speculative_blocks=2,
+            ),
+        )
+    )
+    _replace_group(config, 4, num_prefill_checkpoint_blocks=1)
+    manager = make_kv_cache_manager(
+        config, max_model_len=128, hash_block_size=16, retention_interval=0
+    )
+    mamba = get_hisparse_coordinator(manager).mamba_managers[0]
+    assert mamba.evictable_decode_resume
+    req = make_request("first", [1] * 18, 16, sha256)
+    assert _allocate_scheduled(manager, req, 18) is not None
+    _publish_hisparse_pages(manager)
+    blocks = mamba.req_to_blocks[req.request_id]
+    snapshot = blocks[1]
+    for pos in range(18, 78):
+        req.num_computed_tokens = pos
+        req.append_output_token_ids(pos)
+        manager.new_step_starts()
+        assert _allocate_scheduled(manager, req, 3, num_lookahead_tokens=2) is not None
+        _publish_hisparse_pages(manager)
+        assert sum(not b.is_null for b in blocks) <= 4
+        if pos == 31:
+            assert snapshot.block_hash is None
+        if pos == 32:
+            assert snapshot.ref_cnt == 1
+        if pos == 35:
+            assert blocks[1].is_null and snapshot.ref_cnt == 0
+            assert snapshot.block_hash_num_tokens == 32
+            assert manager.block_pool.get_cached_block(
+                req.block_hashes[1], [mamba.kv_cache_group_id]
+            ) == [snapshot]
+    manager.free(req)
+    assert manager.block_pool.get_num_free_blocks() == config.num_blocks - 1
+
+
 def test_hisparse_capacity_query_does_not_require_hot_blocks():
     """A read-only capacity query must not mutate hot-block requirements."""
     manager = make_hisparse_kv_cache_manager(16, 16)

@@ -146,7 +146,7 @@ static void moe_vec_q_weighted_sum_cuda(const void* vx, const void* vy,
                  std::is_same_v<block_q_t, block_q6_K>)) {
     constexpr int width = 2 * (qi / vdr);
     constexpr int rows = 128 / width;
-    if (tokens <= 4 && top_k == 8 && ncols == 512 && nrows == 2048 &&
+    if (top_k == 8 && ncols == 512 && nrows == 2048 &&
         token_stride == 16 * sizeof(block_q8_1) / sizeof(int) &&
         (width == 64 || lanes == width) &&
         std::string_view(at::cuda::getCurrentDeviceProperties()->gcnArchName)

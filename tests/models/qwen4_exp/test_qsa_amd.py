@@ -48,9 +48,14 @@ requires_qsa_kernels = pytest.mark.skipif(
 )
 
 
-def _tiered_cache(host, registered, states, group=None, stride=8):
+def _tiered_cache(
+    host, registered, states, group=None, stride=8, top_k=4, verify_rows=2
+):
+    capacity = top_k * verify_rows
     runtime = HiSparseRuntime(
-        ResolvedHiSparseConfig(top_k=4, device_buffer_size=8, max_union_rows=8),
+        ResolvedHiSparseConfig(
+            top_k=top_k, device_buffer_size=capacity, max_union_rows=capacity
+        ),
         max_num_reqs=2,
         row_width=host.shape[1],
         kv_dtype=host.dtype,
@@ -62,18 +67,25 @@ def _tiered_cache(host, registered, states, group=None, stride=8):
     runtime.bind_source_cache(host, registered_host_pool=registered)
     handle = HiSparseCacheHandle(runtime)
     # Resident and hot pages interleave with a second layer in the same slab.
+    pages = (capacity + 3) // 4
+    blocks = 8 + 2 * pages
     backing = torch.zeros(
-        8 * stride * host.stride(0) * host.element_size(),
+        blocks * stride * host.stride(0) * host.element_size(),
         dtype=torch.uint8,
         device="cuda",
     )
     layout = dict(
-        byte_offset=0, block_stride=backing.numel() // 8, num_blocks=8, block_size=4
+        byte_offset=0,
+        block_stride=backing.numel() // blocks,
+        num_blocks=blocks,
+        block_size=4,
     )
     runtime.bind_hot_cache(
         backing,
         **layout,
-        block_table=torch.tensor([[2, 1], [4, 3]], device="cuda", dtype=torch.int32),
+        block_table=torch.arange(8, blocks, device="cuda", dtype=torch.int32)
+        .view(2, pages)
+        .flip(1),
     )
     handle.bind_cache(
         backing,
@@ -322,9 +334,16 @@ def test_ordered_prefill_device(arch, allocator, capturing, eligible, monkeypatc
     [
         ((1024, 16, 256), 2, torch.float16, True),
         ((8192, 16, 256), 2, torch.float16, True),
-        ((1023, 16, 256), 2, torch.float16, False),
+        ((256, 16, 256), 2, torch.float16, False),
+        ((257, 16, 256), 2, torch.float16, True),
+        ((320, 16, 256), 2, torch.float16, True),
+        ((512, 16, 256), 2, torch.float16, True),
+        ((513, 16, 256), 2, torch.float16, True),
+        ((1023, 16, 256), 2, torch.float16, True),
         ((8193, 16, 256), 2, torch.float16, False),
         ((1024, 8, 256), 1, torch.float16, False),
+        ((512, 8, 256), 1, torch.float16, False),
+        ((576, 8, 256), 1, torch.float16, False),
         ((4096, 8, 256), 1, torch.float16, False),
         ((4097, 8, 256), 1, torch.float16, False),
         ((8192, 8, 256), 1, torch.float16, False),
@@ -341,7 +360,7 @@ def test_ordered_prefill_geometry(shape, kv_heads, dtype, eligible, monkeypatch)
     q = torch.empty(shape, device="meta", dtype=q_dtype)
     kv = torch.empty(1, 1, 1024, device="meta", dtype=dtype)
     assert qsa_ops.supports_qsa_window(q, kv, kv_heads) == eligible
-    head_pass = shape[1:] == (8, 256) and 1024 <= shape[0] <= 8192 and kv_heads == 1
+    head_pass = shape[1:] == (8, 256) and 512 < shape[0] <= 8192 and kv_heads == 1
     assert qsa_ops.supports_qsa_window(q, kv, kv_heads, staged=True) == (
         eligible or head_pass
     )
@@ -420,8 +439,22 @@ def test_hisparse_ordered_prefill_preserves_reduction_groups(monkeypatch):
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("rows", [1728, 4032, 4095, 4096, 4097])
-def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
+@pytest.mark.parametrize(
+    "rows,decodes,split",
+    [
+        (1728, 0, 0),
+        (4032, 0, 0),
+        (4095, 0, 0),
+        (4096, 0, 0),
+        (4097, 0, 0),
+        (4035, 3, 0),
+        (323, 3, 0),
+        (3457, 0, 1728),
+    ],
+)
+def test_hisparse_window_head_pass_matches_row_stream(
+    rows, decodes, split, monkeypatch
+):
     """Cross both shared and private overflow with distinct K/V heads."""
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
     from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAHiSparseMetadata
@@ -433,7 +466,16 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
         set_random_seed(510)
         host = pool.view(torch.float16).view(64, 1024).normal_()
         requests = torch.zeros(rows, dtype=torch.int32, device="cuda")
-        cache = _tiered_cache(host, registered, requests[:2], stride=6)
+        states = requests.new_tensor([1, 0] if decodes else [0, 1])
+        if split:
+            requests[split:] = 1
+        if decodes:
+            requests[decodes:] = 1
+        # The short tail still needs enough selections to amortize staging.
+        width = 2051 if rows - decodes <= 512 else 129
+        cache = _tiered_cache(
+            host, registered, states, stride=6, top_k=width, verify_rows=3
+        )
         cache.all_context_pages_resident = False
         cache.view.cache[5].normal_()
         # Only the selected logical pages need source payloads.
@@ -441,26 +483,36 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
         source[0, [0, 1, 16383, 16384, 20480, 20481]] = requests.new_tensor(
             [1, 2, 3, 4, 5, 6]
         )
+        if decodes:
+            source = torch.cat([source.new_full(source.shape, 7), source])
+        if split:
+            source = torch.cat([source, source.new_full(source.shape, 7)])
         cache.source_block_table = source
-        selected = requests.new_full((rows, 129), -1)
+        selected = requests.new_full((rows, width), -1)
         selected[:, :8] = torch.arange(8, device="cuda")
         selected[:, 8:16] = torch.arange(65532, 65540, device="cuda")
         selected[:, 16:20] = torch.arange(81924, 81928, device="cuda")
         selected[1::2, 12:16] = torch.arange(81920, 81924, device="cuda")
         selected[0].fill_(-1)
+        if decodes:
+            selected[:decodes, 4:] = -1
+            selected[:decodes, :4] = torch.arange(4, device="cuda")
         metadata = Qwen4ExpQSAHiSparseMetadata(
             num_actual_tokens=rows,
-            max_query_len=rows,
+            max_query_len=rows - decodes,
             block_table=source,
             slot_mapping=requests.new_empty(0),
-            num_reqs=1,
-            num_decodes=0,
-            num_decode_tokens=0,
+            num_reqs=source.shape[0],
+            num_decodes=int(bool(decodes)),
+            num_decode_tokens=decodes,
             block_size=4,
             req_id_per_token=requests,
-            query_start_loc=requests.new_tensor([0, rows]),
+            query_start_loc=requests.new_tensor(
+                [0, decodes or split, rows] if decodes or split else [0, rows]
+            ),
             prefill=None,
-            prefill_row_bound=98304,
+            prefill_row_bound=196608 if split else 98304,
+            prefill_spans=((0, split, 98304), (split, rows, 98304)) if split else (),
         )
         layer = torch.nn.Module()
         layer.topk_indices_buffer = selected
@@ -475,11 +527,11 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
             caches=[cache],
             prefill_stream=torch.Stream(device="cuda"),
         )
-        cache.prepare_group_for_batch(metadata)
         impl = Qwen4ExpQSAImpl(16, 256, 256**-0.5, 2, "float16")
         query = torch.randn(rows, 16, 256, device="cuda", dtype=torch.float16)
 
         def run():
+            cache.prepare_group_for_batch(metadata)
             return impl.forward(
                 layer,
                 query,
@@ -490,8 +542,22 @@ def test_hisparse_window_head_pass_matches_row_stream(rows, monkeypatch):
                 query_positions=requests.long() + 98303,
             )
 
+        windows = []
+        allocate = rocm.try_allocate_ordered_prefill
+
+        def record(host, indices, *args, **kwargs):
+            workspace = allocate(host, indices, *args, **kwargs)
+            if workspace is not None:
+                windows.append(indices.shape[0])
+            return workspace
+
+        monkeypatch.setattr(rocm, "try_allocate_ordered_prefill", record)
         actual = run()
-        sample = torch.tensor([rows - 2], device="cuda")
+        if split:
+            assert windows == [split, rows - split]
+        sample = torch.tensor([1, rows - 2] if decodes else [rows - 2], device="cuda")
+        if split:
+            sample = requests.new_tensor([split - 1, rows - 2], dtype=torch.long)
         impl.draft_rows = sample
         draft = run()
         torch.testing.assert_close(draft[sample], actual[sample], rtol=0, atol=0)
@@ -1790,6 +1856,7 @@ def test_qsa_prefill_peak_fits_one_score_slice(
         pytest.param(513, 3, 1, 1024, id="tp8_p513"),
         pytest.param(112, 16, 2, 576, id="gfx906_tp1_wide"),
         pytest.param(256, 16, 2, 576, id="gfx906_tp1_wide_tail"),
+        pytest.param(257, 16, 2, 576, id="gfx906_tp1_prefill"),
         pytest.param(32, 12, 1, 16, id="gfx906_tp2_32"),
         pytest.param(192, 12, 1, 16, id="gfx906_tp2_192"),
         pytest.param(217, 12, 1, 16, id="gfx906_tp2_tail"),
@@ -2352,3 +2419,58 @@ def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
         kv_cache_dtype=kv_cache_dtype,
     )
     assert impl.kv_cache_dtype == kv_cache_dtype
+
+
+@requires_qsa_kernels
+def test_qsa_mqa_paged_single_request_batch_nonzero_req() -> None:
+    """Single-request specialization indexes the active request in a multi-req table."""
+    torch.manual_seed(7)
+    num_rows, num_heads, head_dim = 33, 4, 128
+    num_requests, num_pages_per_req, page_size = 3, 4, 32
+    k_cache = torch.randn(
+        num_requests * num_pages_per_req,
+        page_size,
+        1,
+        head_dim,
+        device="cuda",
+        dtype=torch.float16,
+    )
+    q = torch.randn(num_rows, num_heads, head_dim, device="cuda", dtype=torch.float16)
+    page_table = (
+        torch.randperm(num_requests * num_pages_per_req, device="cuda")
+        .reshape(num_requests, num_pages_per_req)
+        .to(torch.int32)
+    )
+    token_to_req = torch.full((num_rows,), 2, device="cuda", dtype=torch.int32)
+    seq_lens = torch.tensor([64, 96, 400], device="cuda", dtype=torch.int32)
+    query_positions = torch.arange(
+        300, 300 + num_rows, device="cuda", dtype=torch.int32
+    )
+
+    expected_logits, expected_vis = qsa_ops.qsa_mqa_paged(
+        q,
+        k_cache,
+        page_table,
+        token_to_req,
+        query_positions,
+        seq_lens,
+        compress_ratio=4,
+        single_request_batch=False,
+    )
+    actual_logits, actual_vis = qsa_ops.qsa_mqa_paged(
+        q,
+        k_cache,
+        page_table,
+        token_to_req,
+        query_positions,
+        seq_lens,
+        compress_ratio=4,
+        single_request_batch=True,
+    )
+    torch.testing.assert_close(actual_vis, expected_vis, rtol=0, atol=0)
+    valid = (
+        torch.arange(actual_logits.shape[1], device="cuda") < actual_vis[:, None]
+    )
+    torch.testing.assert_close(
+        actual_logits[valid], expected_logits[valid], rtol=1e-4, atol=1e-4
+    )
