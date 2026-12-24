@@ -27,7 +27,10 @@ See [NOTICE](NOTICE) for the complete attribution statement.
 
 ### ✅ December 2026 Update
 
-- **Qwen4-35B-A3B GGUF support** has been verified for text inference and image input.
+- **Qwen4-35B-A3B GGUF support** has been verified for text inference and image input. [PR #35](https://github.com/ttdxq/gfx906-vllm/pull/35)
+- **INT8 / INT4 KV cache**: Added per-token-head INT8 and INT4 QSA KV cache quantization and gfx906 kernels for Qwen4Exp. [PR #39](https://github.com/ttdxq/gfx906-vllm/pull/39), [PR #40](https://github.com/ttdxq/gfx906-vllm/pull/40)
+- **1M context via HiSparse**: Added experimental tiered HiSparse KV caching (full history in pinned host memory, hot rows and index on GPU) to run Qwen4-35B-A3B at 1M (1,048,576 tokens) context on a single 32 GiB MI50. [PR #42](https://github.com/ttdxq/gfx906-vllm/pull/42)
+- **256K GPU-resident context & faster HiSparse prefill**: Compacted projections and reused scratch buffers to raise the automatic GPU-resident FP16 KV limit for Qwen4 (vision + MTP=2) from 206,784 to 263,232 tokens (~256K, +27.3%) while speeding up 1M HiSparse prefill and decode. [PR #43](https://github.com/ttdxq/gfx906-vllm/pull/43)
 
 ### ✅ November 2026 Update
 

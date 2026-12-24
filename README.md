@@ -30,7 +30,10 @@
 - **ROCm 10.2 与一键安装**：迁移 PyTorch、Triton 和 RCCL 运行栈，提供交互式安装脚本。[PR #34](https://github.com/ttdxq/gfx906-vllm/pull/34)
 - **Qwen4-35B-A3B GGUF**：支持文本、图片、内嵌及独立 MTP。[PR #35](https://github.com/ttdxq/gfx906-vllm/pull/35)
 - **自适应显存规划与专家驻留**：联合安排 prefill 工作区、KV 与专家缓存，改进 MTP 验证批次的专家访问。[PR #36](https://github.com/ttdxq/gfx906-vllm/pull/36)
-- **启动与上下文优化**：双卡清空编译缓存的启动对照从 454.3 秒缩短到 294.0 秒（35.3%）；Qwen4 单卡 32 GiB、单请求、允许一张图、MTP=2、HIP Graph 下，自动上下文从 131,904 提升至 228,672 tokens（约 223K）。[PR #38](https://github.com/ttdxq/gfx906-vllm/pull/38)
+- **启动与上下文优化**：双卡清空编译缓存的启动对照从 454.3 秒缩短到 294.0 秒（35.3%）。[PR #38](https://github.com/ttdxq/gfx906-vllm/pull/38)
+- **INT8 / INT4 KV Cache**：新增 Qwen4Exp AMD QSA 逐 token-head INT8 与 INT4 KV Cache 量化及 gfx906 加速路径，显著降低长上下文 KV 显存占用。[PR #39](https://github.com/ttdxq/gfx906-vllm/pull/39)、[PR #40](https://github.com/ttdxq/gfx906-vllm/pull/40)
+- **HiSparse 1M 上下文**：引入实验性 HiSparse 分层 KV 机制（锁页主存保存全量历史、GPU 保留索引与热页），在单张 32 GiB MI50 上实现 Qwen4-35B-A3B 1M（1,048,576 tokens）上下文推理。[PR #42](https://github.com/ttdxq/gfx906-vllm/pull/42)
+- **256K GPU 常驻上下文与 HiSparse 预填充加速**：压缩投影存储并复用临时缓冲，单卡 32 GiB MI50 上 Qwen4（视觉 + MTP=2）的 GPU 常驻 FP16 KV 自动上下文上限从 206,784 提升至 263,232 tokens（约 256K，+27.3%），同时提升 1M HiSparse 预填充与解码吞吐。[PR #43](https://github.com/ttdxq/gfx906-vllm/pull/43)
 
 ### ✅ 2026年11月更新
 
