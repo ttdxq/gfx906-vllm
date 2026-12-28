@@ -119,6 +119,22 @@ def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
     # for equal remaining work, preserving FCFS progress if admission fails.
     remaining = [r.num_tokens - r.num_computed_tokens for r in group]
     target = max(0, (sum(remaining) - budget) // len(group))
+    if (
+        scheduler.need_mamba_block_aligned_split
+        and target >= block
+        and all(r.num_computed_tokens % block == 0 for r in group)
+    ):
+        # Return whole blocks lost to per-request rounding to the requests
+        # with the most work left. The next step naturally favors laggards.
+        blocks = [max(1, (left - target) // block) for left in remaining]
+        spare = budget // block - sum(blocks)
+        if spare > 0:
+            residual = [left - count * block for left, count in zip(remaining, blocks)]
+            order = sorted(range(len(group)), key=residual.__getitem__, reverse=True)
+            for index in order[:spare]:
+                blocks[index] += 1
+        if spare >= 0:
+            return {r.request_id: count * block for r, count in zip(group, blocks)}
     return {
         req.request_id: max(block, left - target) for req, left in zip(group, remaining)
     }
@@ -147,6 +163,16 @@ def qsa_refill_budget(scheduler: "Scheduler", last_step: int) -> int:
         # Amortize mixed forward overhead over two aligned blocks, then
         # allow a longer stretch of uninterrupted graph replays.
         interval, quota = 64, 2 * short
+        # Only accelerate a lone text tail. With fewer decoders, halving
+        # the interval costs more than eight uninterrupted decode turns.
+        remaining = pending.num_tokens - pending.num_computed_tokens
+        if (
+            decoders >= 4
+            and 0 < remaining <= scheduler.cache_config.block_size
+            and not pending.has_encoder_inputs
+            and scheduler.get_request_counts() == (decoders + 1, 0)
+        ):
+            interval = 32
     else:
         interval, quota = 32, scheduler.cache_config.block_size
     if (

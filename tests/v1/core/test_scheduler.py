@@ -2242,6 +2242,127 @@ def test_auto_hisparse_qsa_shares_long_prefill(count):
     assert all(not req.is_prefill_chunk for req in scheduler.running)
 
 
+@pytest.fixture
+def qsa_mamba_scheduler():
+    return create_scheduler(
+        model="Qwen/Qwen3-Next-80B-A3B-Instruct",
+        skip_tokenizer_init=True,
+        max_num_batched_tokens=8192,
+        max_model_len=32768,
+        block_size=576,
+        enable_prefix_caching=True,
+        kv_cache_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=576, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+    )
+
+
+@pytest.mark.parametrize("count", [4, 8, 16])
+def test_qsa_prefill_distributes_spare_mamba_blocks(qsa_mamba_scheduler, count):
+    from vllm.v1.core.sched.prefill_utils import qsa_prefill_shares
+
+    scheduler = qsa_mamba_scheduler
+    requests = create_requests(num_requests=count, num_tokens=16415, block_size=576)
+    for req in requests:
+        scheduler.add_request(req)
+
+    # Two spare blocks alternate between pairs within the first FCFS group.
+    group = requests[:4]
+    for expected in ([2304, 2304, 1728, 1728], [1728, 1728, 2304, 2304]):
+        shares = qsa_prefill_shares(scheduler)
+        assert shares == {req.request_id: n for req, n in zip(group, expected)}
+        for req in group:
+            req.num_computed_tokens += shares[req.request_id]
+    assert [req.num_computed_tokens for req in group] == [4032] * 4
+
+
+def test_qsa_prefill_joins_unequal_mamba_tails(qsa_mamba_scheduler):
+    from vllm.v1.core.sched.prefill_utils import qsa_prefill_shares
+
+    scheduler = qsa_mamba_scheduler
+    group = []
+    for i, length in enumerate((16415, 16415, 16419, 16411)):
+        (req,) = create_requests(
+            num_requests=1, num_tokens=length, block_size=576, req_ids=[str(i)]
+        )
+        scheduler.add_request(req)
+        group.append(req)
+
+    def step():
+        shares = qsa_prefill_shares(scheduler)
+        chunks = []
+        for req in group:
+            left = req.num_tokens - req.num_computed_tokens
+            quota = min(left, shares[req.request_id])
+            chunk = scheduler._mamba_block_aligned_split(req, quota)
+            req.num_computed_tokens += chunk
+            chunks.append(chunk)
+        return chunks
+
+    # One request is a page ahead. Rejoin at the last complete checkpoint.
+    group[0].num_computed_tokens = 576
+    assert step() == [1728, 2304, 2304, 1728]
+    for _ in range(6):
+        assert sum(step()) == 8064
+    assert sum(step()) == 7488
+    assert [r.num_computed_tokens for r in group] == [16128] * 4
+    assert step() == [287, 287, 291, 283]
+
+
+@pytest.mark.parametrize(
+    "decoders,tail,peer,media,steps",
+    [
+        (7, 95, None, False, 5),
+        (4, 576, None, False, 8),
+        (4, 577, None, False, 16),
+        (3, 95, None, False, 22),
+        (2, 95, None, False, 32),
+        (4, 95, "waiting", False, 16),
+        (4, 95, "holding", False, 16),
+        (4, 95, "running", False, 16),
+        (4, 95, None, True, 16),
+    ],
+)
+def test_qsa_refill_shortens_only_final_text_tail(decoders, tail, peer, media, steps):
+    from vllm.v1.core.sched.prefill_utils import qsa_refill_budget
+
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-0.6B",
+        max_num_batched_tokens=8192,
+        max_model_len=16384,
+        block_size=576,
+        long_prefill_token_threshold=4032,
+    )
+    for req in create_requests(num_requests=decoders, num_tokens=1024, max_tokens=100):
+        scheduler.add_request(req)
+    for _ in range(steps):
+        _model_output(scheduler, scheduler.schedule(), [[1]] * decoders)
+    (refill,) = create_requests(
+        num_requests=1,
+        num_tokens=4032 + tail,
+        req_ids=["refill"],
+        mm_positions=[[PlaceholderRange(offset=4032, length=16)]] if media else None,
+    )
+    scheduler.add_request(refill)
+    (other,) = create_requests(num_requests=1, num_tokens=4127, req_ids=["other"])
+    if peer == "running":
+        scheduler.add_request(other)
+    scheduled = scheduler.schedule().num_scheduled_tokens
+    assert scheduled["refill"] == 4032
+    assert refill.is_prefill_chunk
+    if peer == "running":
+        assert scheduled["other"] == 4032
+    if peer == "waiting":
+        scheduler.add_request(other)
+    elif peer == "holding":
+        other.num_computed_tokens = 576
+        scheduler.add_request(other)
+        assert other in scheduler.kv_holding_waiting
+    assert qsa_refill_budget(scheduler, 2) == 0
+    assert qsa_refill_budget(scheduler, 1) == 2 * scheduler.block_size
+
+
 def test_auto_hisparse_qsa_late_arrival_catches_up():
     scheduler = create_scheduler(
         model="Qwen/Qwen3-0.6B", max_num_batched_tokens=8192, max_model_len=32768
@@ -2506,7 +2627,8 @@ def test_auto_hisparse_mixed_prefill_only_exempts_chunks_with_media(
     def step():
         output = scheduler.schedule()
         _model_output(
-            scheduler, output,
+            scheduler,
+            output,
             [[7] if rid == "decode" else [] for rid in output.num_scheduled_tokens],
         )
         return output
