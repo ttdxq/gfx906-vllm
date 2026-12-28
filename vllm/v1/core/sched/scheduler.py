@@ -58,7 +58,7 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import (
     can_limit_prefill,
-    hisparse_prefill_budget,
+    long_prefill_budget,
     qsa_admission_budget,
     qsa_defer_checkpoint_tails,
     qsa_prefill_shares,
@@ -869,7 +869,7 @@ class Scheduler(SchedulerInterface):
 
         long_chunk = None
         if auto_chunk:
-            long_chunk = hisparse_prefill_budget(
+            long_chunk = long_prefill_budget(
                 self, mixed_budget, self._last_long_prefill_step
             )
 

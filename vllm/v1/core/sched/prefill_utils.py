@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler
 
 
-def hisparse_prefill_budget(
+def long_prefill_budget(
     scheduler: "Scheduler", mixed_budget: int | None, last_step: int
 ) -> int | None:
     """Return the long-prompt quota, or None to use ordinary batching.
@@ -21,9 +21,10 @@ def hisparse_prefill_budget(
     Give decoders a bounded turn between chunks even under backlog.
     Pure prefill batches can share the full budget across QSA windows.
     """
+    gpu_qsa = scheduler._qsa_windows and scheduler.connector is None
     if (
-        scheduler.kv_cache_config.hisparse_host_num_blocks is None
-        or not scheduler.has_mamba_layers
+        not scheduler.has_mamba_layers
+        or (not gpu_qsa and scheduler.kv_cache_config.hisparse_host_num_blocks is None)
         or scheduler.use_pp
         or scheduler.scheduler_config.prefill_schedule_interval != 1
     ):
@@ -101,7 +102,7 @@ def qsa_admission_budget(scheduler: "Scheduler", request: Request, budget: int) 
         and budget < request.num_prompt_tokens < aligned + block
         and request.max_tokens > 1
         and not request.has_encoder_inputs
-        and hisparse_prefill_budget(scheduler, None, 0) is not None
+        and long_prefill_budget(scheduler, None, 0) is not None
     ):
         return aligned - block
     return budget
@@ -118,6 +119,12 @@ def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
     group: list[Request] = []
     host_pages = scheduler.kv_cache_config.hisparse_host_num_blocks
     pages = 2  # Reserve the host null block and a copy-on-write tail.
+    free_blocks = None
+    if host_pages is None and scheduler.waiting:
+        manager = scheduler.kv_cache_manager
+        free_blocks = (
+            manager.block_pool.get_num_free_blocks() - manager.watermark_blocks
+        )
     for request in islice(chain(scheduler.running, scheduler.waiting), slots):
         if request.num_prompt_tokens <= budget or request.has_encoder_inputs:
             break
@@ -126,11 +133,16 @@ def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
             and abs(group[0].num_prompt_tokens - request.num_prompt_tokens) > budget
         ):
             break
-        # Do not throttle a running prompt for a peer that cannot fit
-        # alongside it even in the host pool.
-        pages += cdiv(request.num_prompt_tokens, block)
-        if host_pages is not None and pages > host_pages:
-            break
+        # Reserve room for all unfinished prompts before sharing a step
+        # with a new peer. GPU groups can have different page sizes.
+        if host_pages is not None:
+            pages += cdiv(request.num_prompt_tokens, block)
+            if pages > host_pages:
+                break
+        elif free_blocks is not None:
+            free_blocks -= scheduler._request_remaining_blocks(request)
+            if free_blocks < 0 and request.status != RequestStatus.RUNNING:
+                break
         group.append(request)
     if len(group) < 2:
         return {}

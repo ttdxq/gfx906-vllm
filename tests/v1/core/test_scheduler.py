@@ -2543,6 +2543,92 @@ def test_auto_hisparse_qsa_rotates_full_tiles_and_joins_tails(count):
     pytest.fail("Long prompts did not finish together")
 
 
+@pytest.fixture
+def gpu_qsa_scheduler(tmp_path):
+    from transformers import Qwen4ExpTextConfig
+
+    Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        eos_token_id=1,
+        max_position_embeddings=1048576,
+    ).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=1048576,
+        max_num_batched_tokens=8192,
+        num_blocks=1024,
+        block_size=576,
+        enable_prefix_caching=True,
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=576, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+    )
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    return scheduler
+
+
+def test_gpu_qsa_rotates_long_prompts_and_joins_decode(gpu_qsa_scheduler):
+    scheduler = gpu_qsa_scheduler
+    pair = create_requests(num_requests=2, num_tokens=262187, block_size=576)
+    for req in pair:
+        scheduler.add_request(req)
+    output = scheduler.schedule()
+    assert list(output.num_scheduled_tokens.values()) == [4032, 4032]
+    _model_output(scheduler, output, [[], []])
+    for _ in range(70):
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens
+        if any(not req.is_prefill_chunk for req in pair):
+            assert all(not req.is_prefill_chunk for req in pair)
+            assert len(scheduled) == 2
+            return
+        assert 0 < sum(scheduled.values()) <= 8192
+        if min(r.num_tokens - r.num_computed_tokens for r in pair) > 8192:
+            assert list(scheduled.values()) == [8064]
+        _model_output(scheduler, output, [[] for _ in scheduled])
+    pytest.fail("GPU KV prompts did not finish together")
+
+
+def test_gpu_qsa_keeps_full_chunk_when_pair_exceeds_kv(gpu_qsa_scheduler):
+    scheduler = gpu_qsa_scheduler
+    # Each prompt needs 521 attention blocks. Only one fits in the GPU pool.
+    first, second = create_requests(num_requests=2, num_tokens=300000, block_size=576)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    for _ in range(2):
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {first.request_id: 8064}
+        _model_output(scheduler, output, [[]])
+
+
+def test_gpu_qsa_protects_decode_from_long_refill(gpu_qsa_scheduler):
+    scheduler = gpu_qsa_scheduler
+    (decode,) = create_requests(
+        num_requests=1,
+        num_tokens=576,
+        block_size=576,
+        req_ids=["decode"],
+        max_tokens=300,
+    )
+    (refill,) = create_requests(
+        num_requests=1, num_tokens=70000, block_size=576, req_ids=["refill"]
+    )
+    scheduler.add_request(decode)
+    _model_output(scheduler, scheduler.schedule(), [[1]])
+    scheduler.add_request(refill)
+    for step in range(257):
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens
+        if step in (0, 256):
+            assert scheduled == {"decode": 1, "refill": 576}
+            _model_output(scheduler, output, [[1], []])
+        else:
+            assert scheduled == {"decode": 1}
+            _model_output(scheduler, output, [[1]])
+
+
 @pytest.mark.parametrize("host_pages", [11842, 11841])
 def test_auto_hisparse_qsa_uses_long_tail_for_admission(host_pages):
     scheduler = create_scheduler(
@@ -2678,7 +2764,7 @@ def test_auto_hisparse_prefill_boundary(interval, length):
 
 
 def test_auto_hisparse_interval_counts_active_decoders():
-    from vllm.v1.core.sched.prefill_utils import hisparse_prefill_budget
+    from vllm.v1.core.sched.prefill_utils import long_prefill_budget
 
     scheduler = create_scheduler(max_num_batched_tokens=1024)
     scheduler.kv_cache_config.hisparse_host_num_blocks = 1024
@@ -2687,9 +2773,9 @@ def test_auto_hisparse_interval_counts_active_decoders():
         scheduler.add_request(request)
     scheduler.schedule()
     scheduler.current_step = 64
-    assert hisparse_prefill_budget(scheduler, 512, 1) == 0
+    assert long_prefill_budget(scheduler, 512, 1) == 0
     scheduler.current_step += 1
-    assert hisparse_prefill_budget(scheduler, 512, 1) == 128
+    assert long_prefill_budget(scheduler, 512, 1) == 128
 
 
 @pytest.mark.parametrize("offset, length, first_chunk", [(0, 12, 16), (8, 16, 1023)])
