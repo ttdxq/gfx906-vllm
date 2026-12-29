@@ -92,6 +92,7 @@ from ..common.qsa_indexer import (
     QSAIndexerMetadata,
     qsa_kv_cache_dtype,
 )
+from .ops.hc import hc_gate_mix
 from .qsa_indexer import QSAIndexer
 
 
@@ -1361,6 +1362,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        *,
+        fused_gate: bool = False,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
@@ -1394,6 +1397,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     encoded_layer_name,
                 )
             flat_output = attn_output.view(num_tokens, -1)
+            if fused_gate:
+                # Keep sigmoid and multiply in FP32 until the projection,
+                # as in the compiled pointwise kernel.
+                gated = hc_gate_mix(flat_output, gate.view(num_tokens, -1), 1)
+                return self.o_proj(gated)[0]
             return self._project_output(flat_output, gate.view(num_tokens, -1))
 
         q, k, v, gate = self._project_qkv_gate(qkv, positions)

@@ -322,7 +322,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
-        prefill_sp: bool = False,
+        prefill_start: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         attn_hc = self.attn_hyper_connection
         if self.ple is not None:
@@ -344,6 +344,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
 
         # Fuse a pending combine with this HC module's mix when possible.
+        prefill_sp = prefill_start is not None and self.layer_idx >= prefill_start
         pending_reduce = (
             prefill_sp
             and prev_block_output is not None
@@ -360,11 +361,25 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
 
-        if self.use_hc_sequence_parallel or (prefill_sp and not pending_reduce):
+        if self.layer_idx == prefill_start:
+            # Keep the first projection at full M. Its input is already
+            # replicated, so only the residual and injection need sharding.
+            hidden_states = sp_shard(hidden_states)
+            injection = sp_shard(injection)
+        elif self.use_hc_sequence_parallel or (prefill_sp and not pending_reduce):
             # Positions retain the full token axis for both text and MRoPE inputs.
             block_input = sp_gather_tokens(block_input, positions.shape[-1])
         if self.layer_type == "linear_attention":
-            attn_out = self.linear_attn(hidden_states=block_input)
+            if prefill_start is not None:
+                attn_out = self.linear_attn(hidden_states=block_input, fused_norm=True)
+            else:
+                attn_out = self.linear_attn(hidden_states=block_input)
+        elif prefill_start is not None and isinstance(
+            self.self_attn, Qwen4ExpQSAAttention
+        ):
+            attn_out = self.self_attn(
+                hidden_states=block_input, positions=positions, fused_gate=True
+            )
         elif self.layer_type in _QSA_LAYER_TYPES:
             attn_out = self.self_attn(
                 hidden_states=block_input,
@@ -660,7 +675,7 @@ class Qwen4ExpModel(nn.Module):
         last_layer = None
         # External additions require materialized full rows. Begin local HC
         # only after the last PLE or deepstack addition.
-        prefill_start = self.end_layer
+        prefill_start = None
         if prefill_tp2:
             prefill_start = max(
                 max(self.config.ple_layer_ids, default=0),
@@ -672,16 +687,11 @@ class Qwen4ExpModel(nn.Module):
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
             last_layer = layer
-            if layer_idx == prefill_start:
-                hidden_states = sp_shard(hidden_states)
-                if block_output is not None:
-                    block_output = sp_shard(block_output)
-                    injection = sp_shard(injection)
             hidden_states, block_output, injection = layer(
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
                 prev_injection=injection,
-                prefill_sp=layer_idx >= prefill_start,
+                prefill_start=prefill_start,
                 positions=positions,
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
@@ -726,17 +736,21 @@ class Qwen4ExpModel(nn.Module):
         # the sampled single stream and the materialized multi-stream state.
         final_mixer = self.hyper_connection_mixer
         assert final_mixer is not None
-        local_prefill = prefill_start < self.end_layer
-        if (
-            local_prefill
-            and block_output is not None
-            and block_output.shape[0] != hidden_states.shape[0]
-        ):
-            block_output = sp_reduce_scatter(block_output)
+        if prefill_start is not None and prefill_start < self.end_layer:
+            # The final mixer uses a different down projection (no injection
+            # columns). Restore full rows before its GEMMs, including the
+            # multi-stream input consumed by MTP.
+            assert injection is not None and block_output is not None
+            hidden_states = sp_gather_tokens(hidden_states, full_num_tokens)
+            injection = sp_gather_tokens(injection.contiguous(), full_num_tokens)
+            if block_output.shape[0] == full_num_tokens:
+                block_output = tensor_model_parallel_all_reduce(block_output)
+            else:
+                block_output = sp_gather_tokens(block_output, full_num_tokens)
         multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
             hidden_states, block_output, injection
         )
-        if self.use_hc_sequence_parallel or local_prefill:
+        if self.use_hc_sequence_parallel:
             if self.return_mtp_hidden:
                 # Gather LM-head and MTP states together when both are needed.
                 hidden_size = self.config.hidden_size
@@ -898,6 +912,9 @@ class Qwen4ExpForCausalLM(
             6144 <= positions.shape[-1] <= 16384
             and self.vllm_config.parallel_config.tensor_parallel_size == 2
             and self.model.prefill_tp2
+            # Only the four-tile layout matches the full projection's FP16
+            # reduction. MTP consumes every branch of the residual state.
+            and (positions.shape[-1] >= 14336 or not self.model.return_mtp_hidden)
             and is_forward_context_available()
             and get_forward_context().attn_metadata is not None
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE

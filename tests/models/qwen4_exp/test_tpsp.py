@@ -279,6 +279,7 @@ def _check_tp2_prefill(rank: int) -> None:
         GatedResidual,
         HyperConnectionConfig,
     )
+    from vllm.platforms.rocm import on_gfx906
 
     torch.manual_seed(2371)
     layer = GatedResidual(
@@ -295,7 +296,7 @@ def _check_tp2_prefill(rank: int) -> None:
         param.normal_(std=0.01)
 
     # Include both tile counts, an uneven final tile and odd rank padding.
-    for rows in (6144, 8065, 16128):
+    for rows in (6144, 8065, 14336, 14337, 15552, 16128, 16384):
         state = torch.randn(rows, 8192, dtype=torch.float16) * 0.01
         partial = torch.randn(rows, 2048, dtype=torch.float16) * (0.01 * (1 + rank))
         injection = torch.randn(rows, 4, dtype=torch.float16) * 0.01
@@ -306,10 +307,11 @@ def _check_tp2_prefill(rank: int) -> None:
             sp_shard(state), partial, sp_shard(injection)
         )
         torch.testing.assert_close(local, sp_shard(expected[0]), atol=0, rtol=0)
-        torch.testing.assert_close(full, expected[1], atol=0.002, rtol=0.001)
-        torch.testing.assert_close(
-            logits, sp_shard(expected[2]), atol=0.002, rtol=0.001
-        )
+        # The large gfx906 pipeline must preserve full-batch FP16 rounding.
+        exact = rows >= 14336 and on_gfx906()
+        atol, rtol = (0, 0) if exact else (0.002, 0.001)
+        torch.testing.assert_close(full, expected[1], atol=atol, rtol=rtol)
+        torch.testing.assert_close(logits, sp_shard(expected[2]), atol=atol, rtol=rtol)
 
 
 def _run_sp(

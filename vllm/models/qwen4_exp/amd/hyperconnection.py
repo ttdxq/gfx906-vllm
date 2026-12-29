@@ -478,7 +478,12 @@ class GatedResidual(nn.Module):
         side.wait_stream(main)
         comm.reduce_scatter(reduced[0], packed[0], stream=side)
         down = self.input_mix_weight_down_block_inject.weight.T.contiguous()
-        up = self.input_mix_weight_up.weight.T.contiguous()
+        # On gfx906 the full-width up GEMM and the much shorter tile
+        # select different K reductions. Transpose the rank-256 activation
+        # instead of the weight to retain the full-batch FP16 result.
+        up = self.input_mix_weight_up.weight.T
+        if parts == 2:
+            up = up.contiguous()
         start = 0
         main.wait_stream(side)
         for i, shard in enumerate(reduced):
@@ -495,6 +500,8 @@ class GatedResidual(nn.Module):
             )
             projected = torch.mm(xn, down)
             lowrank = _hc_silu(projected[:, : self.hc_lowrank], self.hc_count)
+            if parts == 4:
+                lowrank = lowrank.T.contiguous().T
             gate = torch.mm(lowrank, up)
             mixed.append(_hc_gate_mix(xn, gate, self.hc_count))
             # Join the next reduction before enqueueing this gather, so
