@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "../dispatch_utils.h"
+#include "rocm/gfx906/dispatch_utils.h"
 
 namespace {
 
