@@ -86,6 +86,7 @@ def _make_config(rank: int, *, hc_sp: bool = False, moe_sp: bool = False) -> Vll
     config.model_config = SimpleNamespace(
         architecture="Qwen4ExpForCausalLM",
         is_moe=True,
+        quantization=None,
         sleep_mode_offload_cudagraph=False,
         hf_text_config=Qwen4ExpTextConfig(
             vocab_size=128,
@@ -115,7 +116,13 @@ def _make_decoder(config: VllmConfig, rank: int) -> Qwen4ExpDecoderLayer:
     """Use the production constructor and identical initial weights for both modes."""
     with (
         set_current_vllm_config(config),
-        patch.object(qwen4_model, "QwenGatedDeltaNetAttention", _TPAttentionProjection),
+        patch.object(
+            qwen4_model,
+            "GatedDeltaNetAttention"
+            if current_platform.is_rocm()
+            else "QwenGatedDeltaNetAttention",
+            _TPAttentionProjection,
+        ),
     ):
         layer = Qwen4ExpDecoderLayer(
             config, config.model_config.hf_text_config.layer_types[0], "model.layers.0"
@@ -242,13 +249,14 @@ def _check_moe_sp(rank: int, config: VllmConfig) -> None:
 def _check_compiled_sp_ops() -> None:
     """Compiled SP collectives stay correct for token counts unseen at trace time."""
     from vllm.models.qwen4_exp.amd.ops.sequence_parallel import (
+        sp_gather_tokens,
         sp_reduce_scatter,
         sp_shard,
     )
 
     def collectives(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        gathered = sp_all_gather(sp_shard(x) * 2)[: x.shape[0]]
-        reduced = sp_all_gather(sp_reduce_scatter(x))[: x.shape[0]]
+        gathered = sp_gather_tokens(sp_shard(x) * 2, x.shape[0])
+        reduced = sp_gather_tokens(sp_reduce_scatter(x), x.shape[0])
         return gathered, reduced
 
     # vLLM drops Dynamo guards, so one trace must serve every token count.
@@ -266,7 +274,51 @@ def _check_compiled_sp_ops() -> None:
         torch.testing.assert_close(compiled(x), collectives(x), atol=0, rtol=0)
 
 
-def _run_sp(rank: int, port: int, moe_sp: bool, compiled_ops: bool = False) -> None:
+def _check_tp2_prefill(rank: int) -> None:
+    from vllm.models.qwen4_exp.amd.hyperconnection import (
+        GatedResidual,
+        HyperConnectionConfig,
+    )
+
+    torch.manual_seed(2371)
+    layer = GatedResidual(
+        HyperConnectionConfig(
+            hc_count=4,
+            hidden_size=2048,
+            params_dtype=torch.float16,
+            hc_lowrank=256,
+            rms_norm_eps=1e-6,
+            hc_per_branch_norm=True,
+        )
+    )
+    for param in layer.parameters():
+        param.normal_(std=0.01)
+
+    # Include both tile counts, an uneven final tile and odd rank padding.
+    for rows in (6144, 8065, 16128):
+        state = torch.randn(rows, 8192, dtype=torch.float16) * 0.01
+        partial = torch.randn(rows, 2048, dtype=torch.float16) * (0.01 * (1 + rank))
+        injection = torch.randn(rows, 4, dtype=torch.float16) * 0.01
+        expected = layer.combine_and_mix(
+            state, tensor_model_parallel_all_reduce(partial), injection
+        )
+        local, full, logits = layer.prefill_tp2_mix(
+            sp_shard(state), partial, sp_shard(injection)
+        )
+        torch.testing.assert_close(local, sp_shard(expected[0]), atol=0, rtol=0)
+        torch.testing.assert_close(full, expected[1], atol=0.002, rtol=0.001)
+        torch.testing.assert_close(
+            logits, sp_shard(expected[2]), atol=0.002, rtol=0.001
+        )
+
+
+def _run_sp(
+    rank: int,
+    port: int,
+    moe_sp: bool,
+    compiled_ops: bool = False,
+    prefill: bool = False,
+) -> None:
     """Initialize rank-local runtime state and run one equivalence check."""
     torch.accelerator.set_device_index(rank)
     torch.set_num_threads(1)
@@ -286,6 +338,8 @@ def _run_sp(rank: int, port: int, moe_sp: bool, compiled_ops: bool = False) -> N
                 torch.set_default_dtype(torch.bfloat16)
                 if moe_sp:
                     _check_moe_sp(rank, config)
+                elif prefill:
+                    _check_tp2_prefill(rank)
                 elif compiled_ops:
                     _check_compiled_sp_ops()
                 else:
@@ -313,3 +367,10 @@ def test_moe_sp_equivalence(monkeypatch) -> None:
 def test_compiled_sp_ops_handle_untraced_token_counts() -> None:
     """Padding in compiled SP collectives must not specialize on the traced size."""
     mp.spawn(_run_sp, args=(get_open_port(), False, True), nprocs=2)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only TP2 pipeline")
+@multi_gpu_test(num_gpus=2)
+def test_tp2_prefill_hc() -> None:
+    """Pipelined TP2 HC preserves the local state and global token order."""
+    mp.spawn(_run_sp, args=(get_open_port(), False, False, True), nprocs=2)

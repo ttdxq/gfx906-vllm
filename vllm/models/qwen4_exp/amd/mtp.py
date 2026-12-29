@@ -41,7 +41,6 @@ from vllm.model_executor.models.utils import (
     maybe_fuse_shared_experts,
     maybe_prefix,
 )
-from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.sequence import IntermediateTensors
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
@@ -54,6 +53,7 @@ from .model import (
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
 )
+from .ops.sequence_parallel import sp_gather_tokens, sp_shard
 
 
 def _remap_ignored_layers(
@@ -409,7 +409,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             packed_hidden_states = torch.cat(
                 [sample_hidden_states, multi_hidden], dim=-1
             )
-            packed_hidden_states = sp_all_gather(packed_hidden_states)[:full_num_tokens]
+            packed_hidden_states = sp_gather_tokens(
+                packed_hidden_states, full_num_tokens
+            )
             sample_hidden_states, multi_hidden = packed_hidden_states.split(
                 [hidden_size, hc_count * hidden_size], dim=-1
             )

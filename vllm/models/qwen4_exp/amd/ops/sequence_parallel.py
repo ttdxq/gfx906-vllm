@@ -45,3 +45,26 @@ def sp_shard(x: torch.Tensor) -> torch.Tensor:
     if torch.compiler.is_compiling():
         return torch.ops.vllm.sp_shard(x)
     return common_sp.sp_shard(x)
+
+
+def _gather_tokens(x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    return common_sp.sp_all_gather(x)[:num_tokens]
+
+
+def _gather_tokens_fake(x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    return x.new_empty((num_tokens, *x.shape[1:]))
+
+
+# Keep the trim inside the op. When tracing an even batch, Inductor can
+# otherwise specialize a full-length slice away and leak an odd padding row.
+direct_register_custom_op(
+    op_name="qwen4_exp_gather_tokens",
+    op_func=_gather_tokens,
+    fake_impl=_gather_tokens_fake,
+)
+
+
+def sp_gather_tokens(x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    if torch.compiler.is_compiling():
+        return torch.ops.vllm.qwen4_exp_gather_tokens(x, num_tokens)
+    return _gather_tokens(x, num_tokens)

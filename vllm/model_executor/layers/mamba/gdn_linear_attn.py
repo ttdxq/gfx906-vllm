@@ -276,6 +276,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         create_in_proj_ba: bool = True,
         gqa_interleaved_layout=False,
         use_chunk_prefill_on_gfx906: bool = False,
+        reduce_results: bool = True,
     ) -> None:
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -399,6 +400,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
             bias=False,
             input_is_parallel=True,
             quant_config=quant_config,
+            reduce_results=reduce_results,
             prefix=f"{prefix}.out_proj",
         )
 

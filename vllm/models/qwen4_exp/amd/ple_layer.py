@@ -28,11 +28,6 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.model_executor.utils import copy_weight_
-from vllm.models.common.ops.sequence_parallel import (
-    sp_all_gather,
-    sp_reduce_scatter,
-    sp_shard,
-)
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -51,6 +46,7 @@ from ..common.ngram_embedding import (
 from ..common.ops.ple import ple_conv, ple_gate, ple_ngram_ids
 from ..common.ple import ple_table_rows
 from ..nvidia.ngram_embedding import Qwen4ExpPLEDiskOffloadEmbedding
+from .ops.sequence_parallel import sp_gather_tokens, sp_reduce_scatter, sp_shard
 
 logger = init_logger(__name__)
 
@@ -825,7 +821,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         # the outer residual into gated_output.
         if self.use_sequence_parallel:
             # Only convolution needs full tokens. Add residuals on local shards.
-            conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]
+            conv_input = sp_gather_tokens(conv_input, input_ids.shape[0])
             # Metadata may omit padding tokens or all tokens during profiling.
             conv_output = torch.zeros_like(conv_input)
             torch.ops.vllm.qwen4_exp_ple_short_conv(
