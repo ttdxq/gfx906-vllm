@@ -2339,6 +2339,55 @@ def test_qsa_prefill_late_peers_join_checkpoint_tail(qsa_mamba_scheduler, peers)
     pytest.fail("Aligned requests did not reach a joint final step")
 
 
+@pytest.mark.parametrize("block_admission", [False, True])
+def test_qsa_checkpoint_tail_waits_at_most_one_step(
+    qsa_mamba_scheduler, monkeypatch, block_admission
+):
+    scheduler = qsa_mamba_scheduler
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler._qsa_windows = True
+    group = create_requests(num_requests=8, num_tokens=1823, block_size=576)
+    head = group[0]
+    scheduler.add_request(head)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {head.request_id: 1728}
+    _model_output(scheduler, first, [[]])
+    for req in group[1:]:
+        scheduler.add_request(req)
+
+    with monkeypatch.context() as patch:
+        if block_admission:
+            patch.setattr(
+                scheduler.kv_cache_manager, "allocate_slots", lambda *a, **kw: None
+            )
+        batch = scheduler.schedule()
+    assert head.request_id not in batch.num_scheduled_tokens
+    if block_admission:
+        assert batch.total_num_scheduled_tokens == 0
+        assert scheduler.running == [head]
+    else:
+        assert batch.total_num_scheduled_tokens == 8064
+        _model_output(scheduler, batch, [[] for _ in batch.num_scheduled_tokens])
+    assert scheduler.schedule().num_scheduled_tokens[head.request_id] == 95
+
+
+@pytest.mark.parametrize("count,max_tokens", [(4, 512), (8, 1), (12, 512)])
+def test_qsa_checkpoint_tail_keeps_fcfs(qsa_mamba_scheduler, count, max_tokens):
+    scheduler = qsa_mamba_scheduler
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler._qsa_windows = True
+    group = create_requests(
+        num_requests=count, num_tokens=1823, max_tokens=max_tokens, block_size=576
+    )
+    scheduler.add_request(group[0])
+    _model_output(scheduler, scheduler.schedule(), [[]])
+    for req in group[1:]:
+        scheduler.add_request(req)
+    assert scheduler.schedule().num_scheduled_tokens[group[0].request_id] == 95
+
+
 def test_qsa_prefill_joins_unequal_mamba_tails(qsa_mamba_scheduler):
     from vllm.v1.core.sched.prefill_utils import qsa_prefill_shares
 

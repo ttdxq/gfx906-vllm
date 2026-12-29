@@ -60,6 +60,7 @@ from vllm.v1.core.sched.prefill_utils import (
     can_limit_prefill,
     hisparse_prefill_budget,
     qsa_admission_budget,
+    qsa_defer_checkpoint_tails,
     qsa_prefill_shares,
     qsa_refill_budget,
 )
@@ -442,6 +443,7 @@ class Scheduler(SchedulerInterface):
         # is disabled in this case.
         self.prefill_capacity_bound = False
         self._last_long_prefill_step = 0
+        self._qsa_deferred_tails = False
         self._qsa_windows = getattr(
             vllm_config.model_config.hf_text_config, "model_type", None
         ) in ("qwen4_exp", "qwen4_exp_text")
@@ -882,8 +884,17 @@ class Scheduler(SchedulerInterface):
                 )
         prefill_slots = len(shares) or 1
 
-        # First, schedule the RUNNING requests.
-        req_index = 0
+        # Finishing a short tail would throttle the remaining bulk work to
+        # mixed decode quotas. Release it next turn even if admission fails.
+        self._qsa_deferred_tails = (
+            pace_refills
+            and mixed_budget is None
+            and not self._qsa_deferred_tails
+            and self._pause_state == PauseState.UNPAUSED
+            and self.policy == SchedulingPolicy.FCFS
+            and qsa_defer_checkpoint_tails(self)
+        )
+        req_index = len(self.running) if self._qsa_deferred_tails else 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:

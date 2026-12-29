@@ -178,6 +178,42 @@ def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
     }
 
 
+def qsa_defer_checkpoint_tails(scheduler: "Scheduler") -> bool:
+    """Keep one bulk prefill turn for a bounded burst of text prompts."""
+    block = scheduler.cache_config.block_size
+    running, waiting = scheduler.get_request_counts()
+    if (
+        not scheduler.need_mamba_block_aligned_split
+        or not running
+        or not waiting
+        or waiting != len(scheduler.waiting)
+        or running + waiting > scheduler.max_num_active_reqs
+        or scheduler.block_size != block
+    ):
+        return False
+
+    budget = scheduler.max_num_scheduled_tokens
+    remaining = 0
+    for req in chain(scheduler.running, scheduler.waiting):
+        left = req.num_prompt_tokens - req.num_computed_tokens
+        if (
+            req.has_encoder_inputs
+            or req.max_tokens <= 1
+            or req.num_tokens != req.num_prompt_tokens
+            or not 2 * block <= req.num_prompt_tokens <= budget // 2
+        ):
+            return False
+        if req.status == RequestStatus.RUNNING:
+            if not 0 < left < block or req.num_computed_tokens % block:
+                return False
+        elif req.status != RequestStatus.WAITING or req.num_computed_tokens:
+            return False
+        remaining += left
+    # A larger backlog would delay the first response for too long.
+    # If everything fits now, FCFS already gives the same or better latency.
+    return budget < remaining <= 2 * (budget // block * block)
+
+
 def qsa_refill_budget(scheduler: "Scheduler", last_step: int) -> int:
     """Leave decode turns between refills, amortizing the mixed forward."""
     short = scheduler.block_size
