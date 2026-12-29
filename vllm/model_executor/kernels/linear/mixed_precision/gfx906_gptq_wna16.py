@@ -29,31 +29,36 @@ class Gfx906GPTQWNA16LinearKernel(MPLinearKernel):
         return 0
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
         if not current_platform.is_rocm() or not on_gfx906():
             return False, "Gfx906GPTQWNA16LinearKernel is only enabled on gfx906"
-        if c.weight_type not in cls.SUPPORTED_QUANT_TYPES:
-            return False, f"Unsupported quant type {c.weight_type}"
-        if c.partition_weight_shape[1] % (32 // c.weight_type.size_bits) != 0:
+        if config.weight_type not in cls.SUPPORTED_QUANT_TYPES:
+            return False, f"Unsupported quant type {config.weight_type}"
+        if config.partition_weight_shape[1] % (32 // config.weight_type.size_bits) != 0:
             return False, "Output features must be divisible by the pack factor"
 
-        group_size = c.group_size if c.group_size != -1 else c.partition_weight_shape[0]
-        if group_size not in (32, 64, 128, 256, c.partition_weight_shape[0]):
-            return False, f"Unsupported group size {c.group_size}"
-        if c.partition_weight_shape[0] % group_size != 0:
+        group_size = (
+            config.group_size
+            if config.group_size != -1
+            else config.partition_weight_shape[0]
+        )
+        if group_size not in (32, 64, 128, 256, config.partition_weight_shape[0]):
+            return False, f"Unsupported group size {config.group_size}"
+        if config.partition_weight_shape[0] % group_size != 0:
             return False, "Input features must be divisible by group size"
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         c = self.config
-        pack_factor = 32 // c.weight_type.size_bits
 
         def transform_w_q(x: BasevLLMParameter) -> BasevLLMParameter:
             # CompressedTensors stores [N, K/pack] with K packed. gptq_gemm
             # expects [K/pack, N], then an exllama/GPTQ shuffle.
             permute_param_layout_(x, input_dim=1, output_dim=0, packed_dim=1)
             x.data = x.data.t().contiguous()
-            ops.gptq_shuffle(x.data, c.weight_type.size_bits)
+            # 8-bit words are already in kernel order.
+            if c.weight_type.size_bits == 4:
+                ops.gptq_shuffle(x.data, 4)
             return x
 
         def transform_w_s(x: BasevLLMParameter) -> BasevLLMParameter:
@@ -65,12 +70,15 @@ class Gfx906GPTQWNA16LinearKernel(MPLinearKernel):
         self._transform_param(layer, self.w_s_name, transform_w_s)
 
         if c.zero_points:
+            assert self.w_zp_name is not None
             qzeros = getattr(layer, self.w_zp_name, None)
             if qzeros is not None:
                 replace_parameter(
                     layer,
                     self.w_zp_name,
-                    torch.nn.Parameter(qzeros.data.t().contiguous(), requires_grad=False),
+                    torch.nn.Parameter(
+                        qzeros.data.t().contiguous(), requires_grad=False
+                    ),
                 )
         else:
             self.w_zp_name = "qzeros"

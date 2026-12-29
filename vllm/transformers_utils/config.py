@@ -19,7 +19,7 @@ from huggingface_hub import constants
 from huggingface_hub.utils import HFValidationError, validate_repo_id
 from packaging.version import InvalidVersion, Version
 from safetensors.torch import _TYPES as _SAFETENSORS_TO_TORCH_DTYPE
-from transformers import GenerationConfig, PretrainedConfig
+from transformers import GenerationConfig, PreTrainedConfig
 from transformers.configuration_utils import ALLOWED_LAYER_TYPES
 from transformers.models.auto.image_processing_auto import get_image_processor_config
 from transformers.models.auto.modeling_auto import (
@@ -197,7 +197,7 @@ class LazyConfigDict(dict):
         return getattr(configs, value)
 
 
-_CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = LazyConfigDict(
+_CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     afmoe="AfmoeConfig",
     axk1="AXK1Config",
     alpamayo2_edge="Alpamayo2EdgeConfig",
@@ -212,6 +212,8 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = LazyConfigDict(
     cosmos3_edge="Cosmos3EdgeConfig",
     diffusion_gemma="DiffusionGemmaConfig",
     deepseek_v4="DeepseekV4Config",
+    cohere_asr_v2="CohereAsrV2Config",
+    cohere_dspark="CohereDSparkConfig",
     ultravbert="ColUltraVBertConfig",
     colqwen3="ColQwen3Config",
     ops_colqwen3="OpsColQwen3Config",
@@ -219,10 +221,13 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = LazyConfigDict(
     deepseek_vl_v2="DeepseekVLV2Config",
     dory="DoryConfig",
     dots3_note="Dots3NoteConfig",
+    eka_v1="EkaV1Config",
+    ergo="ErgoConfig",
     k3_dspark="K3DSparkConfig",
     funaudiochat="FunAudioChatConfig",
     granite4_vision="Granite4VisionConfig",
     hy_v3="HYV3Config",
+    qwen_audio_jev="QwenAudioJevConfig",
     hy_v4="HYV4Config",
     hy_v4_vl="HYV4VLConfig",
     hy_v4_flash="HYV4FlashConfig",
@@ -254,6 +259,8 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = LazyConfigDict(
     minimax_m3_vl="MiniMaxM3VLConfig",  # Upstream class, hub code uses old schema
     minimax_m3_mtp="MiniMaxM3MTPConfig",
     ming_v3_asr="MingV3ASRConfig",
+    mistral_contrastive="MistralContrastiveConfig",
+    molmo3="Molmo3Config",
     moondream3="Moondream3Config",
     nemo_speechlm="Nemotron3_5TranscribeConfig",
     eagle="EAGLEConfig",
@@ -291,6 +298,15 @@ _ARCHITECTURE_TO_MODEL_TYPE: dict[str, str] = {
     "LongcatFlashNgramForCausalLM": "longcat_flash",
 }
 
+# (model type, saved architecture) -> published architecture. Transformers builds these
+# model types with another model's class and saves that class's name, for which vLLM
+# would pick the other model's native class.
+_SHARED_CLASS_ARCHITECTURES: dict[tuple[str, str], str] = {
+    ("param2moe", "Glm4MoeForCausalLM"): "Param2MoEForCausalLM",
+    ("sarvam_mla", "DeepseekV3ForCausalLM"): "SarvamMLAForCausalLM",
+    ("sarvam_moe", "Glm4MoeForCausalLM"): "SarvamMoEForCausalLM",
+}
+
 # Checkpoints whose served model is nested in `thinker_config`
 _THINKER_MODEL_TYPES: set[str] = {"qwen3_asr", "qwen2_5_omni", "qwen3_omni_moe"}
 
@@ -321,13 +337,13 @@ _AUTO_CONFIG_KWARGS_OVERRIDES: dict[str, dict[str, Any]] = {
 
 
 def _register_config_class(
-    model_type: str, config_class: type[PretrainedConfig]
+    model_type: str, config_class: type[PreTrainedConfig]
 ) -> None:
     config_class.model_type = model_type
     AutoConfig.register(model_type, config_class, exist_ok=True)
 
 
-def _maybe_register_hf_config(config: PretrainedConfig | None) -> None:
+def _maybe_register_hf_config(config: PreTrainedConfig | None) -> None:
     if config is None:
         return
 
@@ -369,10 +385,10 @@ def _install_hf_config_validator(
     class owns a snapshot, so rewrite them all, matching `supersedes` by
     identity to leave a genuine per-model override in place.
     """
-    setattr(PretrainedConfig, name, validator)
+    setattr(PreTrainedConfig, name, validator)
 
     seen: set[int] = set()
-    stack = [PretrainedConfig]
+    stack = [PreTrainedConfig]
     while stack:
         cls = stack.pop()
         if id(cls) in seen:
@@ -394,10 +410,10 @@ def _patch_hf_transformers_nested_rope_validation() -> None:
     `AttributeError`. The per-layer dicts already carry their own defaults by
     the time validation runs, so the shared entries can be dropped.
     """
-    if hasattr(PretrainedConfig.validate_rope, "__vllm_nested_rope_patched__"):
+    if hasattr(PreTrainedConfig.validate_rope, "__vllm_nested_rope_patched__"):
         return
 
-    _original_validate_rope = PretrainedConfig.validate_rope
+    _original_validate_rope = PreTrainedConfig.validate_rope
 
     @wraps(_original_validate_rope)
     def patched_validate_rope(self, *args, **kwargs):
@@ -448,7 +464,7 @@ class HFConfigParser(ConfigParserBase):
         revision: str | None = None,
         code_revision: str | None = None,
         **kwargs,
-    ) -> tuple[dict, PretrainedConfig]:
+    ) -> tuple[dict, PreTrainedConfig]:
         kwargs["local_files_only"] = huggingface_hub.constants.HF_HUB_OFFLINE
         trust_remote_code |= kwargs.get("trust_remote_code", False)
         kwargs = without_trust_remote_code(kwargs)
@@ -503,7 +519,7 @@ class HFConfigParser(ConfigParserBase):
                     )
                 return config_dict, _maybe_remap_hf_config_attrs(config)
         try:
-            config_dict, _ = PretrainedConfig.get_config_dict(
+            config_dict, _ = PreTrainedConfig.get_config_dict(
                 model,
                 revision=revision,
                 code_revision=code_revision,
@@ -558,7 +574,7 @@ class HFConfigParser(ConfigParserBase):
                 # through and remain unchanged by this elif block
                 dummy_model_type = f"dummy_{model_type}"
                 dummy_kwargs = dict(architectures=[""], model_type=dummy_model_type)
-                dummy_config = PretrainedConfig(**dummy_kwargs)
+                dummy_config = PreTrainedConfig(**dummy_kwargs)
                 dummy_model_type = hf_overrides(dummy_config).model_type
                 model_type = dummy_model_type.removeprefix("dummy_")
 
@@ -581,6 +597,18 @@ class HFConfigParser(ConfigParserBase):
             }
             kwargs.setdefault("name_or_path", str(model))
             config = Gemma4TextConfig.from_dict(config_dict, **kwargs)
+        elif model_type == "qwen4_moe":
+            from transformers import Qwen4ExpConfig
+
+            # Temporary adapter until Transformers supports qwen4_moe configs.
+            for section in ("text", "vision"):
+                if f"{section}_config" in config_dict:
+                    config_dict[f"{section}_config"]["model_type"] = (
+                        f"qwen4_exp_{section}"
+                    )
+            config_dict["model_type"] = "qwen4_exp"
+            kwargs.setdefault("name_or_path", str(model))
+            config = Qwen4ExpConfig.from_dict(config_dict, **kwargs)
         elif model_type in _THINKER_MODEL_TYPES and "thinker_config" in config_dict:
             thinker_config = config_dict.pop("thinker_config")
             kwargs.setdefault("name_or_path", str(model))
@@ -704,7 +732,7 @@ class MistralConfigParser(ConfigParserBase):
         revision: str | None = None,
         code_revision: str | None = None,
         **kwargs,
-    ) -> tuple[dict, PretrainedConfig]:
+    ) -> tuple[dict, PreTrainedConfig]:
         # This function loads a params.json config which
         # should be used when loading models in mistral format
         config_dict = _download_mistral_config_file(model, revision)
@@ -720,7 +748,7 @@ class MistralConfigParser(ConfigParserBase):
 
         # Get missing fields from HF config if available
         try:
-            hf_config_dict, _ = PretrainedConfig.get_config_dict(
+            hf_config_dict, _ = PreTrainedConfig.get_config_dict(
                 model,
                 revision=revision,
                 code_revision=code_revision,
@@ -799,7 +827,7 @@ def register_config_parser(config_format: str):
          ...         revision: str | None = None,
          ...         code_revision: str | None = None,
          ...         **kwargs,
-         ...     ) -> tuple[dict, PretrainedConfig]:
+         ...     ) -> tuple[dict, PreTrainedConfig]:
          ...         raise NotImplementedError
          >>>
          >>> type(get_config_parser("custom_config_parser"))
@@ -830,7 +858,7 @@ def register_config_parser(config_format: str):
     return _wrapper
 
 
-def set_default_rope_theta(config: PretrainedConfig, default_theta: float) -> None:
+def set_default_rope_theta(config: PreTrainedConfig, default_theta: float) -> None:
     """Some models may have no rope_theta in their config but still use RoPE.
     This function sets a default rope_theta if it's missing."""
     if getattr(config, "rope_parameters", None) is None:
@@ -890,7 +918,7 @@ def patch_legacy_rope_type(rope_parameters: dict[str, Any] | None) -> None:
         _patch_legacy_rope_type(rope_parameters)
 
 
-def patch_rope_parameters(config: PretrainedConfig) -> None:
+def patch_rope_parameters(config: PreTrainedConfig) -> None:
     """Provide backwards compatibility for RoPE."""
     from vllm.config.utils import getattr_iter
 
@@ -912,7 +940,7 @@ def patch_rope_parameters(config: PretrainedConfig) -> None:
         config.validate_rope()
 
 
-def iter_rope_parameters(config: PretrainedConfig) -> Iterator[dict[str, Any]]:
+def iter_rope_parameters(config: PreTrainedConfig) -> Iterator[dict[str, Any]]:
     """Yield a config's rope parameters, one dict per layer type if nested."""
     rope_parameters = getattr(config, "rope_parameters", None)
     if not isinstance(rope_parameters, dict):
@@ -924,7 +952,7 @@ def iter_rope_parameters(config: PretrainedConfig) -> Iterator[dict[str, Any]]:
         yield rope_parameters
 
 
-def _mrope_section(config: PretrainedConfig) -> Sequence[int] | None:
+def _mrope_section(config: PreTrainedConfig) -> Sequence[int] | None:
     """Return the M-RoPE section this config declares, if any.
 
     `xdrope_section` is the legacy name HunYuan-VL checkpoints use for the same
@@ -951,11 +979,11 @@ def _mrope_section(config: PretrainedConfig) -> Sequence[int] | None:
     return section if isinstance(section, (list, tuple)) else None
 
 
-def _uses_mrope(config: PretrainedConfig) -> bool:
+def _uses_mrope(config: PreTrainedConfig) -> bool:
     return _mrope_section(config) is not None
 
 
-def uses_mrope(config: PretrainedConfig) -> bool:
+def uses_mrope(config: PreTrainedConfig) -> bool:
     """Detect if the model with this config uses M-ROPE."""
     return (
         _uses_mrope(config)
@@ -964,7 +992,7 @@ def uses_mrope(config: PretrainedConfig) -> bool:
     )
 
 
-def thinker_uses_mrope(config: PretrainedConfig) -> bool:
+def thinker_uses_mrope(config: PreTrainedConfig) -> bool:
     """Detect if the model contains a thinker config and it uses M-ROPE."""
     thinker_config = getattr(config, "thinker_config", None)
     if thinker_config is None:
@@ -977,7 +1005,7 @@ def thinker_uses_mrope(config: PretrainedConfig) -> bool:
     return uses_mrope(thinker_text_config)
 
 
-def mrope_num_dims(config: PretrainedConfig) -> int:
+def mrope_num_dims(config: PreTrainedConfig) -> int:
     """Number of M-RoPE position channels the model consumes.
 
     Each section entry sizes one channel, so the section length is the channel
@@ -998,10 +1026,10 @@ def mrope_num_dims(config: PretrainedConfig) -> int:
     return 3
 
 
-def is_encoder_decoder(config: PretrainedConfig) -> bool:
+def is_encoder_decoder(config: PreTrainedConfig) -> bool:
     """Detect if the model with this config is used as an encoder/decoder."""
 
-    def _is_encoder_decoder(config: PretrainedConfig) -> bool:
+    def _is_encoder_decoder(config: PreTrainedConfig) -> bool:
         return getattr(config, "is_encoder_decoder", False)
 
     return _is_encoder_decoder(config) or _is_encoder_decoder(config.get_text_config())
@@ -1014,7 +1042,7 @@ def _maybe_update_auto_config_kwargs(kwargs: dict[str, Any], model_type: str):
     return kwargs
 
 
-def _maybe_remap_hf_config_attrs(config: PretrainedConfig) -> PretrainedConfig:
+def _maybe_remap_hf_config_attrs(config: PreTrainedConfig) -> PreTrainedConfig:
     """Remap config attributes to match the expected names."""
     for old_attr, new_attr in _CONFIG_ATTRS_MAPPING.items():
         if hasattr(config, old_attr):
@@ -1059,12 +1087,12 @@ def maybe_override_with_speculators(
     # A single local file (e.g. a .gguf checkpoint) has no speculators config;
     # GGUF checkpoints (local or remote) are parsed from GGUF metadata by
     # the GGUF loader, and reading a speculators config via
-    # PretrainedConfig.get_config_dict would fail on the .gguf binary.
+    # PreTrainedConfig.get_config_dict would fail on the .gguf binary.
     if is_gguf(model) or os.path.isfile(model):
         return model, tokenizer, vllm_speculative_config
 
     kwargs["local_files_only"] = huggingface_hub.constants.HF_HUB_OFFLINE
-    config_dict, _ = PretrainedConfig.get_config_dict(
+    config_dict, _ = PreTrainedConfig.get_config_dict(
         model,
         revision=revision,
         token=hf_token,
@@ -1131,9 +1159,9 @@ def get_config(
     code_revision: str | None = None,
     config_format: str | ConfigFormat = "auto",
     hf_overrides_kw: dict[str, Any] | None = None,
-    hf_overrides_fn: Callable[[PretrainedConfig], PretrainedConfig] | None = None,
+    hf_overrides_fn: Callable[[PreTrainedConfig], PreTrainedConfig] | None = None,
     **kwargs,
-) -> PretrainedConfig:
+) -> PreTrainedConfig:
     # Separate model folder from file path for GGUF models
     _is_gguf = is_gguf(model)
     _is_remote_gguf = is_remote_gguf(model)
@@ -1234,6 +1262,10 @@ def get_config(
         else:
             model_type = MODEL_MAPPING_NAMES[config.model_type]
             config.update({"architectures": [model_type]})
+    elif architecture := _SHARED_CLASS_ARCHITECTURES.get(
+        (config.model_type, config.architectures[0])
+    ):
+        config.update({"architectures": [architecture]})
 
     # ModelOpt 0.31.0 and after saves the quantization config in the model
     # config file.
@@ -1290,7 +1322,7 @@ def get_config(
     # Exhaustively patch RoPE parameters everywhere they might be
     patch_rope_parameters(config)
     patch_rope_parameters(config.get_text_config())
-    SubConfigs: TypeAlias = dict[str, PretrainedConfig]
+    SubConfigs: TypeAlias = dict[str, PreTrainedConfig]
     sub_configs: SubConfigs | None = getattr(config, "sub_configs", None)
     if sub_configs:
         for sub_config in sub_configs:
@@ -1559,7 +1591,7 @@ def get_hf_image_processor_config(
     )
 
 
-def get_hf_text_config(config: PretrainedConfig):
+def get_hf_text_config(config: PreTrainedConfig):
     """Get the "sub" config relevant to llm for multi modal models.
     No op for pure text models.
     """

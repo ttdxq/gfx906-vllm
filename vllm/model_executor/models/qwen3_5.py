@@ -50,7 +50,6 @@ from vllm.model_executor.layers.layernorm import (
     GemmaRMSNorm as Qwen3_5RMSNorm,
 )
 from vllm.model_executor.layers.linear import (
-    ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
@@ -93,6 +92,7 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from .interfaces import (
     HasInnerState,
     IsHybrid,
+    MambaStateShapes,
     MixtureOfExperts,
     MultiModalEmbeddings,
     SupportsEagle3,
@@ -122,16 +122,16 @@ from .utils import (
     AutoWeightsLoader,
     PPMissingLayer,
     WeightsMapper,
-    maybe_fuse_shared_experts,
     _merge_multimodal_embeddings,
     extract_layer_index,
-    is_pp_missing_parameter,
     get_fused_shared_expert_layers,
+    is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
     make_layers,
+    maybe_fuse_shared_experts,
     maybe_prefix,
-    spec_decode_needs_target_embed,
 )
+
 logger = init_logger(__name__)
 
 
@@ -1006,10 +1006,8 @@ class Qwen3_5Model(Qwen3NextModel):
         self.vocab_size = config.vocab_size
 
         pp_group = get_pp_group()
-        if (
-            pp_group.is_first_rank
-            or (config.tie_word_embeddings and pp_group.is_last_rank)
-            or spec_decode_needs_target_embed(vllm_config)
+        if pp_group.is_first_rank or (
+            config.tie_word_embeddings and pp_group.is_last_rank
         ):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size,
@@ -1036,7 +1034,9 @@ class Qwen3_5Model(Qwen3NextModel):
             enable_eplb=vllm_config.parallel_config.enable_eplb,
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"],
+            config.hidden_size,
+            sequence_parallel=self.use_sequence_parallel,
         )
 
         if get_pp_group().is_last_rank:
@@ -1662,10 +1662,6 @@ class Qwen3_5ForCausalLMBase(
     SupportsMRoPE,
     SupportsPP,
 ):
-    hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_prefix={"model.language_model.": "model."},
-    )
-
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
@@ -1681,6 +1677,21 @@ class Qwen3_5ForCausalLMBase(
         "embed_tokens": "input_embeddings",
         "lm_head": "output_embeddings",
     }
+
+    # Some community text-only checkpoints keep the extraneous
+    # `model.language_model.` prefix inherited from the VL training stack.
+    # Strip it so both prefixed and clean checkpoints load correctly.
+    # Pooling checkpoints saved from the VL classes also carry the vision tower,
+    # and the bare `Qwen3_5Model` layout has no leading `model.`.
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_prefix={
+            "model.language_model.": "model.",
+            "model.visual.": None,
+            "language_model.": "model.",
+            "visual.": None,
+            "mtp.": None,
+        },
+    )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         config = vllm_config.model_config.hf_text_config
@@ -1729,14 +1740,10 @@ class Qwen3_5ForCausalLMBase(
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.aux_hidden_state_layers = layers
 
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
-
     def get_mrope_input_positions(
         self,
         input_tokens: list[int],
-        mm_features: list[object],
+        mm_features: list[MultiModalFeatureSpec],
     ) -> tuple[torch.Tensor, int]:
         positions = torch.arange(len(input_tokens), dtype=torch.long)
         return positions.unsqueeze(0).expand(3, -1), 0
@@ -1784,7 +1791,7 @@ class Qwen3_5ForCausalLMBase(
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: "VllmConfig"
-    ) -> tuple[tuple[int, int], tuple[int, int]]:
+    ) -> MambaStateShapes:
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
         tp_size = parallel_config.tensor_parallel_size
@@ -1917,6 +1924,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
             self.language_model = Qwen3_5ForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
             )
+        self._init_marker_embed_tokens(vllm_config, prefix, use_quant_config=False)
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
@@ -2003,6 +2011,9 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
 
         return hidden_states
 
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.language_model.compute_logits_local(hidden_states)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(
             self,
@@ -2039,7 +2050,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: "VllmConfig"
-    ) -> tuple[tuple[int, int], tuple[int, int]]:
+    ) -> MambaStateShapes:
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
         tp_size = parallel_config.tensor_parallel_size
@@ -2189,6 +2200,7 @@ class Qwen3_5MoeForConditionalGeneration(
             self.language_model = Qwen3_5MoeForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
             )
+        self._init_marker_embed_tokens(vllm_config, prefix, use_quant_config=False)
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors

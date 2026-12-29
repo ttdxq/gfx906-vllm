@@ -22,6 +22,7 @@ from transformers import Qwen4ExpTextConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, replace, set_current_vllm_config
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -30,7 +31,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
-from vllm.model_executor.models.interfaces import SupportsHCSP, SupportsPP
+from vllm.model_executor.models.interfaces import (
+    SupportsHCSP,
+    SupportsPP,
+    SupportsReplaySSM,
+)
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -41,6 +46,7 @@ from vllm.model_executor.models.utils import (
     maybe_fuse_shared_experts,
     maybe_prefix,
 )
+from vllm.platforms.rocm import on_gfx906
 from vllm.sequence import IntermediateTensors
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
@@ -54,6 +60,8 @@ from .model import (
     Qwen4ExpSparseMoeBlock,
 )
 from .ops.sequence_parallel import sp_gather_tokens, sp_shard
+
+logger = init_logger(__name__)
 
 
 def _remap_ignored_layers(
@@ -175,7 +183,7 @@ def _make_draft_vllm_config(
                 "quantized_layers",
                 _remap_quantized_layers(quantized_layers, mtp_start_layer_idx),
             )
-        if draft_quant_config.get_name() == "quark":
+        if draft_quant_config.get_name() in ("quark", "compressed-tensors"):
             draft_quant_config.apply_vllm_mapper(
                 WeightsMapper(
                     orig_to_new_prefix={
@@ -202,7 +210,8 @@ def _make_draft_vllm_config(
         "intermediate_tensors": 0,
         "inputs_embeds": 0,
         "hidden_states": 0,
-    }
+    },
+    enable_if=lambda config: on_gfx906(),
 )
 class Qwen4ExpMultiTokenPredictor(nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
@@ -221,6 +230,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 raise ValueError(f"Qwen4Exp MTP draft and target must match on {name}")
 
         self.config = config
+        # --monokernel full mode: the drafter's steps as launches (MonoDraft), built
+        # at the first eager forward after load; False once refused
+        kc = getattr(vllm_config, "kernel_config", None)
+        self.mono = None if getattr(kc, "monokernel", False) else False
+        self._vllm_config = vllm_config
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
         self.vocab_size = config.vocab_size
@@ -237,12 +251,18 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             vllm_config, self.mtp_start_layer_idx, self.num_mtp_layers
         )
         with set_current_vllm_config(self.draft_vllm_config, prefix=prefix):
-            self.embed_tokens = VocabParallelEmbedding(
-                self.vocab_size,
-                self.hidden_size,
-                quant_config=self.draft_vllm_config.quant_config,
-                prefix=maybe_prefix(prefix, "embed_tokens"),
-            )
+            draft_config = self.draft_vllm_config.model_config
+            self.embed_tokens: VocabParallelEmbedding | None = None
+            if (
+                draft_config.quantization == "gguf"
+                and draft_config.model != vllm_config.model_config.model
+            ):
+                self.embed_tokens = VocabParallelEmbedding(
+                    self.vocab_size,
+                    self.hidden_size,
+                    quant_config=self.draft_vllm_config.quant_config,
+                    prefix=maybe_prefix(prefix, "embed_tokens"),
+                )
             self.eh_proj = ColumnParallelLinear(
                 self.hidden_size * 2,
                 self.hidden_size,
@@ -255,7 +275,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self.layers = nn.ModuleList(
                 Qwen4ExpDecoderLayer(
                     self.draft_vllm_config,
-                    layer_type="qwen_sparse_attention",
+                    layer_type="indexed_attention",
                     prefix=f"{prefix}.layers.{self.mtp_start_layer_idx + idx}",
                 )
                 for idx in range(self.num_mtp_layers)
@@ -335,8 +355,6 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
     def set_prefill_rows(self, rows: torch.Tensor) -> None:
         """Read attention only for rows the speculator may sample or recycle."""
-        from vllm.platforms.rocm import on_gfx906
-
         if on_gfx906():
             for attention in self._iter_qsa_attentions():
                 attention.impl.draft_rows = rows
@@ -350,6 +368,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             buffer[:num_rows].copy_(selected)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        assert self.embed_tokens is not None, (
+            "embed_tokens must be shared from the target model before inference"
+        )
         return self.embed_tokens(input_ids)
 
     def forward(
@@ -444,9 +465,19 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         "intermediate_tensors": 0,
         "inputs_embeds": 0,
         "hidden_states": 0,
-    }
+    },
+    enable_if=lambda config: on_gfx906(),
 )
-class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
+class Qwen4ExpMTP(
+    nn.Module,
+    SupportsHCSP,
+    SupportsPP,
+    SupportsReplaySSM,
+    Qwen4ExpMixtureOfExperts,
+):
+    # The MTP layer has no recurrent state; ReplaySSM applies to the target
+    # model, whose config the draft config re-validates.
+
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -476,16 +507,19 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             and draft_model_config.model != vllm_config.model_config.model
         )
 
-        if config.tie_word_embeddings:
-            self.lm_head = self.model.embed_tokens
-        else:
-            with set_current_vllm_config(draft_vllm_config, prefix=prefix):
-                self.lm_head = ParallelLMHead(
-                    config.vocab_size,
-                    config.hidden_size,
-                    quant_config=self.quant_config,
-                    prefix=maybe_prefix(prefix, "lm_head"),
-                )
+        # Installed from the target by `load_eagle_model`.
+        self.lm_head: ParallelLMHead | None = None
+        if self._standalone_gguf:
+            if config.tie_word_embeddings:
+                self.lm_head = self.model.embed_tokens
+            else:
+                with set_current_vllm_config(draft_vllm_config, prefix=prefix):
+                    self.lm_head = ParallelLMHead(
+                        config.vocab_size,
+                        config.hidden_size,
+                        quant_config=self.quant_config,
+                        prefix=maybe_prefix(prefix, "lm_head"),
+                    )
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
@@ -524,6 +558,9 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
     def compute_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
     ) -> torch.Tensor | None:
+        assert self.lm_head is not None, (
+            "lm_head must be shared from the target model before inference"
+        )
         return self.logits_processor(self.lm_head, hidden_states)
 
     def get_top_tokens(
@@ -533,12 +570,22 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         # vocabulary across tensor parallel ranks.
         return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
 
+    @classmethod
+    def is_unused_checkpoint_weight(cls, name: str) -> bool:
+        # lm_head and embed_tokens are shared from the target model.
+        remapped_name = _remap_mtp_weight_name(name)
+        return remapped_name is None or remapped_name.startswith(
+            ("lm_head.", "model.embed_tokens.")
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names():
             for name, weight in weights:
-                remapped_name = _remap_mtp_weight_name(name)
-                if remapped_name is not None:
-                    yield remapped_name, weight
+                remapped = _remap_mtp_weight_name(name)
+                if remapped is not None and (
+                    self._standalone_gguf or not self.is_unused_checkpoint_weight(name)
+                ):
+                    yield remapped, weight
 
         mapper = WeightsMapper(
             orig_to_new_substr={"hyper_connection_mixer.block_inject_weight": None}
@@ -561,3 +608,38 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
 
 
 __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]
+
+
+_stock_call = Qwen4ExpMTP.__call__
+
+
+def _mono_call(self, *args, **kwargs):
+    """--monokernel: a planned draft step runs the launches; every other step the
+    stock drafter."""
+    pred = self.model
+    if pred.mono is False:
+        return _stock_call(self, *args, **kwargs)
+    if pred.mono is None:
+        if torch.cuda.is_current_stream_capturing():
+            return _stock_call(self, *args, **kwargs)
+        from .specialized_decode import runtime
+
+        pred.mono = False
+        try:
+            pred.mono = runtime.MonoDraft(pred, pred._vllm_config)
+        except ValueError as e:
+            logger.warning("%s; the drafter runs unfused", e)
+        if pred.mono is False:
+            return _stock_call(self, *args, **kwargs)
+    names = ("input_ids", "positions", "hidden_states", "intermediate_tensors")
+    a = dict(zip(names, args)) | kwargs
+    if a.get("intermediate_tensors") is None and a.get("inputs_embeds") is None:
+        step = pred.mono.plan(
+            a["positions"], a.get("input_ids"), a.get("hidden_states")
+        )
+        if step is not None:
+            return pred.mono.forward(step, a["hidden_states"])
+    return _stock_call(self, *args, **kwargs)
+
+
+Qwen4ExpMTP.__call__ = _mono_call

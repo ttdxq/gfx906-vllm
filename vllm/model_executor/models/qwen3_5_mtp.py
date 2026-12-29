@@ -10,7 +10,6 @@ from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import ColumnParallelLinear
@@ -19,6 +18,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload import weight_update_active
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_moe_expert_param_name,
@@ -50,12 +50,13 @@ from .interfaces import (
 from .utils import (
     AutoWeightsLoader,
     _merge_multimodal_embeddings,
-    is_pp_missing_parameter,
     get_fused_shared_expert_layers,
+    is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
-    maybe_prefix,
     maybe_fuse_shared_experts,
+    maybe_prefix,
 )
+
 logger = init_logger(__name__)
 
 
@@ -69,9 +70,7 @@ def _maybe_convert_gguf_rms_norm_weight(
         return weight
 
     module_name, _, param_leaf = name.rpartition(".")
-    if param_leaf == "weight" and isinstance(
-        modules.get(module_name), Qwen3_5RMSNorm
-    ):
+    if param_leaf == "weight" and isinstance(modules.get(module_name), Qwen3_5RMSNorm):
         return weight - 1.0
     return weight
 
@@ -496,13 +495,15 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         modules = dict(self.named_modules())
         is_gguf = (
-            self.quant_config is not None
-            and self.quant_config.get_name() == "gguf"
+            self.quant_config is not None and self.quant_config.get_name() == "gguf"
         )
+        num_mtp_weights = 0
 
         def remap_weight_names(weights):
+            nonlocal num_mtp_weights
             for name, weight in weights:
                 if name.startswith("mtp."):
+                    num_mtp_weights += 1
                     name = name.replace("mtp.", "model.")
                 elif any(key in name for key in ["embed_tokens", "lm_head"]):
                     if "embed_tokens" in name:
@@ -515,7 +516,14 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
                 yield name, weight
 
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(remap_weight_names(weights))
+        loaded_params = loader.load_weights(remap_weight_names(weights))
+        # A weight update may send the MTP weights in another call.
+        if num_mtp_weights == 0 and not weight_update_active():
+            raise ValueError(
+                "MTP speculative decoding needs the checkpoint's `mtp.*` weights, "
+                "but it has none (quantization tools may drop them)"
+            )
+        return loaded_params
 
 
 class Qwen3_5MoeMTP(Qwen3_5MTP, QwenNextMixtureOfExperts):

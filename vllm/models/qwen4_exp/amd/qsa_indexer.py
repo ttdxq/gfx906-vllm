@@ -142,7 +142,8 @@ class QSAIndexer(nn.Module):
         elif self.indexer_kv_dtype == "fp16":
             indexer_dtype = torch.float16
         elif self.indexer_kv_dtype == "bf16":
-            indexer_dtype = torch.bfloat16
+            # The unquantized indexer cache holds keys in the model dtype.
+            indexer_dtype = model_dtype
         else:
             raise NotImplementedError(
                 f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
@@ -386,6 +387,7 @@ class QSAIndexer(nn.Module):
             single_request_batch=(
                 metadata.num_prefills == 1 and metadata.num_decodes == 0
             ),
+            has_prefill=metadata.num_prefills > 0,
         )
 
     def forward(

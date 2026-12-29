@@ -58,10 +58,6 @@ from ..common.hyperconnection import (
 )
 from .low_latency_gemm import Qwen4ExpHCGemvMethod, _hc_gemv
 from .ops.hc import (
-    _grouped_gemma_rmsnorm,
-    _hc_combine_norm,
-    _hc_gate_mix,
-    _hc_silu,
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
@@ -122,10 +118,10 @@ def _hc_decode_mix(
 
     if block is None:
         state = residual.new_empty(0)
-        xn = _grouped_gemma_rmsnorm(residual, norm, eps, count)
+        xn = grouped_gemma_rmsnorm(residual, norm, eps, count)
     else:
         assert injection is not None
-        state, xn = _hc_combine_norm(
+        state, xn = hc_combine_norm(
             residual,
             block,
             injection,
@@ -148,7 +144,7 @@ def _hc_decode_mix(
         projected = _hc_gemv(xn, down)
     else:
         projected = rocm_unquantized_gemm_impl(xn, down)
-    lowrank = _hc_silu(projected[:, :rank], count)
+    lowrank = hc_silu(projected[:, :rank], count)
     workspace = None
     if tokens >= 256 and is_forward_context_available():
         workspace = get_forward_context().additional_kwargs.get("qwen4_hc_gate")
@@ -170,7 +166,7 @@ def _hc_decode_mix(
         gate = torch.mm(lowrank, up.T, out=workspace)
     else:
         gate = rocm_unquantized_gemm_impl(lowrank, up)
-    return state, _hc_gate_mix(xn, gate, count), projected[:, rank : rank + count]
+    return state, hc_gate_mix(xn, gate, count), projected[:, rank : rank + count]
 
 
 def _hc_decode_mix_fake(
@@ -216,8 +212,6 @@ def _hc_two_stage_combine_and_mix(
     hc_lowrank: int,
     max_tokens: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # The graph is compiled for a symbolic token count, so the choice between
-    # the skinny decode kernels and the Triton chain has to be made here.
     if 1 <= residual.shape[0] <= max_tokens:
         return rocm_aiter_ops.hc_two_stage_combine_and_mix(
             residual=residual,
@@ -231,45 +225,14 @@ def _hc_two_stage_combine_and_mix(
             eps=eps,
         )
 
-    out, xn = _hc_combine_norm(
+    out, xn = hc_combine_norm(
         residual, block_output, injection, norm_weight, eps, hc_count
     )
     down = rocm_unquantized_gemm_impl(xn, w_down_inject)
-    lowrank = _hc_silu(down[:, :hc_lowrank], hc_count)
+    lowrank = hc_silu(down[:, :hc_lowrank], hc_count)
     gate = rocm_unquantized_gemm_impl(lowrank, w_up)
-    block_input = _hc_gate_mix(xn, gate, hc_count)
+    block_input = hc_gate_mix(xn, gate, hc_count)
     return out, block_input, down[:, hc_lowrank : hc_lowrank + hc_count]
-
-
-def _hc_two_stage_combine_and_mix_fake(
-    residual: torch.Tensor,
-    block_output: torch.Tensor,
-    injection: torch.Tensor,
-    norm_weight: torch.Tensor,
-    w_down_inject: torch.Tensor,
-    w_down_inject_folded: torch.Tensor,
-    w_up: torch.Tensor,
-    eps: float,
-    hc_count: int,
-    hc_lowrank: int,
-    max_tokens: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Both paths return the injection as a column slice of the down output,
-    # and Inductor checks the real strides against these.
-    n, dim = residual.shape
-    down = residual.new_empty((n, w_down_inject.shape[0]))
-    return (
-        residual.new_empty(residual.shape),
-        residual.new_empty((n, dim // hc_count)),
-        down[:, hc_lowrank : hc_lowrank + hc_count],
-    )
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_hc_two_stage_combine_and_mix",
-    op_func=_hc_two_stage_combine_and_mix,
-    fake_impl=_hc_two_stage_combine_and_mix_fake,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -490,7 +453,7 @@ class GatedResidual(nn.Module):
             if i + 1 < parts:
                 comm.reduce_scatter(reduced[i + 1], packed[i + 1], stream=side)
             end = start + shard.shape[0]
-            state, xn = _hc_combine_norm(
+            state, xn = hc_combine_norm(
                 residual[start:end],
                 shard,
                 injection[start:end],
@@ -499,11 +462,11 @@ class GatedResidual(nn.Module):
                 self.hc_count,
             )
             projected = torch.mm(xn, down)
-            lowrank = _hc_silu(projected[:, : self.hc_lowrank], self.hc_count)
+            lowrank = hc_silu(projected[:, : self.hc_lowrank], self.hc_count)
             if parts == 4:
                 lowrank = lowrank.T.contiguous().T
             gate = torch.mm(lowrank, up)
-            mixed.append(_hc_gate_mix(xn, gate, self.hc_count))
+            mixed.append(hc_gate_mix(xn, gate, self.hc_count))
             # Join the next reduction before enqueueing this gather, so
             # computing tile i+1 can overlap the transfer of tile i.
             side.wait_stream(main)
@@ -545,7 +508,7 @@ class GatedResidual(nn.Module):
                 self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
             )
         ):
-            return torch.ops.vllm.qwen4_exp_hc_two_stage_combine_and_mix(
+            return _hc_two_stage_combine_and_mix(
                 hidden_states,
                 prev_block_output,
                 prev_injection,
