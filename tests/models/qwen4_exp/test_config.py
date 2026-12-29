@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from contextlib import nullcontext
 from importlib import import_module
 from types import SimpleNamespace
@@ -10,22 +11,25 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
-from vllm.config import CacheConfig, ModelConfig, ParallelConfig
+from vllm.config import CacheConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
+from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
     Qwen4ExpForConditionalGenerationConfig,
 )
 from vllm.models.qwen4_exp.amd.model_state import (
     Qwen4ExpModelState as AmdQwen4ExpModelState,
 )
+from vllm.models.qwen4_exp.common.hyperconnection import resolve_aux_hidden_state_source
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
     Qwen4ExpForConditionalGeneration,
 )
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from ...utils import spawn_new_process_for_each_test
@@ -217,6 +221,64 @@ def test_gguf_mtp_adapter_preserves_input_norm_gain(tmp_path) -> None:
         torch.testing.assert_close(restored[name] + 1, gain, rtol=0, atol=0)
 
 
+@pytest.fixture
+def qwen4_model_config(tmp_path) -> ModelConfig:
+    text_config = _text_config(ple_layer_ids=[]).to_dict()
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {**text_config, "model_type": "qwen4_moe_text"},
+        "vision_config": {"model_type": "qwen4_moe_vision"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    return ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+
+
+def test_qwen4_moe_checkpoint_config_loads(qwen4_model_config: ModelConfig) -> None:
+    """Resolve the nested text and vision configs to the Qwen4 MoE implementation."""
+    model_config = qwen4_model_config
+    assert model_config.hf_config.model_type == "qwen4_exp"
+    assert model_config.hf_text_config.num_hidden_layers == 2
+    assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
+    assert model_config.tokenizer_mode == "qwen4"
+    model_cls, arch = get_model_architecture(model_config)
+    assert arch == "Qwen4MoeForConditionalGeneration"
+    qwen4_exp = import_module("vllm.models.qwen4_exp")
+    assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
+
+
+@pytest.mark.parametrize("source", ["hc_mean", "hc_mix", None, "invalid"])
+def test_qwen4_training_extraction_source(
+    qwen4_model_config: ModelConfig, source: str | None
+) -> None:
+    """Training must collect the same representation that the draft will use."""
+    hf_config: dict = {"eagle_aux_hidden_state_layer_ids": [0, 1]}
+    if source is not None:
+        hf_config["aux_hidden_state"] = source
+    config = VllmConfig()
+    config.model_config = qwen4_model_config
+    spec = SpeculativeConfig(
+        method="extract_hidden_states",
+        num_speculative_tokens=1,
+        target_model_config=qwen4_model_config,
+        target_parallel_config=config.parallel_config,
+        draft_model_config={"hf_config": hf_config},
+    )
+    config.speculative_config = spec
+    verify = Qwen4ExpForConditionalGenerationConfig.verify_and_update_config
+    if current_platform.is_cuda_alike() or current_platform.is_out_of_tree():
+        verify(config)
+    else:
+        with pytest.raises(NotImplementedError, match="speculative decoding methods"):
+            verify(config)
+    if source in ("hc_mean", "hc_mix"):
+        assert resolve_aux_hidden_state_source(spec) == source
+    else:
+        with pytest.raises(ValueError, match="aux_hidden_state"):
+            resolve_aux_hidden_state_source(spec)
+
+
 def test_moe_sp_rejects_pipeline_parallel() -> None:
     """Automatic MoE SP must validate HC topology even without --enable-hc-sp."""
     config = SimpleNamespace(
@@ -299,7 +361,13 @@ def test_qwen4_exp_mtp_returns_sample_and_multi_streams(
 
     with (
         patch(f"{mtp_module}.sp_shard", side_effect=lambda x: x[:2]),
-        patch(f"{mtp_module}.sp_all_gather", side_effect=gather),
+        (
+            patch(
+                f"{mtp_module}.sp_gather_tokens", side_effect=lambda x, n: gather(x)[:n]
+            )
+            if backend == "amd"
+            else patch(f"{mtp_module}.sp_all_gather", side_effect=gather)
+        ),
         # The fused norm kernel is CUDA-only; it has dedicated kernel tests.
         (
             patch(

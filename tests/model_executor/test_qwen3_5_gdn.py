@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 from types import SimpleNamespace
 
 import pytest
@@ -79,12 +82,15 @@ def test_gfx906_mtp_gdn_uses_custom_update(monkeypatch):
 
 def test_gdn_mixed_batch_builds_prefill_only_metadata(default_vllm_config):
     default_vllm_config.cache_config.enable_prefix_caching = True
+    default_vllm_config.model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(linear_key_head_dim=1, linear_value_head_dim=1),
+        dtype=torch.float32,
+    )
     builder = GDNAttentionMetadataBuilder(
         kv_cache_spec=MambaSpec(
             block_size=16,
             shapes=((1, 1), (1, 1, 1)),
             dtypes=(torch.float32, torch.float32),
-            enable_prefix_caching=True,
         ),
         layer_names=["model.layers.0.linear_attn"],
         vllm_config=default_vllm_config,
@@ -92,10 +98,13 @@ def test_gdn_mixed_batch_builds_prefill_only_metadata(default_vllm_config):
     )
 
     query_start_loc = torch.tensor([0, 1, 2, 5], dtype=torch.int32)
+    seq_lens = torch.tensor([9, 10, 3], dtype=torch.int32)
     common = CommonAttentionMetadata(
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc.cpu(),
-        seq_lens=torch.tensor([9, 10, 3], dtype=torch.int32),
+        seq_lens=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens,
+        is_prefilling=torch.tensor([False, False, True]),
         block_table_tensor=torch.tensor([[3], [4], [5]], dtype=torch.int32),
         slot_mapping=torch.tensor([56, 73, 80, 81, 82], dtype=torch.int64),
         max_query_len=3,
@@ -180,6 +189,7 @@ def test_qwen3_next_moe_sequence_parallel_restores_full_tokens(monkeypatch):
     module = object.__new__(Qwen3NextSparseMoeBlock)
     torch.nn.Module.__init__(module)
     module.is_sequence_parallel = True
+    module.replicate_shared_expert = False
     module.shared_expert = None
     module.tp_size = 2
 
@@ -579,9 +589,11 @@ def _run_speculative_gate_selection(
         gdn_linear_attn, "fused_post_conv_prep", fake_post_conv_prep
     )
 
-    def rearrange(value):
+    def rearrange(value, *, contiguous=True):
         if value is None:
             return None, None, None
+        if contiguous:
+            value = value.contiguous()
         output = value.unsqueeze(0).unsqueeze(2)
         return output, output, output
 

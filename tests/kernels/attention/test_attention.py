@@ -123,6 +123,7 @@ def ref_single_query_cached_kv_attention(
 @pytest.mark.parametrize("kv_cache_dtype", KV_CACHE_DTYPE)
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("device", CUDA_DEVICES)
+@pytest.mark.parametrize("use_interleaved_v_cache", [False, True])
 def test_paged_attention(
     kv_cache_factory,
     num_seqs: int,
@@ -134,43 +135,34 @@ def test_paged_attention(
     kv_cache_dtype: str,
     seed: int,
     device: str,
+    use_interleaved_v_cache: bool,
 ) -> None:
-    if current_platform.is_navi() and (
-        kv_cache_dtype == "fp8" or head_size != 128 or block_size != 16 or use_alibi
+    from vllm.platforms.rocm import on_rdna
+
+    if on_rdna() and (
+        kv_cache_dtype == "fp8"
+        or head_size != 128
+        or block_size != 16
+        or use_alibi
+        or use_interleaved_v_cache
     ):
         pytest.skip()
 
-    if (
-        version == "rocm"
-        and current_platform.is_navi()
-        and (
-            kv_cache_dtype == "fp8" or head_size != 128 or block_size != 16 or use_alibi
-        )
+    from vllm.platforms.rocm import use_rocm_custom_paged_attention
+
+    if not use_rocm_custom_paged_attention(
+        dtype,
+        head_size,
+        block_size,
+        num_heads[0] // num_heads[1],
+        MAX_SEQ_LEN,
+        0,
+        kv_cache_dtype,
+        alibi_slopes=None,
     ):
-        pytest.skip()
+        pytest.skip("custom ROCm paged attention unavailable for this config")
 
-    if version == "rocm":
-        from vllm.platforms.rocm import use_rocm_custom_paged_attention
-
-        # The custom ll4mi kernels only exist for architectures with MFMA
-        # support (or the Navi variants); elsewhere the device build ships
-        # unreachable stubs, so launching them would abort the test process.
-        # Mirror the production gate instead of calling the op blindly.
-        if not use_rocm_custom_paged_attention(
-            dtype,
-            head_size,
-            block_size,
-            num_heads[0] // num_heads[1],
-            MAX_SEQ_LEN,
-            0,
-            kv_cache_dtype,
-            alibi_slopes=None,
-        ):
-            pytest.skip("custom ROCm paged attention unavailable for this config")
-
-    global PARTITION_SIZE
-
-    current_platform.seed_everything(seed)
+    set_random_seed(seed)
     torch.set_default_device(device)
     scale = float(1.0 / (head_size**0.5))
     num_query_heads, num_kv_heads = num_heads
@@ -232,6 +224,20 @@ def test_paged_attention(
             last_block_idx = block_tables_lst[seq_idx][seq_len // block_size]
             value_cache[last_block_idx, :, :, padding_start:] = padding_nan
 
+    standard_value_cache = value_cache
+    if use_interleaved_v_cache:
+        # Hand the kernel V in the interleaved layout (same 4D shape); the
+        # reference below gets the standard layout back.
+        x_v = 16 // value_cache.element_size()
+        value_cache = (
+            value_cache.view(
+                NUM_BLOCKS, num_kv_heads, head_size, block_size // x_v, x_v
+            )
+            .permute(0, 1, 3, 2, 4)
+            .contiguous()
+            .view(NUM_BLOCKS, num_kv_heads, head_size, block_size)
+        )
+
     # Call the paged attention kernel.
     output = torch.empty_like(query)
     num_partitions = (max_seq_len + PARTITION_SIZE_ROCM - 1) // PARTITION_SIZE_ROCM
@@ -265,6 +271,7 @@ def test_paged_attention(
         kv_cache_dtype,
         k_scale,
         v_scale,
+        use_interleaved_v_cache=use_interleaved_v_cache,
     )
 
     opcheck(
@@ -290,9 +297,12 @@ def test_paged_attention(
             v_scale,
             None,
             "f16",
+            use_interleaved_v_cache,
         ),
         cond=(head_size == 64 and block_size == BLOCK_SIZES[0]),
     )
+
+    value_cache = standard_value_cache
 
     # Run the reference implementation.
     if kv_cache_dtype == "fp8":
@@ -339,44 +349,80 @@ def test_paged_attention(
     torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol)
 
 
-def ref_multi_query_kv_attention(
-    cu_seq_lens: list[int],
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    scale: float,
-    alibi_bias: list[torch.Tensor] | None,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    num_seqs = len(cu_seq_lens) - 1
-    ref_outputs: list[torch.Tensor] = []
-    if alibi_bias:
-        assert len(alibi_bias) == num_seqs
-    for i in range(num_seqs):
-        start_idx = cu_seq_lens[i]
-        end_idx = cu_seq_lens[i + 1]
-        seq_len = end_idx - start_idx
+@pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="ROCm-only paged attention kernel"
+)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_paged_attention_fp8_out(kv_cache_factory, dtype: torch.dtype) -> None:
+    from vllm.platforms.rocm import on_gfx11, on_gfx90a
 
-        # Create attention mask. ALiBi already includes a tril causal mask.
-        if alibi_bias:
-            attn_mask = alibi_bias[i]
-        else:
-            attn_mask = torch.triu(
-                torch.ones(seq_len, seq_len, dtype=dtype), diagonal=1
-            )
-            attn_mask = attn_mask * torch.finfo(dtype).min
-            attn_mask = attn_mask.to(dtype=dtype)
+    if on_gfx90a() or on_gfx11():
+        pytest.skip("fp8 output is not supported on gfx90a and gfx11")
 
-        ref_output = ref_masked_attention(
-            query[start_idx:end_idx],
-            key[start_idx:end_idx],
-            value[start_idx:end_idx],
+    set_random_seed(0)
+    torch.set_default_device("cuda")
+    num_seqs, num_heads, num_kv_heads, head_size, block_size = 7, 32, 8, 128, 16
+    scale = float(1.0 / (head_size**0.5))
+    query = torch.empty(num_seqs, num_heads, head_size, dtype=dtype)
+    query.uniform_(-scale, scale)
+
+    seq_lens_lst = [random.randint(1, MAX_SEQ_LEN) for _ in range(num_seqs)]
+    max_seq_len = max(seq_lens_lst)
+    seq_lens = torch.tensor(seq_lens_lst, dtype=torch.int)
+    max_num_blocks_per_seq = (max_seq_len + block_size - 1) // block_size
+    block_tables = torch.randint(
+        0, NUM_BLOCKS, (num_seqs, max_num_blocks_per_seq), dtype=torch.int
+    )
+
+    key_caches, value_caches = kv_cache_factory(
+        NUM_BLOCKS, block_size, 1, num_kv_heads, head_size, "auto", dtype, 0, "cuda"
+    )
+    k_scale = v_scale = torch.tensor(1.0, dtype=torch.float32)
+
+    num_partitions = (max_seq_len + PARTITION_SIZE_ROCM - 1) // PARTITION_SIZE_ROCM
+    tmp_output = torch.empty(
+        num_seqs, num_heads, num_partitions, head_size, dtype=dtype
+    )
+    exp_sums = torch.empty(num_seqs, num_heads, num_partitions, dtype=torch.float32)
+    max_logits = torch.empty_like(exp_sums)
+
+    def run(output: torch.Tensor, fp8_out_scale: torch.Tensor | None) -> None:
+        ops.paged_attention_rocm(
+            output,
+            exp_sums,
+            max_logits,
+            tmp_output,
+            query,
+            key_caches[0],
+            value_caches[0],
+            num_kv_heads,
             scale,
-            attn_mask=attn_mask,
+            block_tables,
+            seq_lens,
+            None,
+            block_size,
+            max_seq_len,
+            None,
+            "auto",
+            k_scale,
+            v_scale,
+            fp8_out_scale,
         )
-        ref_outputs.append(ref_output)
 
-    return torch.cat(ref_outputs, dim=0)
+    output = torch.empty_like(query)
+    run(output, None)
+
+    out_scale = output.abs().max().item() / 64
+    fp8_output = torch.empty_like(query, dtype=current_platform.fp8_dtype())
+    run(fp8_output, torch.tensor(out_scale, dtype=torch.float32))
+
+    # fp8 keeps 3 mantissa bits, and its subnormals are 2**-9 apart.
+    torch.testing.assert_close(
+        fp8_output.cpu().float() * out_scale,
+        output.cpu().float(),
+        rtol=0.07,
+        atol=out_scale * 2**-9,
+    )
 
 
 @pytest.mark.parametrize("attention_cls", [Attention, MMEncoderAttention])
