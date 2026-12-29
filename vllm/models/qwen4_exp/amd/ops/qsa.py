@@ -260,11 +260,27 @@ def _qsa_mqa_paged_rows_kernel(
     )
     if tl.program_id(1) == 0:
         tl.store(visible_blocks_ptr + row, visible)
+    limit = tl.minimum(visible, num_columns)
+    # Only narrow the tile loop for bounded sequence lengths. Physical
+    # page offsets below still need 64 bits even for short requests.
+    if sequence_lengths_ptr.dtype.element_ty == tl.int32 and COMPRESS_RATIO > 1:
+        limit = limit.to(tl.int32)
+    if tl.program_id(1) * BLOCK_N >= limit:
+        return
+    # Reuse each head across the visible tiles assigned to this program.
+    queries = ()  # type: tuple[tl.tensor, ...]
+    for head in tl.static_range(0, NUM_HEADS):
+        query = tl.load(
+            q_ptr + row * stride_q_row + head * stride_q_head + dims * stride_q_dim,
+            mask=dims < HEAD_DIM,
+            other=0.0,
+        ).to(tl.float32)
+        queries += (query,)
     # Graph capture reserves columns for the maximum context. Stripe
     # visible tiles over a bounded grid instead of launching empty work.
     for first in range(
         tl.program_id(1) * BLOCK_N,
-        tl.minimum(visible, num_columns),
+        limit,
         tl.num_programs(1) * BLOCK_N,
     ):
         columns = first + tl.arange(0, BLOCK_N)
@@ -290,20 +306,16 @@ def _qsa_mqa_paged_rows_kernel(
         safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
         score = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
+        keys = tl.load(
+            k_cache_ptr
+            + safe_physical_page[:, None] * stride_cache_block
+            + page_offset[:, None] * stride_cache_token
+            + dims[None, :] * stride_cache_dim,
+            mask=valid[:, None] & (dims[None, :] < HEAD_DIM),
+            other=0.0,
+        ).to(tl.float32)
         for head in tl.static_range(0, NUM_HEADS):
-            query = tl.load(
-                q_ptr + row * stride_q_row + head * stride_q_head + dims * stride_q_dim,
-                mask=dims < HEAD_DIM,
-                other=0.0,
-            ).to(tl.float32)
-            keys = tl.load(
-                k_cache_ptr
-                + safe_physical_page[:, None] * stride_cache_block
-                + page_offset[:, None] * stride_cache_token
-                + dims[None, :] * stride_cache_dim,
-                mask=valid[:, None] & (dims[None, :] < HEAD_DIM),
-                other=0.0,
-            ).to(tl.float32)
+            query = queries[head]
             dot = tl.sum(keys * query[None, :], axis=1)
             score += tl.maximum(dot, 0.0)
 
@@ -1461,7 +1473,11 @@ def qsa_mqa_paged(
         )
         return logits, visible_blocks
     if gfx906 and not tiled_gfx906:
-        rows_profile = (q.shape[0], 32, 4)
+        # Amortize page lookups over wider tiles for the four-head FP16 indexer.
+        wide_rows = (
+            q.shape[1:] == (4, 128) and q.dtype == k_cache.dtype == torch.float16
+        )
+        rows_profile = (q.shape[0], 64 if wide_rows else 32, 4)
     if rows_profile is not None and q.shape[0] <= rows_profile[0]:
         # Rows from different requests share no keys, so a 16-row tl.dot tile is
         # mostly padding.
