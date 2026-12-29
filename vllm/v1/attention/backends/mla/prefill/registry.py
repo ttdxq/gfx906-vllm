@@ -55,6 +55,9 @@ class MLAPrefillBackendEnum(Enum, metaclass=_MLAPrefillBackendEnumMeta):
         "vllm.v1.attention.backends.mla.prefill.aiter_flash_attn."
         "AiterFlashAttnPrefillBackend"
     )
+    ROCM_TRITON = (
+        "vllm.v1.attention.backends.mla.prefill.rocm_triton.RocmTritonMLAPrefillBackend"
+    )
     ROCM_AITER_FLYDSL_FP8 = (
         "vllm.v1.attention.backends.mla.prefill.aiter_flydsl_fp8."
         "AiterFlyDSLFP8PrefillBackend"

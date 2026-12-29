@@ -1018,23 +1018,20 @@ class RocmPlatform(Platform):
         cls,
         mla_selector_config: "MLAPrefillSelectorConfig",
     ) -> "type[MLAPrefillBackend]":
-        """On ROCm, prefer the AITER FlashAttention backend, falling back to
-        FlashAttention.
-
-        Raises:
-            ValueError: If neither backend is valid for the configuration.
-
-        """
+        """Prefer AITER and FlashAttention, then native Triton on gfx906."""
         from vllm.v1.attention.backends.mla.prefill.registry import (
             MLAPrefillBackendEnum,
         )
 
         device_capability = cls.get_device_capability()
         all_invalid_reasons: dict[str, list[str]] = {}
-        for backend_enum in (
+        priorities = [
             MLAPrefillBackendEnum.ROCM_AITER_FA,
             MLAPrefillBackendEnum.FLASH_ATTN,
-        ):
+        ]
+        if on_gfx906() and mla_selector_config.dtype == torch.float16:
+            priorities.append(MLAPrefillBackendEnum.ROCM_TRITON)
+        for backend_enum in priorities:
             try:
                 backend_cls = backend_enum.get_class()
                 invalid_reasons = backend_cls.validate_configuration(
