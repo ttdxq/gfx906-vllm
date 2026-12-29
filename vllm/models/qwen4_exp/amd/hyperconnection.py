@@ -43,6 +43,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.platforms.rocm import on_gfx906
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 from ..common.hyperconnection import (
@@ -127,7 +128,17 @@ def _hc_decode_mix(
             count,
             pad_for_projection=down.shape[0] == 272,
         )
-    if gemv and 1 <= tokens <= 16:
+    # Only transpose both HC projections for large prefills. At smaller
+    # sizes retain the original down projection's FP16 reduction order.
+    wide_hc = (
+        (9 <= tokens <= 36 or 14336 <= tokens <= 16384)
+        and down.shape == (272, 8192)
+        and up.shape == (8192, 256)
+        and on_gfx906()
+    )
+    if wide_hc and tokens >= 14336:
+        projected = torch.mm(xn, down.T.contiguous())
+    elif gemv and 1 <= tokens <= 16:
         projected = _hc_gemv(xn, down)
     else:
         projected = rocm_unquantized_gemm_impl(xn, down)
@@ -142,7 +153,15 @@ def _hc_decode_mix(
         and workspace.device == up.device
         and workspace.dtype == up.dtype
     ):
-        gate = torch.mm(lowrank, up.T, out=workspace[:tokens])
+        workspace = workspace[:tokens]
+    else:
+        workspace = None
+    # On gfx906, the NN tiles also win for the small-rank up projection
+    # during batched verification, including the cost of the transpose.
+    if wide_hc:
+        gate = torch.mm(lowrank, up.T.contiguous(), out=workspace)
+    elif workspace is not None:
+        gate = torch.mm(lowrank, up.T, out=workspace)
     else:
         gate = rocm_unquantized_gemm_impl(lowrank, up)
     return state, _hc_gate_mix(xn, gate, count), projected[:, rank : rank + count]

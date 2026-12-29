@@ -727,6 +727,10 @@ def _gfx906_unquantized_gemm_impl(
         and (
             (n <= 8 and (k >= 2048 or (k >= 512 and m >= 1024)))
             or use_gfx906_prefill_gemv(n, m, k)
+            # Both expert gates underfill rocBLAS tiles during batched
+            # verification. Preserve the GEMM reduction for longer prompts.
+            or (m == 256 and k == 2048)
+            or (m == 1 and k == 2048 and envs.VLLM_QWEN4EXP_SHARED_EXPERT_GATE_GEMV)
         )
     ):
         return _small_m_gemv(x_view, weight).view(*x.shape[:-1], m)

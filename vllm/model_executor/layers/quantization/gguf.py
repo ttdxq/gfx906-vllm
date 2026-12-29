@@ -1074,13 +1074,15 @@ def _gguf_moe_prefill_token_tile(
     return 32
 
 
-def _pad_gfx906_prefill_input(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    # Dense GDN output projections have 8 KiB rows on both sides of the
-    # GEMM. Offset the activation pitch by a cache line for large prefills.
+def _gguf_dense_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # Offset the pitch of GDN output projections by a cache line. With
+    # 4 KiB rows on TP2 both operands benefit from the offset.
     if (
         x.ndim == 2
-        and 4096 <= x.shape[0] <= 8192
-        and weight.shape == (2048, 4096)
+        and (
+            (weight.shape == (2048, 4096) and 4096 <= x.shape[0] <= 8192)
+            or (weight.shape == (2048, 2048) and 4032 <= x.shape[0] <= 16384)
+        )
         and x.dtype == weight.dtype == torch.float16
         and x.is_cuda
         and x.is_contiguous()
@@ -1094,8 +1096,10 @@ def _pad_gfx906_prefill_input(x: torch.Tensor, weight: torch.Tensor) -> torch.Te
 
             pad = cache_aliasing_pad_elems(x.shape[1], x.element_size())
             padded = x.new_empty((x.shape[0], x.shape[1] + pad))
-            return padded[:, : x.shape[1]].copy_(x)
-    return x
+            x = padded[:, : x.shape[1]].copy_(x)
+            if weight.shape[1] == 2048:
+                weight = torch.nn.functional.pad(weight, (0, pad))[:, :2048]
+    return x @ weight.T
 
 
 def _iq_mmq_beats_dequant(
@@ -1219,7 +1223,7 @@ def _fused_mul_mat_gguf(
                 return torch.ops.vllm.qwen4_exp_gemv_gfx906(x, qweight)
         if ENABLE_GGUF_LINEAR_PROFILE:
             _gguf_linear_profile_hit("single_unquantized", x, [qweight], [qweight_type])
-        return _pad_gfx906_prefill_input(x, qweight) @ qweight.T
+        return _gguf_dense_mm(x, qweight)
     if ENABLE_GGUF_FORCE_DEQUANT_MATMUL:
         if ENABLE_GGUF_LINEAR_PROFILE:
             _gguf_linear_profile_hit(
