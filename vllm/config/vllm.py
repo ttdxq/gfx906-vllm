@@ -3050,11 +3050,10 @@ class VllmConfig:
                 from vllm.platforms.rocm import on_gfx906
 
                 if on_gfx906():
-                    # Preserve exact small batches through two 8-row tiles.
-                    # Rounding five MTP-2 requests up to six routes 18 rows
-                    # instead of 15 and adds a third projection tile.
+                    # Keep verification through eight requests unpadded.
+                    # Seven MTP-2 requests otherwise run 24 rows instead of 21.
                     query_len = max(target_query_lens)
-                    limit = min(8, max_num_seqs, min(16, shared_max) // query_len)
+                    limit = min(8, max_num_seqs, min(24, shared_max) // query_len)
                     exact = set(range(1, limit + 1))
                     # Twelve MTP-2 requests fit the shared recurrent pool.
                     # Padding to fourteen routes six unused verification rows.

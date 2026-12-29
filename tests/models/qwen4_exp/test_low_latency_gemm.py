@@ -504,7 +504,20 @@ def test_gguf_f16_gdn_out_proj_preserves_compiled_boundary(
 
 @pytest.mark.parametrize(
     "tokens,rows",
-    [(9, 32), (16, 512), (32, 1024), (48, 1024), (49, 1024), (64, 512), (65, 32)],
+    [
+        (9, 16),
+        (12, 16),
+        (24, 16),
+        (64, 16),
+        (65, 16),
+        (9, 32),
+        (16, 512),
+        (32, 1024),
+        (48, 1024),
+        (49, 1024),
+        (64, 512),
+        (65, 32),
+    ],
 )
 @torch.inference_mode()
 def test_short_prefill_q8_matches_mmq(tokens: int, rows: int):
@@ -523,7 +536,7 @@ def test_short_prefill_q8_matches_mmq(tokens: int, rows: int):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("tokens", [9, 16, 32, 36, 37, 64, 65])
+@pytest.mark.parametrize("tokens", [9, 12, 16, 18, 32, 36, 37, 64, 65])
 @torch.inference_mode()
 def test_short_prefill_projection_matches_fp32(tokens: int):
     from vllm.model_executor.layers import utils

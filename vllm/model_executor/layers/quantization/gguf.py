@@ -1062,8 +1062,9 @@ def _gguf_moe_prefill_token_tile(
     # Amortize unpacking across 64 routes when padding is a small fraction
     # of the batch. Both projections can reuse the same route alignment.
     if routed_tokens >= max(32768, 192 * experts) and (
-        (quant_type in (12, 13) and x.shape[1] == 2048 and rows == 1024)
+        (quant_type in (12, 13) and x.shape[1] == 2048 and rows in (512, 1024))
         or (quant_type in (13, 14) and x.shape[1] == 512 and rows in (1024, 2048))
+        or (quant_type in (13, 14) and x.shape[1] == 256 and rows == 2048)
     ):
         return 64
     # Q4/Q5 reuse packed blocks efficiently across 64 tokens. IQ/K loaders
@@ -1142,7 +1143,8 @@ def _use_gfx906_prefill_mmvq(x: torch.Tensor, weight: torch.Tensor) -> bool:
     cols = x.shape[1]
     return (
         8 < x.shape[0] <= _gguf_q8_gfx906_mmvq_max_batch(rows, cols)
-        and rows >= 32
+        # GDN alpha and beta each have 16 rows after tensor parallel sharding.
+        and (rows >= 32 or (rows == 16 and cols == 2048))
         and cols in (2048, 4096)
         and x.dtype == torch.float16
         and x.is_cuda

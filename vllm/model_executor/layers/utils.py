@@ -165,7 +165,9 @@ def _small_m_gemv_kernel(
 
 def _small_m_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     out = x.new_empty((x.shape[0], weight.shape[0]))
-    _small_m_gemv_kernel[(weight.shape[0], triton.cdiv(x.shape[0], 8))](
+    # Two or three complete tiles avoid masked reads for MTP verification.
+    tile = 6 if x.shape[0] in (12, 18) and weight.shape[1] >= 4096 else 8
+    _small_m_gemv_kernel[(weight.shape[0], triton.cdiv(x.shape[0], tile))](
         x,
         weight,
         out,
@@ -174,8 +176,8 @@ def _small_m_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         N=weight.shape[0],
         K=weight.shape[1],
         NUM_M=x.shape[0],
-        TILE_M=min(x.shape[0], 8),
-        MULTI_TILE=x.shape[0] > 8,
+        TILE_M=min(x.shape[0], tile),
+        MULTI_TILE=x.shape[0] > tile,
         BLOCK_K=triton.next_power_of_2(weight.shape[1]),
         num_warps=4,
         num_stages=1,

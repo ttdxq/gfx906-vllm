@@ -3183,8 +3183,9 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
         break;
       case 8:
 #ifdef USE_ROCM
-        if (X.scalar_type() == at::kHalf && batch >= 512 && batch <= 8192 &&
+        if (X.scalar_type() == at::kHalf && batch >= 512 && batch <= 16384 &&
             row >= 512 && row % 128 == 0 && col == padded && col > 0 &&
+            batch * row <= INT32_MAX &&
             std::string_view(
                 at::cuda::getCurrentDeviceProperties()->gcnArchName)
                 .starts_with("gfx906")) {
