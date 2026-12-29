@@ -4,10 +4,10 @@
 
 Each supported GGUF model family implements one adapter that owns its
 GGUF→HF tensor-name mapping (and any family-specific weight transforms).
-The generic fallback (``generic.py``) serves every architecture whose HF
+The generic fallback (`generic.py`) serves every architecture whose HF
 names are covered by gguf-py's tensor-name tables.  Adapters keep the
 model loader free of per-family branches; adding GGUF support for a new
-family means adding one module here and registering it in ``__init__.py``.
+family means adding one module here and registering it in `__init__.py`.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import gguf
+import regex as re
 import torch
 from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
 
@@ -25,7 +26,7 @@ from vllm.logger import init_logger
 from vllm.transformers_utils.gguf_utils import detect_gguf_multimodal
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
+    from transformers import PreTrainedConfig
 
     from vllm.config import ModelConfig
 
@@ -60,10 +61,11 @@ def build_name_map_via_gguf_py(
     *,
     gguf_model_type: str,
     name_map: dict[str, str] | None = None,
+    checkpoint_name: Callable[[str], str] | None = None,
     hf_name_preprocess: Callable[[str], str] | None = None,
     base_name_overrides: dict[str, str] | None = None,
     resolve_missing: Callable[[str, str, str], str | None] | None = None,
-    dummy_config_override: Callable[[PretrainedConfig, bool], PretrainedConfig]
+    dummy_config_override: Callable[[PreTrainedConfig, bool], PreTrainedConfig]
     | None = None,
 ) -> dict[str, str]:
     """Cross-validate HF parameter names against gguf-py's tensor tables.
@@ -108,6 +110,8 @@ def build_name_map_via_gguf_py(
     dummy_config = config
     if dummy_config_override is not None:
         dummy_config = dummy_config_override(config, is_multimodal)
+        if getattr(dummy_config, "vision_config", None) is None:
+            auto_cls = AutoModelForCausalLM
     with torch.device("meta"):
         dummy_model = auto_cls.from_config(
             dummy_config, trust_remote_code=model_config.trust_remote_code
@@ -167,8 +171,23 @@ def build_name_map_via_gguf_py(
     if name_map is None:
         name_map = {}
 
+    # RoutedExperts loads one GGUF stack through the expert-zero slot.
+    # Transformers exposes either fused parameters or individual experts.
+    stacked_experts = {
+        name.partition(".experts.0.")[0]
+        for name in name_map.values()
+        if ".experts.0." in name
+    }
     unmapped_params = []
     for hf_name in state_dict:
+        if checkpoint_name is not None:
+            hf_name = checkpoint_name(hf_name)
+        block, _, projection = hf_name.partition(".experts.")
+        if block in stacked_experts and re.fullmatch(
+            r"gate_up_proj|down_proj|\d+\.(?:(?:gate|up|down)_proj|w[123])\.weight",
+            projection,
+        ):
+            continue
         gguf_name_with_suffix = find_hf_name_in_tensor_map(hf_name)
         if gguf_name_with_suffix is not None:
             name_map[gguf_name_with_suffix] = hf_name
@@ -179,9 +198,7 @@ def build_name_map_via_gguf_py(
 
     if unmapped_params:
         raise RuntimeError(
-            f"Failed to map GGUF parameters "
-            f"({len(unmapped_params)}): "
-            f"{unmapped_params}"
+            f"Failed to map GGUF parameters ({len(unmapped_params)}): {unmapped_params}"
         )
     return name_map
 

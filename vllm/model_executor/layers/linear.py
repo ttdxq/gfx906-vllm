@@ -251,7 +251,8 @@ def apply_flattened(
         return fn(x.flatten()).view(*x.orig_shape[:-1], -1)
     if x.ndim <= 2 or not x.is_contiguous():
         return fn(x)
-    return fn(x.view(-1, x.shape[-1])).view(*x.shape[:-1], -1)
+    output = fn(x.view(-1, x.shape[-1]))
+    return output.view(*x.shape[:-1], output.shape[-1])
 
 
 class LinearBase(PluggableLayer):

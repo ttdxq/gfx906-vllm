@@ -2085,7 +2085,7 @@ def download_gguf(
 
 
 def enable_hf_transfer():
-    """automatically activates hf_transfer"""
+    """Automatically activates hf_transfer"""
     if "HF_HUB_ENABLE_HF_TRANSFER" not in os.environ:
         try:
             # enable hf hub transfer if available
@@ -2180,9 +2180,7 @@ def get_gguf_extra_tensor_names(
 def get_gguf_weight_type_map(
     gguf_file: str, gguf_to_hf_name_map: dict[str, str]
 ) -> dict[str, str]:
-    """
-    Return GGUF mapped weight's name and its quant type
-    """
+    """Return GGUF mapped weight's name and its quant type"""
     weight_type_map: dict[str, str] = {}
     for shard in get_gguf_shard_files(gguf_file):
         reader = read_gguf(shard)
@@ -2199,14 +2197,20 @@ def get_gguf_weight_type_map(
 def gguf_quant_weights_iterator(
     gguf_file: str, gguf_to_hf_name_map: dict[str, str]
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """
-    Iterate over the quant weights in the model gguf files and convert
+    """Iterate over the quant weights in the model gguf files and convert
     them to torch tensors.
     Be careful of the order of yielding weight types and weights data,
     we have to yield all weight types first before yielding any weights.
     Otherwise it would cause issue when loading weights with for packed
     layer with different quant types.
     """
+
+    def uses_gguf_parameter(name: str, encoding: str) -> bool:
+        # RoutedExperts owns a single stack per projection, even for dense
+        # GGUF tensors. Its loader needs the down encoding before TP slicing.
+        return encoding not in ("F32", "BF16", "F16") or (
+            ".experts.0." in name and name.endswith(".weight")
+        )
 
     shards = get_gguf_shard_files(gguf_file)
     # Reuse the loader's metadata cache for the type pass.
@@ -2217,7 +2221,7 @@ def gguf_quant_weights_iterator(
                 weight_type = tensor.tensor_type
                 name = gguf_to_hf_name_map[tensor.name]
 
-                if weight_type.name not in ("F32", "BF16", "F16"):
+                if uses_gguf_parameter(name, weight_type.name):
                     # Only the trailing ".weight" becomes ".qweight_type":
                     # parameter names like "input_mix_weight_down" embed the
                     # substring and must not be rewritten.
@@ -2238,7 +2242,7 @@ def gguf_quant_weights_iterator(
                 weight = tensor.data
                 weight_type = tensor.tensor_type
                 name = gguf_to_hf_name_map[tensor.name]
-                if weight_type.name not in ("F32", "BF16", "F16"):
+                if uses_gguf_parameter(name, weight_type.name):
                     name = (
                         name[: -len(".weight")] + ".qweight"
                         if name.endswith(".weight")
@@ -2254,7 +2258,7 @@ def gguf_quant_weights_iterator(
 
 
 def convert_pyslice_to_tensor(x: Any) -> torch.Tensor:
-    """convert PySafeSlice object from safetensors to torch.Tensor
+    """Convert PySafeSlice object from safetensors to torch.Tensor
 
     PySafeSlice object supports indexing, which is done before loading the
     actual tensor and can reduce the amount of memory being read into the

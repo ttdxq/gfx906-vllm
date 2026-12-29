@@ -3687,6 +3687,17 @@ class GGUFLinearMethod(LinearMethodBase):
                 out.add_(bias.to(dtype=out.dtype))
             return out
 
+        # GGUF quantizes dense rows. Even a 2D input can have gaps, e.g.
+        # the latent slice of an MLA cache row also containing RoPE keys.
+        if x.ndim == 2:
+            return self._apply_2d(layer, x.contiguous(), bias)
+        flat = x.reshape(-1, x.shape[-1]).contiguous()
+        out = self._apply_2d(layer, flat, bias)
+        return out.reshape(*x.shape[:-1], out.shape[-1])
+
+    def _apply_2d(
+        self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None
+    ) -> torch.Tensor:
         shard_id = getattr(layer.qweight, "shard_id", [])
 
         qkv_sizes = getattr(layer.qweight, "gguf_qkv_sizes", None)
@@ -3794,7 +3805,7 @@ def load_gguf_expert_weight(
     if shard_id not in ("w1", "w2", "w3") or weight.ndim != 3:
         raise ValueError(f"Invalid GGUF expert stack {shard_id}: {weight.shape}")
     if weight.shape[0] != config.num_experts or (
-        not down_type and (shard_id == "w2" or parallel.tp_size > 1)
+        down_type is None and (shard_id == "w2" or parallel.tp_size > 1)
     ):
         raise ValueError(
             f"Missing GGUF experts or down encoding for {layer.layer_name}"
@@ -3812,7 +3823,12 @@ def load_gguf_expert_weight(
         round_robin=parallel.use_ep
         and layer.expert_placement_strategy == "round_robin",
     )
-    if shard_id == "w2":
+    if shard_id == "w2" and down_type in UNQUANTIZED_TYPES:
+        # Dense tensors are indexed in elements, packed tensors in bytes.
+        if weight.size(2) != width:
+            raise ValueError(f"Invalid dense down width for {layer.layer_name}")
+        source = weight[plan.experts, :, plan.rows]
+    elif shard_id == "w2":
         block, stride = gguf.GGML_QUANT_SIZES[down_type]
         if weight.size(2) != width // block * stride:
             raise ValueError(f"Invalid packed down width for {layer.layer_name}")
@@ -3825,7 +3841,8 @@ def load_gguf_expert_weight(
         shape = list(source.shape)
         if shard_id != "w2":
             shape[1] *= 2
-        param.materialize(shape, dtype=source.dtype)
+        dtype = layer.params_dtype if source.is_floating_point() else source.dtype
+        param.materialize(shape, dtype=dtype)
         param.tensor_shape = (
             plan.local_experts,
             plan.local_width * (1 if shard_id == "w2" else 2),
@@ -3940,7 +3957,7 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         )
         set_weight_attrs(
             w2_qweight_type,
-            {"is_gguf_weight_type": True, "weight_type": 0, "ignore_warning": True},
+            {"is_gguf_weight_type": True, "weight_type": None, "ignore_warning": True},
         )
 
         set_weight_attrs(w2_qweight_type, extra_weight_attrs)

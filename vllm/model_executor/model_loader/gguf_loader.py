@@ -99,7 +99,9 @@ def _gguf_placement_bytes(
         if host_ple and param.endswith(".ngram_embedding.weight"):
             ple += tensor.n_bytes
         elif len(tensor.shape) == 3 and "experts" in param.split("."):
-            down = tensors.get(param.rsplit(".", 2)[0] + ".down_proj.weight")
+            block, projection, _ = param.rsplit(".", 2)
+            down_proj = "w2" if projection in ("w1", "w2", "w3") else "down_proj"
+            down = tensors.get(f"{block}.{down_proj}.weight")
             size = cdiv(tensor.n_bytes, tp * dp)
             if down is not None:
                 width, _, count = map(int, down.shape)
@@ -113,7 +115,7 @@ def _gguf_placement_bytes(
                     // (count * width)
                 )
             packed_experts += size
-            if param.endswith((".gate_proj.weight", ".up_proj.weight")):
+            if projection in ("gate_proj", "up_proj", "w1", "w3"):
                 size *= 2
             largest_expert_param = max(largest_expert_param, size)
         elif ".shared_expert." in param:
@@ -622,6 +624,7 @@ class GGUFModelLoader(BaseModelLoader):
             or "language_model.lm_head.weight" in extra_tensor_names
         ):
             model_config.hf_config.update({"tie_word_embeddings": True})
+            model_config.hf_text_config.tie_word_embeddings = True
 
         weight_type_map = self._get_gguf_weight_type(
             model_config, local_model_path, gguf_weights_map

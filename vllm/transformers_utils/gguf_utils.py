@@ -17,10 +17,10 @@ from gguf.constants import Keys, VisionProjectorType
 from transformers import (
     Gemma3Config,
     Gemma4VisionConfig,
-    PretrainedConfig,
-    PreTrainedTokenizerFast,
+    PreTrainedConfig,
     Qwen4ExpVisionConfig,
     SiglipVisionConfig,
+    TokenizersBackend,
 )
 
 try:  # transformers >= 5.20 moved the GGUF converters to a package
@@ -35,6 +35,7 @@ from transformers.modeling_gguf_pytorch_utils import (
 from vllm.logger import init_logger
 
 from .repo_utils import list_filtered_repo_files
+from .utils import check_gguf_file
 
 logger = init_logger(__name__)
 
@@ -87,7 +88,7 @@ def read_gguf(path: str | Path, mode: Literal["r", "r+", "c"] = "r") -> gguf.GGU
 def _gguf_special_token_kwargs(
     tokens: list[str], tokenizer_dict: dict, additional_kwargs: dict
 ) -> dict:
-    """Special-token kwargs for PreTrainedTokenizerFast from the GGUF ids.
+    """Special-token kwargs for TokenizersBackend from the GGUF ids.
 
     transformers >= 5.20 returns no additional kwargs from the GGUF
     converter, so the bos/eos/pad/unk strings are taken from the ids the
@@ -113,7 +114,7 @@ def get_gguf_shard_files(path: str | Path) -> list[str]:
     """Return every file of a GGUF split, ordered by shard number.
 
     Plain (non-split) GGUF files yield themselves.  Split files follow the
-    ``<name>-NNNNN-of-NNNNN.gguf`` convention; tensor data is striped
+    `<name>-NNNNN-of-NNNNN.gguf` convention; tensor data is striped
     across shards while only the first shard carries the full KV metadata.
     """
     model_path = Path(path)
@@ -251,7 +252,7 @@ def extract_vision_config_from_gguf(mmproj_path: str) -> "SiglipVisionConfig | N
             )
             return None
         # Extract scalar value from GGUF field and convert to target type
-        config_params[param_name] = dtype(field.parts[-1])
+        config_params[param_name] = dtype(field.parts[-1].item())
 
     # Apply model-specific parameters based on projector type
     if projector_type == VisionProjectorType.GEMMA3:
@@ -289,7 +290,7 @@ def extract_vision_config_from_gguf(mmproj_path: str) -> "SiglipVisionConfig | N
 def extract_gemma4_vision_config_from_gguf(
     mmproj_path: str,
 ) -> "Gemma4VisionConfig | None":
-    """Extract the Gemma4 vision tower config from a ``gemma4v`` projector."""
+    """Extract the Gemma4 vision tower config from a `gemma4v` projector."""
     reader = read_gguf(str(mmproj_path))
     projector_type = _read_gguf_scalar(reader, "clip.vision.projector_type")
     if projector_type != "gemma4v":
@@ -1052,9 +1053,9 @@ def gemma4_mtp_gguf_config_dict(model: str) -> dict | None:
 def _strip_gemma4_template_bos(chat_template: str | None) -> str | None:
     """Drop the template's own leading BOS emission for Gemma4 GGUF models.
 
-    Gemma needs a single ``<bos>`` at the start of every sequence. GGUF chat
-    templates emit it themselves (``{{- bos_token -}}``), so a tokenizer that
-    also prepends BOS would produce ``[2, 2, ...]``. We instead remove the
+    Gemma needs a single `<bos>` at the start of every sequence. GGUF chat
+    templates emit it themselves (`{{- bos_token -}}`), so a tokenizer that
+    also prepends BOS would produce `[2, 2, ...]`. We instead remove the
     template's emission and let the tokenizer's post-processor add exactly
     one BOS for both chat and raw-completion prompts.
     """
@@ -1136,7 +1137,7 @@ def gemma4_gguf_tokenizer_path(model: str) -> str | None:
     tokenizer_object, additional_kwargs = convert_gguf_tokenizer(
         "gemma4_text", tokenizer_dict
     )
-    fast_tokenizer = PreTrainedTokenizerFast(
+    fast_tokenizer = TokenizersBackend(
         tokenizer_object=tokenizer_object,
         **additional_kwargs,
         **tokenizer_config,
@@ -1219,10 +1220,9 @@ def _materialize_gguf_tokenizer(
     except Exception:
         return None
 
-    if (
-        _read_gguf_scalar(reader, "general.architecture") not in archs
-        or not _gguf_vocab_size(reader)
-    ):
+    if _read_gguf_scalar(
+        reader, "general.architecture"
+    ) not in archs or not _gguf_vocab_size(reader):
         return None
 
     stat = model_path.stat()
@@ -1263,7 +1263,7 @@ def _materialize_gguf_tokenizer(
     additional_kwargs = _gguf_special_token_kwargs(
         tokenizer_dict["tokens"], tokenizer_dict, additional_kwargs
     )
-    fast_tokenizer = PreTrainedTokenizerFast(
+    fast_tokenizer = TokenizersBackend(
         tokenizer_object=tokenizer_object,
         **additional_kwargs,
         **tokenizer_config,
@@ -1305,8 +1305,16 @@ def gguf_multimodal_processor_repo(model: str) -> str | None:
     except Exception:
         return None
 
-    if _read_gguf_scalar(reader, "general.architecture") == "qwen4exp":
+    arch = _read_gguf_scalar(reader, "general.architecture")
+    if arch == "qwen4exp":
         return qwen4exp_gguf_tokenizer_path(model)
+    if arch == "gemma3":
+        directory = Path(model).parent
+        if any(
+            (directory / name).is_file()
+            for name in ("processor_config.json", "preprocessor_config.json")
+        ):
+            return str(directory)
 
     repo_url = _read_gguf_scalar(reader, "general.base_model.0.repo_url")
     if not isinstance(repo_url, str):
@@ -1319,10 +1327,37 @@ def gguf_multimodal_processor_repo(model: str) -> str | None:
     return repo_id or None
 
 
+def _patch_gguf_embeddings(model: str, config: PreTrainedConfig) -> None:
+    """Read the vocabulary and output head from the complete backbone."""
+    if not check_gguf_file(model):
+        return
+    shards = get_gguf_shard_files(model)
+    tensors = {
+        tensor.name: tensor
+        for shard in shards
+        for tensor in read_gguf(shard).tensors
+        if tensor.name in ("token_embd.weight", "output.weight")
+    }
+    embedding = tensors.get("token_embd.weight")
+    if embedding is None:
+        # A standalone draft can share its target's embedding and head.
+        return
+    vocab_size = _gguf_vocab_size(read_gguf(shards[0])) or int(embedding.shape[1])
+    tied = "output.weight" not in tensors
+    text_config = config.get_text_config()
+    text_config.vocab_size = vocab_size
+    text_config.tie_word_embeddings = tied
+    if config is not text_config:
+        if hasattr(config, "vocab_size"):
+            config.vocab_size = vocab_size
+        config.tie_word_embeddings = tied
+
+
+@reuse_gguf_metadata()
 def maybe_patch_hf_config_from_gguf(
     model: str,
-    hf_config: PretrainedConfig,
-) -> PretrainedConfig:
+    hf_config: PreTrainedConfig,
+) -> PreTrainedConfig:
     """Patch HF config for GGUF models.
 
     Applies GGUF-specific patches to HuggingFace config:
@@ -1341,6 +1376,7 @@ def maybe_patch_hf_config_from_gguf(
         Updated HuggingFace config
 
     """
+    _patch_gguf_embeddings(model, hf_config)
     # Patch multimodal config if mmproj.gguf exists
     mmproj_path = detect_gguf_multimodal(model)
     if mmproj_path is not None:
@@ -1366,12 +1402,13 @@ def maybe_patch_hf_config_from_gguf(
         text_config = hf_config.get_text_config()
         is_gemma3 = hf_config.model_type in ("gemma3", "gemma3_text")
         if vision_config is not None and is_gemma3:
-            new_hf_config = Gemma3Config.from_text_vision_configs(
-                text_config=text_config,
-                vision_config=vision_config,
-                architectures=["Gemma3ForConditionalGeneration"],
-            )
-            hf_config = new_hf_config
+            if hf_config.model_type == "gemma3_text":
+                hf_config = Gemma3Config(
+                    text_config=text_config, vision_config=vision_config
+                )
+            else:
+                hf_config.vision_config = vision_config
+            hf_config.architectures = ["Gemma3ForConditionalGeneration"]
 
         is_qwen35 = hf_config.model_type in (
             "qwen3_5",

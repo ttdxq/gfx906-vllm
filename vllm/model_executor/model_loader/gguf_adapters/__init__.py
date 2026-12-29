@@ -18,8 +18,9 @@ from .base import (
     build_name_map_via_gguf_py,
     get_mmproj_file,
 )
-from .generic import GenericGGUFWeightsAdapter
+from .gemma3 import Gemma3GGUFAdapter
 from .gemma4 import Gemma4GGUFAdapter, Gemma4MtpGGUFAdapter
+from .generic import GenericGGUFWeightsAdapter
 from .qwen3_5 import Qwen35GGUFAdapter, Qwen35MtpGGUFAdapter
 from .qwen4_exp import Qwen4ExpGGUFAdapter, Qwen4ExpMTPGGUFAdapter
 
@@ -31,6 +32,7 @@ _ADAPTER_REGISTRY: list[type[BaseGGUFWeightsAdapter]] = [
     Qwen4ExpMTPGGUFAdapter,
     Qwen35GGUFAdapter,
     Qwen4ExpGGUFAdapter,
+    Gemma3GGUFAdapter,
     Gemma4MtpGGUFAdapter,
     Gemma4GGUFAdapter,
 ]
@@ -56,6 +58,7 @@ __all__ = [
     "BaseGGUFWeightsAdapter",
     "GGUFWeight",
     "GenericGGUFWeightsAdapter",
+    "Gemma3GGUFAdapter",
     "Gemma4GGUFAdapter",
     "Gemma4MtpGGUFAdapter",
     "Qwen35GGUFAdapter",

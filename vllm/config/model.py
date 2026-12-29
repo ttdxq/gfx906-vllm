@@ -890,12 +890,21 @@ class ModelConfig:
             self.config_format,
             hf_overrides_kw=hf_overrides_kw,
             hf_overrides_fn=hf_overrides_fn,
+            gguf_checkpoint=self.model.endswith(".gguf") or is_remote_gguf(self.model),
             token=self.hf_token,
         )
         hf_config = maybe_patch_hf_config_from_gguf(
             self.model,
             hf_config,
         )
+
+        if (
+            hf_config.model_type == "gemma3"
+            and check_gguf_file(self.model)
+            and (language_model_only or detect_gguf_multimodal(self.model) is None)
+        ):
+            hf_config = hf_config.get_text_config()
+            hf_config.architectures = ["Gemma3ForCausalLM"]
 
         is_gemma4_gguf = (
             check_gguf_file(self.model)
@@ -1060,7 +1069,7 @@ class ModelConfig:
                     if getattr(self.pooler_config, k) is not None
                 }
 
-            base_config = get_pooling_config(self.model, self.revision)
+            base_config = get_pooling_config(*self._sentence_transformer_source())
             if base_config is not None:
                 # Only set values that are not overridden by the user
                 for k, v in base_config.items():
@@ -1579,8 +1588,19 @@ class ModelConfig:
             )
             self.tokenizer = object_storage_tokenizer.dir
 
+    def _sentence_transformer_source(self) -> tuple[str, str | None]:
+        # A GGUF filename or URL cannot be queried as a Hub repository.
+        if self.model.endswith(".gguf") and self.hf_config_path:
+            return self.hf_config_path, self._hf_config_revision
+        if is_remote_gguf(self.model):
+            repo, _ = split_remote_gguf(self.model)
+            return repo, self.revision
+        return self.model, self.revision
+
     def _get_encoder_config(self) -> dict[str, Any] | None:
-        return get_sentence_transformer_tokenizer_config(self.model, self.revision)
+        return get_sentence_transformer_tokenizer_config(
+            *self._sentence_transformer_source()
+        )
 
     def maybe_untie_word_embeddings(self) -> None:
         """Stop trusting `tie_word_embeddings` when the checkpoint disagrees.
@@ -1617,7 +1637,7 @@ class ModelConfig:
         registry = self.registry
 
         # Some Sentence Transformers models use *ForCausalLM archs
-        if get_pooling_config(self.model, self.revision):
+        if get_pooling_config(*self._sentence_transformer_source()):
             return "pooling"
 
         for arch in architectures:
@@ -2988,9 +3008,9 @@ def _check_valid_dtype(model_type: str, dtype: torch.dtype):
     # NOTE(gfx906): ignore numerical instability
     if model_type in _FLOAT16_NOT_SUPPORTED_MODELS and dtype == torch.float16:
         logger.warning(
-            f"Although using float16 in model type {model_type!r} "
-            f"may introduce potential numerical instability issues."
-            " gfx906 only supports float16, so we continue to use."
+            "Using float16 for %r may cause numerical instability. "
+            "Continuing with float16 because gfx906 requires it.",
+            model_type,
         )
     return True
 

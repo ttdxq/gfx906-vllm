@@ -1160,6 +1160,7 @@ def get_config(
     config_format: str | ConfigFormat = "auto",
     hf_overrides_kw: dict[str, Any] | None = None,
     hf_overrides_fn: Callable[[PreTrainedConfig], PreTrainedConfig] | None = None,
+    gguf_checkpoint: bool = False,
     **kwargs,
 ) -> PreTrainedConfig:
     # Separate model folder from file path for GGUF models
@@ -1243,6 +1244,14 @@ def get_config(
         ),
         f"Error parsing config for {model}",
     )
+
+    # A GGUF may use a separate HF config. Keep explicit routing settings.
+    if (
+        (_is_gguf or gguf_checkpoint)
+        and config.model_type == "qwen3_moe"
+        and "norm_topk_prob" not in config_dict
+    ):
+        config.norm_topk_prob = True
 
     # Special architecture mapping check for GGUF models
     if _is_gguf:
