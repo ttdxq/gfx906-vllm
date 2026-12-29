@@ -806,17 +806,17 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         else:
             safe_token = tl.maximum(logical_token, 0)
             logical_page = safe_token // PAGE_SIZE
-            page_offset = safe_token % PAGE_SIZE
+            # HiSparse decode flattens the entire KV pool into one page.
+            # Widen before multiplying by the K/V row strides.
+            page_offset = (safe_token % PAGE_SIZE).to(tl.int64)
             valid = (
                 (request >= 0)
                 & (request < num_requests)
                 & (logical_token >= 0)
                 & (logical_page < PAGE_TABLE_WIDTH)
             )
-            if IS_INT8 or IS_INT4:
-                page_offset = page_offset.to(tl.int64)
-                if query_positions_ptr is not None:
-                    valid &= logical_token < visible
+            if (IS_INT8 or IS_INT4) and query_positions_ptr is not None:
+                valid &= logical_token < visible
             physical_page = tl.load(
                 block_table_ptr
                 + safe_request * stride_table_req

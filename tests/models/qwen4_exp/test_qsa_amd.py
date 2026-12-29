@@ -1823,6 +1823,32 @@ def test_qsa_prefill_peak_fits_one_score_slice(
 
 
 @requires_qsa_kernels
+def test_qsa_flat_fp16_cache_large_row_offset():
+    # Keep the wrapped address inside the allocation as a distinct sentinel.
+    width = 512
+    boundary = 2**31 // width
+    if torch.accelerator.get_memory_info()[0] < 9 * 1024**3:
+        pytest.skip("Large flat KV offset requires 9 GiB free")
+    storage = torch.empty((2 * boundary + 1, width), device="cuda", dtype=torch.half)
+    storage[0].fill_(-1)
+    cache = storage[boundary:].view(1, boundary + 1, 1, width)
+    cache[0, -2:].zero_()
+    cache[0, -2, :, 256:] = 1
+    cache[0, -1, :, 256:] = 2
+    key, value = cache.split(256, dim=-1)
+    query = torch.zeros((2, 8, 256), device="cuda", dtype=torch.half)
+    ids = torch.full((2, 2051), -1, device="cuda", dtype=torch.int32)
+    ids[0, 0] = boundary - 1
+    ids[1, 0] = boundary
+    table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    reqs = torch.zeros(2, device="cuda", dtype=torch.int32)
+    actual = qsa_ops.qsa_sparse_paged_attention(query, key, value, ids, table, reqs)
+    expected = torch.ones_like(query)
+    expected[1].fill_(2)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@requires_qsa_kernels
 @pytest.mark.parametrize("cdna_version", [3, 4])
 @pytest.mark.parametrize("use_fp8", [False, True])
 @pytest.mark.parametrize(
