@@ -86,6 +86,27 @@ def _long_qsa_shares(group: list[Request], budget: int, block: int) -> dict[str,
     return shares
 
 
+def qsa_admission_budget(scheduler: "Scheduler", request: Request, budget: int) -> int:
+    """Leave one full checkpoint for peers arriving during the first forward."""
+    block = scheduler.cache_config.block_size
+    aligned = budget // block * block
+    if (
+        scheduler.need_mamba_block_aligned_split
+        and scheduler.scheduler_config.auto_prefill_chunk_size
+        and scheduler.scheduler_config.enable_chunked_prefill
+        and not scheduler.scheduler_config.long_prefill_token_threshold
+        and scheduler.max_num_active_reqs > 1
+        and budget == scheduler.max_num_scheduled_tokens
+        and budget >= 2 * max(1728, block)
+        and budget < request.num_prompt_tokens < aligned + block
+        and request.max_tokens > 1
+        and not request.has_encoder_inputs
+        and hisparse_prefill_budget(scheduler, None, 0) is not None
+    ):
+        return aligned - block
+    return budget
+
+
 def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
     """Share compact histories and avoid repeated long-window scans."""
     budget = scheduler.max_num_scheduled_tokens
@@ -118,6 +139,23 @@ def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
     # The first request can be a full chunk ahead when peers arrive. Aim
     # for equal remaining work, preserving FCFS progress if admission fails.
     remaining = [r.num_tokens - r.num_computed_tokens for r in group]
+    # Only hold completed checkpoints while an admitted peer can advance.
+    # A waiting peer can still fail admission, even with enough host pages.
+    if (
+        scheduler.need_mamba_block_aligned_split
+        and min(remaining) < block
+        and any(
+            r.status == RequestStatus.RUNNING and left > block
+            for r, left in zip(group, remaining)
+        )
+        and all(r.num_computed_tokens % block == 0 for r in group)
+    ):
+        return {
+            r.request_id: min(budget, max(0, (left - 1) // block) * block)
+            if r.status == RequestStatus.RUNNING
+            else budget
+            for r, left in zip(group, remaining)
+        }
     target = max(0, (sum(remaining) - budget) // len(group))
     if (
         scheduler.need_mamba_block_aligned_split
@@ -163,8 +201,15 @@ def qsa_refill_budget(scheduler: "Scheduler", last_step: int) -> int:
         # Amortize mixed forward overhead over two aligned blocks, then
         # allow a longer stretch of uninterrupted graph replays.
         interval, quota = 64, 2 * short
-        # Only accelerate a lone text tail. With fewer decoders, halving
-        # the interval costs more than eight uninterrupted decode turns.
+        if scheduler.need_mamba_block_aligned_split and not pending.has_encoder_inputs:
+            quota = 2 * scheduler.cache_config.block_size
+            if short > scheduler.cache_config.block_size:
+                # The LCM can span multiple attention blocks. Keep the
+                # shorter forward from multiplying decode-only intervals.
+                interval = 16
+            elif decoders >= 5:
+                interval = 32
+        # A lone short text tail can also join four active decoders early.
         remaining = pending.num_tokens - pending.num_computed_tokens
         if (
             decoders >= 4
@@ -172,7 +217,7 @@ def qsa_refill_budget(scheduler: "Scheduler", last_step: int) -> int:
             and not pending.has_encoder_inputs
             and scheduler.get_request_counts() == (decoders + 1, 0)
         ):
-            interval = 32
+            interval = min(interval, 32)
     else:
         interval, quota = 32, scheduler.cache_config.block_size
     if (

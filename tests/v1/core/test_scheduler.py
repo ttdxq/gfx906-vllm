@@ -2277,6 +2277,68 @@ def test_qsa_prefill_distributes_spare_mamba_blocks(qsa_mamba_scheduler, count):
     assert [req.num_computed_tokens for req in group] == [4032] * 4
 
 
+@pytest.mark.parametrize(
+    "lcm,decoders,interval", [(1152, 3, 6), (576, 3, 22), (576, 5, 7)]
+)
+def test_qsa_refill_uses_attention_blocks(qsa_mamba_scheduler, lcm, decoders, interval):
+    from vllm.v1.core.sched.prefill_utils import qsa_refill_budget
+
+    scheduler = qsa_mamba_scheduler
+    for req in create_requests(num_requests=decoders, num_tokens=32, block_size=576):
+        scheduler.add_request(req)
+    _model_output(scheduler, scheduler.schedule(), [[1]] * decoders)
+    (refill,) = create_requests(
+        num_requests=1, num_tokens=4127, block_size=576, req_ids=["refill"]
+    )
+    scheduler.add_request(refill)
+    scheduler.block_size = lcm
+    scheduler.current_step = interval
+    assert qsa_refill_budget(scheduler, 1) == 0
+    scheduler.current_step += 1
+    assert qsa_refill_budget(scheduler, 1) == 1152
+
+
+@pytest.mark.parametrize("slots,max_tokens", [(1, 512), (4, 1)])
+def test_qsa_prefill_skips_reserve_without_joint_decode(
+    qsa_mamba_scheduler, slots, max_tokens
+):
+    scheduler = qsa_mamba_scheduler
+    scheduler.max_num_active_reqs = slots
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler._qsa_windows = True
+    (req,) = create_requests(
+        num_requests=1, num_tokens=8303, max_tokens=max_tokens, block_size=576
+    )
+    scheduler.add_request(req)
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 8064}
+
+
+@pytest.mark.parametrize("peers", [0, 1, 3])
+def test_qsa_prefill_late_peers_join_checkpoint_tail(qsa_mamba_scheduler, peers):
+    scheduler = qsa_mamba_scheduler
+    scheduler.scheduler_config.auto_prefill_chunk_size = True
+    scheduler.kv_cache_config.hisparse_host_num_blocks = 8192
+    scheduler._qsa_windows = True
+    group = create_requests(
+        num_requests=peers + 1, num_tokens=8303, max_tokens=512, block_size=576
+    )
+    scheduler.add_request(group[0])
+    _model_output(scheduler, scheduler.schedule(), [[]])
+    for req in group[1:]:
+        scheduler.add_request(req)
+
+    for _ in range(len(group) + 2):
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens
+        assert 0 < sum(scheduled.values()) <= 8192
+        if any(not scheduler.requests[r].is_prefill_chunk for r in scheduled):
+            assert scheduled == {req.request_id: 239 for req in group}
+            return
+        _model_output(scheduler, output, [[] for _ in scheduled])
+    pytest.fail("Aligned requests did not reach a joint final step")
+
+
 def test_qsa_prefill_joins_unequal_mamba_tails(qsa_mamba_scheduler):
     from vllm.v1.core.sched.prefill_utils import qsa_prefill_shares
 

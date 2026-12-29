@@ -59,6 +59,7 @@ from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import (
     can_limit_prefill,
     hisparse_prefill_budget,
+    qsa_admission_budget,
     qsa_prefill_shares,
     qsa_refill_budget,
 )
@@ -1501,6 +1502,14 @@ class Scheduler(SchedulerInterface):
                         input_budget - draft_slots,
                         self._request_prefill_budget(request),
                     )
+                    if (
+                        self._qsa_windows
+                        and not self.running
+                        and num_computed_tokens == 0
+                    ):
+                        request_token_budget = qsa_admission_budget(
+                            self, request, request_token_budget
+                        )
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(
