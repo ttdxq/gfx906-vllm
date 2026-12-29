@@ -1485,6 +1485,33 @@ class _KernelSpy:
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize("rows", [3, 24])
+def test_qsa_row_scores_cross_grid_strides(rows):
+    set_random_seed(0)
+    # Different visible lengths in the same captured grid, including
+    # a partially filled last tile and a query without visible keys.
+    page_size = 144
+    pages = 257
+    q = torch.randn((rows, 4, 128), device="cuda", dtype=torch.float16)
+    cache = torch.randn((pages, page_size, 1, 128), device="cuda", dtype=q.dtype)
+    table = torch.randint(pages, (3, pages), device="cuda", dtype=torch.int32)
+    reqs = torch.arange(rows, device="cuda", dtype=torch.int32) % 3
+    lengths = torch.tensor(
+        [1, 4127, 4 * pages * page_size - 9], device="cuda", dtype=torch.int32
+    )
+    positions = lengths[reqs.long()].long() - 1
+    actual, visible = qsa_ops.qsa_mqa_paged(
+        q, cache, table, reqs, positions, lengths, 4, single_row_decode=True
+    )
+    expected_counts = lengths[reqs.long()] // 4
+    torch.testing.assert_close(visible, expected_counts, rtol=0, atol=0)
+    expected = _qsa_mqa_paged_reference(q, cache, table, reqs, expected_counts)
+    columns = torch.arange(actual.shape[1], device=q.device)
+    actual.masked_fill_(columns >= visible[:, None], -torch.inf)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+
+
+@requires_qsa_kernels
 @pytest.mark.parametrize("rows_profile", [3, 4], ids=["cdna3_rows", "cdna4_rows"])
 @pytest.mark.parametrize("dtype", ["bf16", "fp16", "fp8"])
 @pytest.mark.parametrize("case", ["mixed", "decode1", "decode_max", "decode_over"])

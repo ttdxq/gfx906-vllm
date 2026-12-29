@@ -245,7 +245,6 @@ def _qsa_mqa_paged_rows_kernel(
     COMPRESS_RATIO: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
-    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     dims = tl.arange(0, BLOCK_D)
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
@@ -261,53 +260,59 @@ def _qsa_mqa_paged_rows_kernel(
     )
     if tl.program_id(1) == 0:
         tl.store(visible_blocks_ptr + row, visible)
-    if tl.program_id(1) * BLOCK_N >= visible:
-        return
-    logical_page = columns // PAGE_SIZE
-    page_offset = columns % PAGE_SIZE
-    valid = (
-        (columns < num_columns)
-        & (columns < visible)
-        & (request >= 0)
-        & (request < num_requests)
-        & (logical_page < PAGE_TABLE_WIDTH)
-    )
-    safe_logical_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
-    physical_page = tl.load(
-        page_table_ptr
-        + safe_request * stride_table_req
-        + safe_logical_page * stride_table_page,
-        mask=valid,
-        other=-1,
-    )
-    valid &= (physical_page >= 0) & (physical_page < num_pages)
-    # physical_page * block stride can overflow int32 for large caches.
-    safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
-    score = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    # Graph capture reserves columns for the maximum context. Stripe
+    # visible tiles over a bounded grid instead of launching empty work.
+    for first in range(
+        tl.program_id(1) * BLOCK_N,
+        tl.minimum(visible, num_columns),
+        tl.num_programs(1) * BLOCK_N,
+    ):
+        columns = first + tl.arange(0, BLOCK_N)
+        logical_page = columns // PAGE_SIZE
+        page_offset = columns % PAGE_SIZE
+        valid = (
+            (columns < num_columns)
+            & (columns < visible)
+            & (request >= 0)
+            & (request < num_requests)
+            & (logical_page < PAGE_TABLE_WIDTH)
+        )
+        safe_logical_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
+        physical_page = tl.load(
+            page_table_ptr
+            + safe_request * stride_table_req
+            + safe_logical_page * stride_table_page,
+            mask=valid,
+            other=-1,
+        )
+        valid &= (physical_page >= 0) & (physical_page < num_pages)
+        # physical_page * block stride can overflow int32 for large caches.
+        safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
+        score = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
-    for head in tl.static_range(0, NUM_HEADS):
-        query = tl.load(
-            q_ptr + row * stride_q_row + head * stride_q_head + dims * stride_q_dim,
-            mask=dims < HEAD_DIM,
-            other=0.0,
-        ).to(tl.float32)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_physical_page[:, None] * stride_cache_block
-            + page_offset[:, None] * stride_cache_token
-            + dims[None, :] * stride_cache_dim,
-            mask=valid[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
-        ).to(tl.float32)
-        dot = tl.sum(keys * query[None, :], axis=1)
-        score += tl.maximum(dot, 0.0)
+        for head in tl.static_range(0, NUM_HEADS):
+            query = tl.load(
+                q_ptr + row * stride_q_row + head * stride_q_head + dims * stride_q_dim,
+                mask=dims < HEAD_DIM,
+                other=0.0,
+            ).to(tl.float32)
+            keys = tl.load(
+                k_cache_ptr
+                + safe_physical_page[:, None] * stride_cache_block
+                + page_offset[:, None] * stride_cache_token
+                + dims[None, :] * stride_cache_dim,
+                mask=valid[:, None] & (dims[None, :] < HEAD_DIM),
+                other=0.0,
+            ).to(tl.float32)
+            dot = tl.sum(keys * query[None, :], axis=1)
+            score += tl.maximum(dot, 0.0)
 
-    score /= score_divisor
-    tl.store(
-        logits_ptr + row * stride_logits_row + columns,
-        tl.where(valid, score, -float("inf")),
-        mask=columns < num_columns,
-    )
+        score /= score_divisor
+        tl.store(
+            logits_ptr + row * stride_logits_row + columns,
+            tl.where(valid, score, -float("inf")),
+            mask=columns < num_columns,
+        )
 
 
 @triton.jit
@@ -1461,9 +1466,14 @@ def qsa_mqa_paged(
         # Rows from different requests share no keys, so a 16-row tl.dot tile is
         # mostly padding.
         _, block_n, rows_warps = rows_profile
+        column_tiles = triton.cdiv(columns, block_n)
+        if gfx906:
+            # Bound empty work for short requests in a long-context graph.
+            # Leave enough independent tiles to fill the CUs at small M.
+            column_tiles = min(column_tiles, max(64, triton.cdiv(768, q.shape[0])))
         launch_qsa(
             _qsa_mqa_paged_rows_kernel,
-            (q.shape[0], triton.cdiv(columns, block_n)),
+            (q.shape[0], column_tiles),
             q,
             k_cache,
             page_table,
