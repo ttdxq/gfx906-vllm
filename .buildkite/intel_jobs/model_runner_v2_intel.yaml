@@ -3,6 +3,7 @@ depends_on:
   - image-build-xpu
 steps:
 - label: Model Runner V2 Core Tests (Intel)
+  key: model-runner-v2-core-tests-intel
   timeout_in_minutes: 45
   device: intel_gpu
   agent_tags:
@@ -32,6 +33,7 @@ steps:
       pytest -v -s v1/e2e/general/test_min_tokens.py'
 
 - label: Model Runner V2 Examples (Intel)
+  key: model-runner-v2-examples-intel
   timeout_in_minutes: 45
   device: intel_gpu
   agent_tags:
