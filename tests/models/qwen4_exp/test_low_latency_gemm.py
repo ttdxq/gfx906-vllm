@@ -239,7 +239,7 @@ def test_hc_prefill_reuses_mtp_buffer_only_during_target(default_vllm_config, to
 
     from vllm.forward_context import get_forward_context, set_forward_context
     from vllm.models.qwen4_exp.amd.hyperconnection import _hc_decode_mix
-    from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM, Qwen4ExpModel
 
     torch.manual_seed(71)
 
@@ -262,6 +262,8 @@ def test_hc_prefill_reuses_mtp_buffer_only_during_target(default_vllm_config, to
     workspace = torch.full_like(residual, torch.nan)
 
     class Backbone:
+        mono_forward = Qwen4ExpModel.mono_forward
+        mono = None
         _mtp_hidden_buffer = workspace
 
         def __call__(self, *inputs):
