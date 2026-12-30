@@ -1206,7 +1206,14 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         )
 
         self._apply_chat_template_async = make_async(
-            safe_apply_chat_template, executor=self._executor
+            self._apply_chat_template, executor=self._executor
+        )
+
+    def _apply_chat_template(
+        self, conversation: list[ConversationMessage], **kwargs: Any
+    ) -> str | list[int]:
+        return safe_apply_chat_template(
+            self.model_config, self.get_tokenizer(), conversation, **kwargs
         )
 
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
@@ -1315,9 +1322,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         if prompt_embeds_tensors:
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False
-            rendered = safe_apply_chat_template(
-                model_config,
-                tokenizer,
+            rendered = self._apply_chat_template(
                 conversation,
                 **visibility_check_kwargs,
             )
@@ -1334,9 +1339,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 logger.warning_once(_TOKENIZE_OVERRIDE_WARNING)
             chat_template_kwargs["tokenize"] = True
 
-        prompt_raw = safe_apply_chat_template(
-            model_config,
-            tokenizer,
+        prompt_raw = self._apply_chat_template(
             conversation,
             **chat_template_kwargs,
         )
@@ -1427,8 +1430,6 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             visibility_check_kwargs["tokenize"] = False
             rendered = await self._render_with_timeout(
                 self._apply_chat_template_async(
-                    model_config,
-                    tokenizer,
                     conversation,
                     **visibility_check_kwargs,
                 )
@@ -1448,8 +1449,6 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
 
         prompt_raw = await self._render_with_timeout(
             self._apply_chat_template_async(
-                model_config,
-                tokenizer,
                 conversation,
                 **chat_template_kwargs,
             )

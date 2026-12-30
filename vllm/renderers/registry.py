@@ -36,6 +36,7 @@ _VLLM_RENDERERS = {
     "minicpmo5_5": ("minicpmo5_5", "MiniCPMO5_5Renderer"),
     "mistral": ("mistral", "MistralRenderer"),
     "qwen4": ("qwen4", "Qwen4Renderer"),
+    "qwen4_gguf": ("qwen4", "Qwen4GGUFRenderer"),
     "terratorch": ("terratorch", "TerratorchRenderer"),
     "unlimited_ocr2": ("unlimited_ocr2", "UnlimitedOCR2Renderer"),
 }
@@ -94,8 +95,12 @@ def renderer_from_config(config: "VllmConfig", **kwargs):
     tokenizer = cached_tokenizer_from_config(model_config, **kwargs)
     renderer_mode, *_ = tokenizer_args_from_config(model_config, **kwargs)
 
-    if renderer_mode == "hf" and getattr(
-        model_config.hf_text_config, "unlimited_ocr2", False
-    ):
-        renderer_mode = "unlimited_ocr2"
+    if renderer_mode == "hf":
+        if getattr(model_config.hf_text_config, "unlimited_ocr2", False):
+            renderer_mode = "unlimited_ocr2"
+        elif (
+            getattr(model_config.hf_text_config, "model_type", None) == "qwen4_exp_text"
+            and model_config.quantization == "gguf"
+        ):
+            renderer_mode = "qwen4_gguf"
     return RENDERER_REGISTRY.load_renderer(renderer_mode, config, tokenizer)

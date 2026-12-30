@@ -587,6 +587,45 @@ def test_rust_frontend_uses_pulled_object_storage_model(
 
 
 @pytest.mark.parametrize(
+    ("extra_args", "expected_mode"),
+    [
+        ([], "qwen4"),
+        (["--tokenizer-mode", "hf"], "hf"),
+        (["--chat-template", "{{ messages }}"], None),
+    ],
+)
+def test_rust_frontend_qwen4_gguf(tmp_path, extra_args, expected_mode):
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["--model", "qwen4.gguf", "--hf-overrides", '{"other": 1}', *extra_args]
+    )
+    vision = dict(
+        image_token_id=101,
+        video_token_id=102,
+        vision_start_token_id=103,
+        vision_end_token_id=104,
+    )
+    model_config = SimpleNamespace(
+        model_weights=None,
+        quantization="gguf",
+        hf_config=SimpleNamespace(gguf_tokenizer_pre="qwen4", **vision),
+        hf_config_path=str(tmp_path),
+        served_model_name="qwen4.gguf",
+        supports_multimodal_inputs=True,
+    )
+    result = rust_frontend_args(args, model_config)
+    assert result["model_tag"] == str(tmp_path)
+    assert result["served_model_name"] == ["qwen4.gguf"]
+    assert result.get("tokenizer_mode") == expected_mode
+    assert result["hf_overrides"] == {**vision, "other": 1}
+
+    model_config.hf_config.gguf_tokenizer_pre = "qwen35"
+    assert rust_frontend_args(args, model_config)["model_tag"] == "qwen4.gguf"
+
+
+@pytest.mark.parametrize(
     ("runner_type", "architecture", "logprobs_mode", "knowline_config", "expected"),
     [
         ("generate", "Qwen3ForCausalLM", "raw_logprobs", None, "NextTokenStrategy"),

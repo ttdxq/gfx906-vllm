@@ -779,6 +779,9 @@ def qwen4exp_gguf_config_dict(model: str) -> dict | None:
     config_dict: dict[str, Any] = {
         "architectures": ["Qwen4ExpForCausalLM"],
         "model_type": "qwen4_exp",
+        # Qwen3.8 Flash and Qwen4 share an architecture but use different
+        # chat protocols. Preserve the discriminator for both frontends.
+        "gguf_tokenizer_pre": _read_gguf_scalar(reader, "tokenizer.ggml.pre"),
         "text_config": text_config,
     }
     image_token = _read_gguf_scalar(reader, f"{prefix}.ple.image_token_id")
@@ -1281,8 +1284,8 @@ def qwen35_gguf_tokenizer_path(model: str) -> str | None:
 def qwen4exp_gguf_tokenizer_path(model: str) -> str | None:
     """Materialize a HF tokenizer directory from qwen4exp GGUF metadata.
 
-    qwen4exp ships the same gpt2 BPE vocabulary family as qwen3.5
-    (tokenizer.ggml.pre = qwen35), so the converter is shared.
+    Both qwen35 and qwen4 pre-tokenizers use the same GPT-2 BPE
+    vocabulary family, so the converter is shared.
     """
     return _materialize_gguf_tokenizer(model, ("qwen4exp",), "qwen4exp")
 

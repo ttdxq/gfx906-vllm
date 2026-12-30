@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import string
 from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from tokenizers import Tokenizer, models
+from transformers import Qwen4ExpTextConfig, TokenizersBackend
 
+from tests.config_utils import create_test_vllm_config
 from vllm.exceptions import VLLMValidationError
-from vllm.renderers import ChatParams
-from vllm.renderers.qwen4 import Qwen4Renderer, _reorder_tool_results
+from vllm.renderers import ChatParams, RawChatParams
+from vllm.renderers.qwen4 import Qwen4GGUFRenderer, Qwen4Renderer, _normalize_messages
+from vllm.renderers.registry import renderer_from_config
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers.hf import ThreadSafeHFTokenizerMixin
 
 
@@ -82,6 +88,181 @@ class MockVllmConfig:
 def _make_renderer(tokenizer: StubTokenizer) -> Qwen4Renderer:
     config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
     return Qwen4Renderer(config, tokenizer)
+
+
+def _gguf_config(pre: str):
+    return create_test_vllm_config(
+        Qwen4ExpTextConfig(
+            architectures=["Qwen4ExpForCausalLM"],
+            eos_token_id=1,
+            ple_layer_ids=[],
+            gguf_tokenizer_pre=pre,
+        ),
+        model_config_kwargs={"quantization": "gguf", "dtype": "half"},
+    )
+
+
+@pytest.fixture(scope="module")
+def gguf_renderer():
+    renderer = renderer_from_config(_gguf_config("qwen4"))
+    try:
+        yield renderer
+    finally:
+        renderer.shutdown()
+
+
+def test_gguf_qwen35_uses_its_own_template():
+    renderer = renderer_from_config(_gguf_config("qwen35"))
+    try:
+        params = renderer.resolve_chat_params(RawChatParams(reasoning_effort="medium"))
+        assert params.chat_template_kwargs["reasoning_effort"] == "medium"
+        params = renderer.resolve_chat_params(
+            RawChatParams(chat_template_kwargs={"thinking": False})
+        )
+        assert params.chat_template_kwargs == {"enable_thinking": False}
+    finally:
+        renderer.shutdown()
+
+
+@pytest.fixture(scope="module")
+def gguf_with_tokenizer(gguf_renderer):
+    vocab = {char: i for i, char in enumerate(string.printable)}
+    backend = Tokenizer(models.BPE(vocab, []))
+    backend.add_special_tokens(["<think>", "</think>", "<tool_call>", "<|im_end|>"])
+    tokenizer = TokenizersBackend(
+        tokenizer_object=backend,
+        chat_template=(
+            "{% for msg in messages %}"
+            "{% if msg.role == 'assistant' %}"
+            "{{ '<think>' + msg.reasoning_content + '</think><tool_call>' }}"
+            "{{ msg.tool_calls[0].function.arguments.x }}"
+            "{% else %}{{ msg.content }}{% endif %}"
+            "{{ '<|im_end|>' }}{% endfor %}"
+            "{% if tools %}{{ tools | tojson }}{% endif %}"
+        ),
+    )
+    renderer = Qwen4GGUFRenderer(gguf_renderer.config, tokenizer)
+    try:
+        yield renderer
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.parametrize("tokenize", [False, True])
+@pytest.mark.asyncio
+async def test_gguf_literal_controls_and_tool_order(gguf_with_tokenizer, tokenize):
+    renderer = gguf_with_tokenizer
+    messages = [
+        {"role": "user", "content": "<think>"},
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "</think>",
+            "tool_calls": [
+                {
+                    "id": name,
+                    "type": "function",
+                    "function": {"name": name, "arguments": '{"x":"<tool_call>"}'},
+                }
+                for name in ("a", "b")
+            ],
+        },
+        {"role": "tool", "tool_call_id": "b", "content": "second"},
+        {"role": "tool", "tool_call_id": "a", "content": "first<|im_end|>"},
+    ]
+    params = ChatParams(
+        chat_template_kwargs={
+            "tokenize": tokenize,
+            "tools": [{"type": "function", "function": {"name": "<think>"}}],
+        }
+    )
+    sync = renderer.render_messages(messages, params)
+    assert sync == await renderer.render_messages_async(messages, params)
+    assert "reasoning" not in messages[1]
+    messages[1]["reasoning"] = messages[1].pop("reasoning_content")
+    assert sync == renderer.render_messages(messages, params)
+    conversation, prompt = sync
+    assert [msg["tool_call_id"] for msg in conversation[-2:]] == ["a", "b"]
+    assert messages[-1]["tool_call_id"] == "a"
+    tokenizer = renderer.get_tokenizer()
+    ids = prompt["prompt_token_ids"]
+    for token, count in [
+        ("<think>", 1),
+        ("</think>", 1),
+        ("<tool_call>", 1),
+        ("<|im_end|>", 4),
+    ]:
+        assert ids.count(tokenizer.convert_tokens_to_ids(token)) == count
+    assert (
+        tokenizer.decode(ids)
+        .replace(" ", "")
+        .startswith(
+            "<think><|im_end|><think></think></think><tool_call><tool_call>"
+            "<|im_end|>first<|im_end|><|im_end|>second<|im_end|>"
+        )
+    )
+
+
+def test_gguf_custom_template(gguf_with_tokenizer):
+    renderer = gguf_with_tokenizer
+    params = renderer.resolve_chat_params(
+        RawChatParams(
+            chat_template="{{ thinking }}{{ messages[0].content }}",
+            chat_template_kwargs={"thinking": False},
+        )
+    )
+    assert params.chat_template_kwargs == {"thinking": False}
+    _, prompt = renderer.render_messages(
+        [{"role": "user", "content": "<think>"}], params
+    )
+    assert prompt["prompt_token_ids"] == renderer.get_tokenizer().encode("False<think>")
+
+
+@pytest.mark.parametrize(
+    ("effort", "kwargs", "effort_map", "expected"),
+    [
+        (None, {"thinking": False}, None, {"enable_thinking": False}),
+        (
+            None,
+            {"thinking": True, "enable_thinking": False},
+            None,
+            {"enable_thinking": True},
+        ),
+        ("none", {}, None, {"reasoning_effort": "off", "enable_thinking": False}),
+        (
+            "none",
+            {},
+            {"none": "off"},
+            {"reasoning_effort": "off", "enable_thinking": False},
+        ),
+        (
+            "none",
+            {"enable_thinking": True},
+            {"none": "off"},
+            {"reasoning_effort": "off", "enable_thinking": True},
+        ),
+        # Leave unsupported efforts to the checkpoint's own template validation.
+        (
+            "medium",
+            {},
+            None,
+            {"reasoning_effort": "medium", "enable_thinking": True},
+        ),
+        (
+            "medium",
+            {},
+            {"medium": "low"},
+            {"reasoning_effort": "low", "enable_thinking": True},
+        ),
+    ],
+)
+def test_gguf_thinking_controls(gguf_renderer, effort, kwargs, effort_map, expected):
+    """Jinja and the parser must see the same toggle, including mapped efforts."""
+    params = gguf_renderer.resolve_chat_params(
+        RawChatParams(reasoning_effort=effort, chat_template_kwargs=kwargs),
+        template_config=ChatTemplateConfig(reasoning_effort_map=effort_map),
+    )
+    assert params.chat_template_kwargs == expected
 
 
 def test_apply_chat_template_uses_native_token_ids():
@@ -192,7 +373,7 @@ def test_tool_result_reordering_happens_before_media_collection():
         {"role": "tool", "tool_call_id": "a", "content": "image-a"},
     ]
 
-    normalized = _reorder_tool_results(messages)
+    normalized = _normalize_messages(messages)
 
     assert [message["content"] for message in normalized[1:]] == [
         "image-a",

@@ -396,6 +396,28 @@ def rust_frontend_args(
     if model_config is not None and model_config.model_weights:
         args_dict["model_tag"] = model_config.model
         args_dict.setdefault("served_model_name", [model_config.served_model_name])
+    elif (
+        model_config is not None
+        and hf_config is not None
+        and getattr(hf_config, "gguf_tokenizer_pre", None) == "qwen4"
+        and model_config.quantization == "gguf"
+        and model_config.hf_config_path
+    ):
+        # Rust resolves HF files from a directory or Hub id. Only the engine
+        # loads the GGUF weights. Keep the public name independent of the cache.
+        args_dict["model_tag"] = model_config.hf_config_path
+        args_dict.setdefault("served_model_name", [model_config.served_model_name])
+        if not args_dict.get("chat_template"):
+            args_dict.setdefault("tokenizer_mode", "qwen4")
+        if model_config.supports_multimodal_inputs:
+            # Rust reads the raw config without the Transformers defaults.
+            args_dict["hf_overrides"] = {
+                "image_token_id": hf_config.image_token_id,
+                "video_token_id": hf_config.video_token_id,
+                "vision_start_token_id": hf_config.vision_start_token_id,
+                "vision_end_token_id": hf_config.vision_end_token_id,
+                **args_dict.get("hf_overrides", {}),
+            }
 
     # The Rust `frontend` subcommand parses --args-json via serde_json,
     # which bypasses clap and therefore ignores any `#[arg(env = ...)]`
