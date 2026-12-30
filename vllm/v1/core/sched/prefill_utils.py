@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler
 
 
-def hisparse_prefill_budget(
+def long_prefill_budget(
     scheduler: "Scheduler", mixed_budget: int | None, last_step: int
 ) -> int | None:
     """Return the long-prompt quota, or None to use ordinary batching.
@@ -21,9 +21,10 @@ def hisparse_prefill_budget(
     Give decoders a bounded turn between chunks even under backlog.
     Pure prefill batches can share the full budget across QSA windows.
     """
+    gpu_qsa = scheduler._qsa_windows and scheduler.connector is None
     if (
-        scheduler.kv_cache_config.hisparse_host_num_blocks is None
-        or not scheduler.has_mamba_layers
+        not scheduler.has_mamba_layers
+        or (not gpu_qsa and scheduler.kv_cache_config.hisparse_host_num_blocks is None)
         or scheduler.use_pp
         or scheduler.scheduler_config.prefill_schedule_interval != 1
     ):
@@ -86,6 +87,27 @@ def _long_qsa_shares(group: list[Request], budget: int, block: int) -> dict[str,
     return shares
 
 
+def qsa_admission_budget(scheduler: "Scheduler", request: Request, budget: int) -> int:
+    """Leave one full checkpoint for peers arriving during the first forward."""
+    block = scheduler.cache_config.block_size
+    aligned = budget // block * block
+    if (
+        scheduler.need_mamba_block_aligned_split
+        and scheduler.scheduler_config.auto_prefill_chunk_size
+        and scheduler.scheduler_config.enable_chunked_prefill
+        and not scheduler.scheduler_config.long_prefill_token_threshold
+        and scheduler.max_num_active_reqs > 1
+        and budget == scheduler.max_num_scheduled_tokens
+        and budget >= 2 * max(1728, block)
+        and budget < request.num_prompt_tokens < aligned + block
+        and request.max_tokens > 1
+        and not request.has_encoder_inputs
+        and long_prefill_budget(scheduler, None, 0) is not None
+    ):
+        return aligned - block
+    return budget
+
+
 def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
     """Share compact histories and avoid repeated long-window scans."""
     budget = scheduler.max_num_scheduled_tokens
@@ -97,6 +119,12 @@ def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
     group: list[Request] = []
     host_pages = scheduler.kv_cache_config.hisparse_host_num_blocks
     pages = 2  # Reserve the host null block and a copy-on-write tail.
+    free_blocks = None
+    if host_pages is None and scheduler.waiting:
+        manager = scheduler.kv_cache_manager
+        free_blocks = (
+            manager.block_pool.get_num_free_blocks() - manager.watermark_blocks
+        )
     for request in islice(chain(scheduler.running, scheduler.waiting), slots):
         if request.num_prompt_tokens <= budget or request.has_encoder_inputs:
             break
@@ -105,11 +133,16 @@ def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
             and abs(group[0].num_prompt_tokens - request.num_prompt_tokens) > budget
         ):
             break
-        # Do not throttle a running prompt for a peer that cannot fit
-        # alongside it even in the host pool.
-        pages += cdiv(request.num_prompt_tokens, block)
-        if host_pages is not None and pages > host_pages:
-            break
+        # Reserve room for all unfinished prompts before sharing a step
+        # with a new peer. GPU groups can have different page sizes.
+        if host_pages is not None:
+            pages += cdiv(request.num_prompt_tokens, block)
+            if pages > host_pages:
+                break
+        elif free_blocks is not None:
+            free_blocks -= scheduler._request_remaining_blocks(request)
+            if free_blocks < 0 and request.status != RequestStatus.RUNNING:
+                break
         group.append(request)
     if len(group) < 2:
         return {}
@@ -118,10 +151,79 @@ def qsa_prefill_shares(scheduler: "Scheduler") -> dict[str, int]:
     # The first request can be a full chunk ahead when peers arrive. Aim
     # for equal remaining work, preserving FCFS progress if admission fails.
     remaining = [r.num_tokens - r.num_computed_tokens for r in group]
+    # Only hold completed checkpoints while an admitted peer can advance.
+    # A waiting peer can still fail admission, even with enough host pages.
+    if (
+        scheduler.need_mamba_block_aligned_split
+        and min(remaining) < block
+        and any(
+            r.status == RequestStatus.RUNNING and left > block
+            for r, left in zip(group, remaining)
+        )
+        and all(r.num_computed_tokens % block == 0 for r in group)
+    ):
+        return {
+            r.request_id: min(budget, max(0, (left - 1) // block) * block)
+            if r.status == RequestStatus.RUNNING
+            else budget
+            for r, left in zip(group, remaining)
+        }
     target = max(0, (sum(remaining) - budget) // len(group))
+    if (
+        scheduler.need_mamba_block_aligned_split
+        and target >= block
+        and all(r.num_computed_tokens % block == 0 for r in group)
+    ):
+        # Return whole blocks lost to per-request rounding to the requests
+        # with the most work left. The next step naturally favors laggards.
+        blocks = [max(1, (left - target) // block) for left in remaining]
+        spare = budget // block - sum(blocks)
+        if spare > 0:
+            residual = [left - count * block for left, count in zip(remaining, blocks)]
+            order = sorted(range(len(group)), key=residual.__getitem__, reverse=True)
+            for index in order[:spare]:
+                blocks[index] += 1
+        if spare >= 0:
+            return {r.request_id: count * block for r, count in zip(group, blocks)}
     return {
         req.request_id: max(block, left - target) for req, left in zip(group, remaining)
     }
+
+
+def qsa_defer_checkpoint_tails(scheduler: "Scheduler") -> bool:
+    """Keep one bulk prefill turn for a bounded burst of text prompts."""
+    block = scheduler.cache_config.block_size
+    running, waiting = scheduler.get_request_counts()
+    if (
+        not scheduler.need_mamba_block_aligned_split
+        or not running
+        or not waiting
+        or waiting != len(scheduler.waiting)
+        or running + waiting > scheduler.max_num_active_reqs
+        or scheduler.block_size != block
+    ):
+        return False
+
+    budget = scheduler.max_num_scheduled_tokens
+    remaining = 0
+    for req in chain(scheduler.running, scheduler.waiting):
+        left = req.num_prompt_tokens - req.num_computed_tokens
+        if (
+            req.has_encoder_inputs
+            or req.max_tokens <= 1
+            or req.num_tokens != req.num_prompt_tokens
+            or not 2 * block <= req.num_prompt_tokens <= budget // 2
+        ):
+            return False
+        if req.status == RequestStatus.RUNNING:
+            if not 0 < left < block or req.num_computed_tokens % block:
+                return False
+        elif req.status != RequestStatus.WAITING or req.num_computed_tokens:
+            return False
+        remaining += left
+    # A larger backlog would delay the first response for too long.
+    # If everything fits now, FCFS already gives the same or better latency.
+    return budget < remaining <= 2 * (budget // block * block)
 
 
 def qsa_refill_budget(scheduler: "Scheduler", last_step: int) -> int:
@@ -147,6 +249,23 @@ def qsa_refill_budget(scheduler: "Scheduler", last_step: int) -> int:
         # Amortize mixed forward overhead over two aligned blocks, then
         # allow a longer stretch of uninterrupted graph replays.
         interval, quota = 64, 2 * short
+        if scheduler.need_mamba_block_aligned_split and not pending.has_encoder_inputs:
+            quota = 2 * scheduler.cache_config.block_size
+            if short > scheduler.cache_config.block_size:
+                # The LCM can span multiple attention blocks. Keep the
+                # shorter forward from multiplying decode-only intervals.
+                interval = 16
+            elif decoders >= 5:
+                interval = 32
+        # A lone short text tail can also join four active decoders early.
+        remaining = pending.num_tokens - pending.num_computed_tokens
+        if (
+            decoders >= 4
+            and 0 < remaining <= scheduler.cache_config.block_size
+            and not pending.has_encoder_inputs
+            and scheduler.get_request_counts() == (decoders + 1, 0)
+        ):
+            interval = min(interval, 32)
     else:
         interval, quota = 32, scheduler.cache_config.block_size
     if (
@@ -207,16 +326,20 @@ class WaitingPrefillEstimator:
     scheduling policies that size their decisions from the prefill backlog.
     Prefix-cache lookups are memoized across steps."""
 
-    def __init__(self, kv_cache_manager: "KVCacheManager"):
+    def __init__(self, kv_cache_manager: "KVCacheManager", prefix_replay_tokens: int):
         self.kv_cache_manager = kv_cache_manager
+        self.prefix_replay_tokens = prefix_replay_tokens
         # (num_tokens, prefix-cache hit, probed cached prefix) of waiting requests.
         self._cached_tokens = weakref.WeakKeyDictionary[Request, tuple[int, int, int]]()
 
     def num_prefill_tokens(self, request: Request) -> int:
         """Estimated tokens left to prefill for a waiting request: those not
         already computed (e.g. loaded by a KV connector), which the scheduler
-        resumes from without a prefix-cache lookup, or else not prefix-cached."""
-        done = request.num_computed_tokens or self._num_cached_tokens(request)
+        resumes from without a prefix-cache lookup, or else not prefix-cached.
+        SWA bounded replay recomputes the last window of a prefix-cache hit."""
+        done = request.num_computed_tokens or max(
+            0, self._num_cached_tokens(request) - self.prefix_replay_tokens
+        )
         return max(0, request.num_tokens - done)
 
     def _num_cached_tokens(self, request: Request) -> int:

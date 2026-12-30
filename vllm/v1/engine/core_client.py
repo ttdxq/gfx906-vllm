@@ -30,8 +30,11 @@ from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
 )
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.multimodal.cache import MultiModalCacheMissError
+from vllm.outputs import RequestError
 from vllm.renderers import BaseRenderer
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
@@ -46,11 +49,14 @@ from vllm.v1.engine import (
     FT_STATUS_CALL_ID,
     CheckpointState,
     EEPNotificationType,
+    EngineCoreOutput,
     EngineCoreOutputs,
     EngineCoreReadyResponse,
     EngineCoreRequest,
     EngineCoreRequestType,
     EngineHealthState,
+    FinishReason,
+    KVCacheGroupMetadata,
     PauseMode,
     ReconfigureDistributedRequest,
     ReconfigureRankType,
@@ -187,6 +193,9 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
+        raise NotImplementedError
+
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         raise NotImplementedError
 
     def add_request(self, request: EngineCoreRequest) -> None:
@@ -343,7 +352,9 @@ class EngineCoreClient(ABC):
     async def is_sleeping_async(self) -> bool:
         raise NotImplementedError
 
-    async def checkpoint_prepare_async(self, mode: PauseMode) -> str | None:
+    async def checkpoint_prepare_async(
+        self, mode: PauseMode, release_weights: bool = False
+    ) -> str | None:
         raise NotImplementedError
 
     async def checkpoint_restore_async(self) -> None:
@@ -379,6 +390,12 @@ class EngineCoreClient(ABC):
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        raise NotImplementedError
+
+    async def stage_weights_async(self, update_info: Any) -> None:
+        raise NotImplementedError
+
+    async def staging_status_async(self) -> list[tuple[bool, str | None]]:
         raise NotImplementedError
 
     async def handle_fault(
@@ -423,8 +440,17 @@ class InprocClient(EngineCoreClient):
         self._finalizer = weakref.finalize(self, self.engine_core.shutdown)
         self.engine_ranks_managed = [0]
         self.resources = SimpleNamespace(engine_dead=False, stop_requested=False)
+        self._preprocess_errors: dict[str, EngineCoreOutput] = {}
 
     def get_output(self) -> EngineCoreOutputs:
+        if self._preprocess_errors:
+            errors = self._preprocess_errors
+            self._preprocess_errors = {}
+            self.last_step_model_executed = False
+            return EngineCoreOutputs(
+                finished_requests=set(errors), outputs=list(errors.values())
+            )
+
         outputs, model_executed = self.engine_core.step_fn()
         self.engine_core.post_step(model_executed=model_executed)
         # Read by LLMEngine.step() to keep the DP ranks' collectives aligned.
@@ -435,11 +461,30 @@ class InprocClient(EngineCoreClient):
         return self.engine_core.get_supported_tasks()
 
     def add_request(self, request: EngineCoreRequest) -> None:
-        req, request_wave = self.engine_core.preprocess_add_request(request)
+        try:
+            req, request_wave = self.engine_core.preprocess_add_request(request)
+        except Exception as exc:
+            # LLMEngine already registered the request with the output processor.
+            output = EngineCoreOutput(
+                request.request_id, [], finish_reason=FinishReason.ERROR
+            )
+            if isinstance(exc, MultiModalCacheMissError):
+                output.mm_cache_miss_hashes = exc.mm_hashes
+            elif isinstance(exc, VLLMValidationError):
+                output.error = RequestError(code="validation_error", message=str(exc))
+            else:
+                logger.exception(
+                    "Unexpected error pre-processing request %s", request.request_id
+                )
+            self._preprocess_errors[request.request_id] = output
+            return
         self.engine_core.add_request(req, request_wave)
 
     def abort_requests(self, request_ids: list[str]) -> None:
-        if len(request_ids) > 0:
+        if self._preprocess_errors:
+            for request_id in request_ids:
+                self._preprocess_errors.pop(request_id, None)
+        if request_ids:
             self.engine_core.abort_requests(request_ids)
 
     def shutdown(self, timeout: float | None = None) -> None:
@@ -783,6 +828,7 @@ class MPClient(EngineCoreClient):
         self._renderer: BaseRenderer | None = renderer
         self._effective_attention_block_sizes: set[int | None] = set()
         self._kv_event_sources: dict[int, KVEventsConfig] = {}
+        self._kv_cache_groups: list[KVCacheGroupMetadata] = []
 
         # ZMQ setup.
         sync_ctx = zmq.Context(io_threads=2)
@@ -918,17 +964,22 @@ class MPClient(EngineCoreClient):
             ]
 
             # Wait for ready messages from each engine on the input socket.
+            # There is no deadline unless one is set explicitly: the launcher
+            # already aborts startup if a local engine exits.
+            ready_timeout_ms = (
+                envs.VLLM_ENGINE_READY_TIMEOUT_S * 1000
+                if envs.is_set("VLLM_ENGINE_READY_TIMEOUT_S")
+                else None
+            )
             identities = set(self.core_engines)
             sync_input_socket = zmq.Socket.shadow(self.input_socket)
             while identities:
-                if not sync_input_socket.poll(
-                    timeout=VLLM_ENGINE_READY_TIMEOUT_S * 1000  # convert to ms
-                ):
+                if not sync_input_socket.poll(timeout=ready_timeout_ms):
                     raise TimeoutError(
                         f"Timed out waiting for engine core processes to "
                         f"start. This is often caused by slow weight loading "
                         f"for large models. Waited "
-                        f"{VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
+                        f"{envs.VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
                         f"VLLM_ENGINE_READY_TIMEOUT_S). To increase the "
                         f"timeout, set the environment variable: "
                         f"VLLM_ENGINE_READY_TIMEOUT_S=<seconds>"
@@ -1012,6 +1063,9 @@ class MPClient(EngineCoreClient):
             target=monitor_engine_cores, daemon=True, name="MPClientEngineMonitor"
         ).start()
 
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        return self._kv_cache_groups
+
     def _apply_ready_response(self, payload: bytes) -> None:
         """Decode an EngineCoreReadyResponse and sync any post-initialization
         config changes (e.g. auto-fitted max_model_len) back to the frontend."""
@@ -1030,6 +1084,13 @@ class MPClient(EngineCoreClient):
         )
         if response is None:
             return
+        if groups := response.kv_cache_groups:
+            if not self._kv_cache_groups:
+                self._kv_cache_groups = groups
+            else:
+                assert groups == self._kv_cache_groups, (
+                    "DP engines reported different KV cache groups"
+                )
         vllm_config.model_config.max_model_len = min(
             vllm_config.model_config.max_model_len, response.max_model_len
         )
@@ -1573,8 +1634,12 @@ class AsyncMPClient(MPClient):
     async def is_sleeping_async(self) -> bool:
         return await self.call_utility_consensus_async("is_sleeping")
 
-    async def checkpoint_prepare_async(self, mode: PauseMode) -> str | None:
-        return await self.call_utility_async("checkpoint_prepare", mode)
+    async def checkpoint_prepare_async(
+        self, mode: PauseMode, release_weights: bool = False
+    ) -> str | None:
+        return await self.call_utility_async(
+            "checkpoint_prepare", mode, release_weights
+        )
 
     async def checkpoint_restore_async(self) -> None:
         await self.call_utility_async("checkpoint_restore")
@@ -1602,7 +1667,7 @@ class AsyncMPClient(MPClient):
         return await self.call_utility_consensus_async("get_weight_version")
 
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
-        return await self.call_utility_async("add_lora", lora_request)
+        return await self.call_utility_consensus_async("add_lora", lora_request)
 
     async def remove_lora_async(self, lora_id: int) -> bool:
         return await self.call_utility_async("remove_lora", lora_id)
@@ -1625,18 +1690,43 @@ class AsyncMPClient(MPClient):
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
-        return await self.call_utility_async(
+        per_engine = await self.call_utility_all_async(
             "collective_rpc", method, timeout, args, kwargs
         )
+        return [result for workers in per_engine for result in workers]
 
-    async def compute_weight_checksums_async(self) -> list[dict[str, str]]:
-        per_engine = await self.call_utility_all_async("compute_weight_checksums")
+    async def stage_weights_async(self, update_info: Any) -> None:
+        # Every engine, as the status poll checks every engine.
+        await self.call_utility_all_async(
+            "collective_rpc", "stage_weights", None, (), {"update_info": update_info}
+        )
+
+    async def staging_status_async(self) -> list[tuple[bool, str | None]]:
+        """`staging_status` of every worker of every engine."""
+        per_engine = await self.call_utility_all_async(
+            "collective_rpc", "staging_status", None, (), None
+        )
+        return [status for workers in per_engine for status in workers]
+
+    async def compute_weight_checksums_async(
+        self, model: str = "target"
+    ) -> list[dict[str, str]]:
+        per_engine = await self.call_utility_all_async(
+            "compute_weight_checksums", model
+        )
         return [worker for workers in per_engine for worker in workers]
 
     async def handle_fault(
         self, ft_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
         status = self._engine_status[self.engine_ranks_managed[0]]
+        is_pause = ft_request.instruction == "pause"
+        if is_pause and status["status"] != "healthy":
+            return FaultToleranceResult(
+                request_id=ft_request.request_id,
+                success=False,
+                reason=f"cannot pause: status is {status['status'].upper()}",
+            )
 
         # Reject a second recovery while one is in flight
         if status.get("ft_state") == "recovering":
@@ -1646,9 +1736,10 @@ class AsyncMPClient(MPClient):
                 reason="another recovery is in progress",
             )
 
-        status["ft_state"] = "recovering"
-        status["last_ft_request_id"] = ft_request.request_id
-        status.pop("ft_error", None)
+        if not is_pause:
+            status["ft_state"] = "recovering"
+            status["last_ft_request_id"] = ft_request.request_id
+            status.pop("ft_error", None)
 
         try:
             res = await self.call_utility_async(FT_UTILITY_METHOD, ft_request)
@@ -1656,7 +1747,7 @@ class AsyncMPClient(MPClient):
         except Exception as e:
             result = FaultToleranceResult(ft_request.request_id, False, str(e))
 
-        if not result.success:
+        if not result.success and not is_pause:
             # Status pushes replace the cached entry; re-read before recording.
             status = self._engine_status[self.engine_ranks_managed[0]]
             status["ft_state"] = "failed"

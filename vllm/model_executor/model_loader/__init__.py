@@ -15,6 +15,12 @@ from vllm.model_executor.model_loader.base_loader import (
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.gguf_loader import GGUFModelLoader
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+from vllm.model_executor.model_loader.ipc_weight_cache_loader import (
+    IpcWeightCacheLoader,
+)
+from vllm.model_executor.model_loader.model_share_loader import (
+    ModelShareLoader,
+)
 from vllm.model_executor.model_loader.modelexpress_loader import (
     ModelExpressModelLoader,
 )
@@ -28,7 +34,9 @@ from vllm.model_executor.model_loader.utils import (
     get_model_architecture,
     get_model_cls,
 )
-from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
+
+# Keep the original package-level import available to callers.
+IpcModelLoader = IpcWeightCacheLoader
 
 logger = init_logger(__name__)
 
@@ -43,6 +51,7 @@ LoadFormats = Literal[
     "instanttensor",
     "ipc_cache",
     "mistral",
+    "model_share",
     "modelexpress",
     "npcache",
     "pt",
@@ -58,8 +67,9 @@ _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "dummy": DummyModelLoader,
     "fastsafetensors": DefaultModelLoader,
     "instanttensor": DefaultModelLoader,
-    "ipc_cache": IpcModelLoader,
+    "ipc_cache": IpcWeightCacheLoader,
     "mistral": DefaultModelLoader,
+    "model_share": ModelShareLoader,
     "modelexpress": ModelExpressModelLoader,
     "npcache": DefaultModelLoader,
     "pt": DefaultModelLoader,
@@ -170,6 +180,8 @@ __all__ = [
     "DefaultModelLoader",
     "DummyModelLoader",
     "IpcModelLoader",
+    "IpcWeightCacheLoader",
+    "ModelShareLoader",
     "RunaiModelStreamerLoader",
     "ShardedStateLoader",
     "TensorizerLoader",

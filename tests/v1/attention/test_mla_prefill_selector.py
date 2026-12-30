@@ -672,6 +672,105 @@ class TestROCmAiterFlyDSLFP8PrefillSelection:
         assert any("does not support" in r for r in reasons)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="MLA prefill requires a GPU"
+)
+@pytest.mark.parametrize("nope", [64, 128])
+def test_rocm_triton_mla_prefill(nope, default_vllm_config):
+    """Compare ragged causal and cached MLA against per-request FP32 attention."""
+    from vllm.model_executor.layers.attention.mla_attention import (
+        MLACommonPrefillMetadata,
+        build_mla_chunked_context_metadata,
+    )
+
+    backend_cls = MLAPrefillBackendEnum.ROCM_TRITON.get_class()
+    dims = MLADimensions(qk_nope_head_dim=nope, qk_rope_head_dim=64, v_head_dim=128)
+    selector = MLAPrefillSelectorConfig(dtype=torch.float16, mla_dimensions=dims)
+    if backend_cls.supports_compute_capability(
+        current_platform.get_device_capability()
+    ):
+        assert current_platform.get_mla_prefill_backend_cls(selector) is backend_cls
+
+    device = torch.device("cuda")
+    width = nope + 64
+    backend = backend_cls(
+        num_heads=2,
+        scale=width**-0.5,
+        kv_lora_rank=512,
+        qk_nope_head_dim=nope,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        vllm_config=default_vllm_config,
+    )
+    starts = torch.tensor([0, 1, 34, 49], dtype=torch.int32, device="cpu")
+    meta = MLACommonPrefillMetadata(
+        block_table=torch.empty((3, 0), device=device, dtype=torch.int32),
+        query_start_loc=starts.to(device),
+        max_query_len=33,
+    )
+    backend.prepare_metadata(meta)
+    context = build_mla_chunked_context_metadata(
+        context_lens_cpu=torch.tensor([35, 0, 17], dtype=torch.int32, device="cpu"),
+        prefill_query_start_loc_cpu=starts,
+        chunked_prefill_workspace=torch.empty(
+            (128, 576), device=device, dtype=torch.float16
+        ),
+        chunked_prefill_workspace_size=128,
+        block_size=16,
+        align_chunk_to_block=True,
+        device=device,
+        dcp_world_size=1,
+        dcp_local_block_size=16,
+        dcp_virtual_block_size=16,
+    )
+    assert context is not None
+    generator = torch.Generator(device=device).manual_seed(123)
+
+    def sample(rows, dim):
+        return torch.randn(
+            rows, 2, dim + 8, generator=generator, device=device, dtype=torch.float16
+        )[..., 8:]
+
+    q = sample(49, width)
+    for chunk in [None, *context.chunks]:
+        causal = chunk is None
+        if chunk is None:
+            query, q_offsets, kv_offsets = q, starts, starts
+            k, v = sample(49, width), sample(49, 128)
+            out = torch.empty_like(v)
+            result, lse = backend.run_prefill_new_tokens(query, k, v, True, out)
+            assert result is out
+            torch.testing.assert_close(
+                backend.run_prefill_new_tokens(query, k, v, False), result
+            )
+        else:
+            query = q[chunk.token_slice]
+            q_offsets, kv_offsets = chunk.query_start_loc.cpu(), chunk.cu_seq_lens.cpu()
+            k, v = (
+                sample(chunk.num_context_tokens, width),
+                sample(chunk.num_context_tokens, 128),
+            )
+            result, lse = backend.run_prefill_context_chunk(chunk, query, k, v)
+        for i in range(len(q_offsets) - 1):
+            rows = slice(int(q_offsets[i]), int(q_offsets[i + 1]))
+            cols = slice(int(kv_offsets[i]), int(kv_offsets[i + 1]))
+            scores = query[rows].float().transpose(0, 1) @ k[cols].float().permute(
+                1, 2, 0
+            )
+            scores *= backend.scale
+            if causal:
+                scores.masked_fill_(
+                    torch.ones_like(scores, dtype=torch.bool).triu(1), -torch.inf
+                )
+            expected = scores.softmax(-1) @ v[cols].float().transpose(0, 1)
+            torch.testing.assert_close(
+                result[rows].float(), expected.transpose(0, 1), atol=0.002, rtol=0.001
+            )
+            torch.testing.assert_close(
+                lse[:, rows], scores.logsumexp(-1), atol=2e-5, rtol=1e-5
+            )
+
+
 class TestMLAPrefillBackendParsing:
     """Tests for string-based mla_prefill_backend parsing from CLI args."""
 

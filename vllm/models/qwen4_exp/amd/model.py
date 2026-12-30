@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen4Exp model."""
 
-from collections.abc import Iterable
+import os
+from collections.abc import Callable, Iterable
 from itertools import islice
 
 import torch
@@ -12,8 +13,13 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import (
+    get_pp_group,
+    get_tp_group,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn_linear_attn import GatedDeltaNetAttention
@@ -30,11 +36,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MambaStateShapes,
     MixtureOfExperts,
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsHCSP,
     SupportsLoRA,
     SupportsMRoPE,
@@ -70,7 +78,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.offloader import get_offloader
-from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.models.common.ops.sequence_parallel import sp_all_gather_packed
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.platforms.rocm import on_gfx906
@@ -79,12 +87,18 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+from ..common.hyperconnection import (
+    is_hc_sequence_parallel_enabled,
+    resolve_aux_hidden_state_source,
+)
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
-from .ops.sequence_parallel import sp_reduce_scatter, sp_shard
+from .ops.sequence_parallel import sp_gather_tokens, sp_reduce_scatter, sp_shard
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+from .specialized_decode.runtime import build_specialized_decode
+
+logger = init_logger(__name__)
 
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
@@ -184,6 +198,16 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         config = vllm_config.model_config.hf_text_config
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
 
+    def forward_reduced(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Restore the usual MoE reduction before the output view in decode."""
+        if not self.experts.moe_config.skip_final_all_reduce:
+            return self(hidden_states)
+        # Only a non-replicated shared expert can defer its reduction. Keep
+        # the compiled add -> all-reduce -> view order for this case.
+        x = hidden_states.view(-1, hidden_states.shape[-1])
+        partial = self.experts(hidden_states=x, router_logits=x)
+        return tensor_model_parallel_all_reduce(partial).view(hidden_states.shape)
+
 
 class Qwen4ExpDecoderLayer(nn.Module):
     def __init__(
@@ -192,6 +216,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         layer_type: str,
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
+        defer_hc_reduce: bool = False,
     ) -> None:
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
@@ -201,6 +226,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         self.layer_type = layer_type
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+        self.defer_hc_reduce = defer_hc_reduce
+        reduce_results = not (self.use_hc_sequence_parallel or defer_hc_reduce)
         self.layer_idx = extract_layer_index(prefix)
         self.use_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
@@ -230,6 +257,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 gqa_interleaved_layout=False,
                 create_in_proj_qkvz=False,
                 create_in_proj_ba=False,
+                reduce_results=reduce_results,
                 use_chunk_prefill_on_gfx906=envs.VLLM_QWEN4EXP_GDN_CHUNK_PREFILL,
             )
             if (
@@ -248,7 +276,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     cache_config=vllm_config.cache_config,
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
-                    reduce_results=not self.use_hc_sequence_parallel,
+                    reduce_results=reduce_results,
                 )
             else:
                 self.self_attn = Qwen4ExpQSAAttention(
@@ -257,7 +285,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     layer_id=self.layer_idx,
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
-                    reduce_results=not self.use_hc_sequence_parallel,
+                    reduce_results=reduce_results,
                     topk_indices_buffer=topk_indices_buffer,
                 )
         else:
@@ -266,7 +294,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         self.mlp = Qwen4ExpSparseMoeBlock(
             vllm_config=vllm_config,
             prefix=f"{prefix}.mlp",
-            reduce_results=not self.use_hc_sequence_parallel,
+            reduce_results=reduce_results,
         )
 
         hc_config = HyperConnectionConfig(
@@ -301,7 +329,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        prefill_start: int | None = None,
+        return_aux_hidden_state: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
         attn_hc = self.attn_hyper_connection
         if self.ple is not None:
             # PLE adds directly to the multi-stream state, so pending HC state
@@ -322,18 +355,43 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
 
         # Fuse a pending combine with this HC module's mix when possible.
-        if prev_block_output is not None and prev_injection is not None:
+        prefill_sp = prefill_start is not None and self.layer_idx >= prefill_start
+        pending_reduce = (
+            prefill_sp
+            and prev_block_output is not None
+            and (prev_block_output.shape[0] != hidden_states.shape[0])
+        )
+        if pending_reduce:
+            hidden_states, block_input, injection = attn_hc.prefill_tp2_mix(
+                hidden_states, prev_block_output, prev_injection
+            )
+        elif prev_block_output is not None and prev_injection is not None:
             hidden_states, block_input, injection = attn_hc.combine_and_mix(
                 hidden_states, prev_block_output, prev_injection
             )
         else:
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
 
-        if self.use_hc_sequence_parallel:
+        captured_aux = block_input if return_aux_hidden_state else None
+        if self.layer_idx == prefill_start:
+            # Keep the first projection at full M. Its input is already
+            # replicated, so only the residual and injection need sharding.
+            hidden_states = sp_shard(hidden_states)
+            injection = sp_shard(injection)
+        elif self.use_hc_sequence_parallel or (prefill_sp and not pending_reduce):
             # Positions retain the full token axis for both text and MRoPE inputs.
-            block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+            block_input = sp_gather_tokens(block_input, positions.shape[-1])
         if self.layer_type == "linear_attention":
-            attn_out = self.linear_attn(hidden_states=block_input)
+            if prefill_start is not None:
+                attn_out = self.linear_attn(hidden_states=block_input, fused_norm=True)
+            else:
+                attn_out = self.linear_attn(hidden_states=block_input)
+        elif prefill_start is not None and isinstance(
+            self.self_attn, Qwen4ExpQSAAttention
+        ):
+            attn_out = self.self_attn(
+                hidden_states=block_input, positions=positions, fused_gate=True
+            )
         elif self.layer_type in _QSA_LAYER_TYPES:
             attn_out = self.self_attn(
                 hidden_states=block_input,
@@ -343,25 +401,37 @@ class Qwen4ExpDecoderLayer(nn.Module):
             raise ValueError("Invalid layer_type")
 
         mlp_hc = self.mlp_hyper_connection
-        if self.use_hc_sequence_parallel:
-            attn_out = sp_reduce_scatter(attn_out)
-        hidden_states, block_input, injection = mlp_hc.combine_and_mix(
-            hidden_states, attn_out, injection
-        )
+        if prefill_sp:
+            hidden_states, block_input, injection = mlp_hc.prefill_tp2_mix(
+                hidden_states, attn_out, injection
+            )
+        else:
+            if self.defer_hc_reduce:
+                attn_out = tensor_model_parallel_all_reduce(attn_out)
+            elif self.use_hc_sequence_parallel:
+                attn_out = sp_reduce_scatter(attn_out)
+            hidden_states, block_input, injection = mlp_hc.combine_and_mix(
+                hidden_states, attn_out, injection
+            )
         if self.use_sequence_parallel:
             # MoE consumes local tokens and returns complete local outputs.
             mlp_out = self.mlp(block_input, already_sequence_parallel=True)
+        elif self.defer_hc_reduce and not prefill_sp:
+            mlp_out = self.mlp.forward_reduced(block_input)
         else:
             if self.use_hc_sequence_parallel:
-                block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+                block_input = sp_gather_tokens(block_input, positions.shape[-1])
             mlp_out = self.mlp(block_input)
-            if self.use_hc_sequence_parallel:
+            if self.use_hc_sequence_parallel or prefill_sp:
                 assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
-                reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
-                # Only sum partial outputs. Reduced outputs already include all ranks.
-                mlp_out = (
-                    sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
-                )
+                if not self.mlp.experts.moe_config.skip_final_all_reduce:
+                    # Replicated shared experts already include all ranks.
+                    mlp_out = sp_shard(mlp_out)
+                elif not prefill_sp:
+                    mlp_out = sp_reduce_scatter(mlp_out)
+                # Otherwise the next HC consumes partial sums directly.
+        if captured_aux is not None:
+            return hidden_states, mlp_out, injection, captured_aux
         return hidden_states, mlp_out, injection
 
 
@@ -424,10 +494,13 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
         "query_start_loc": 0,
         "ngram_context": 0,
         "deepstack_input_embeds": 0,
-    }
+    },
+    enable_if=lambda config: on_gfx906(),
 )
-class Qwen4ExpModel(nn.Module):
+class Qwen4ExpModel(EagleModelMixin, nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+    supports_aux_hidden_states_over_pp = False
+    _aux_hidden_state_source: str = "hc_mean"
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -438,11 +511,30 @@ class Qwen4ExpModel(nn.Module):
         )
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+        parallel = vllm_config.parallel_config
+        self.prefill_tp2 = (
+            parallel.tensor_parallel_size == 2
+            and parallel.world_size == 2
+            and parallel.data_parallel_size == 1
+            and not parallel.enable_expert_parallel
+            and not parallel.enable_dbo
+            and not self.use_hc_sequence_parallel
+            and not envs.VLLM_BATCH_INVARIANT
+            and envs.VLLM_QWEN4EXP_NATIVE_HC_MIX in ("1", "auto")
+            and os.getenv("VLLM_QWEN4EXP_GGUF_HC_UP_QUANT", "0") != "1"
+            and vllm_config.lora_config is None
+            and vllm_config.model_config.dtype == torch.float16
+            and vllm_config.model_config.quantization == "gguf"
+            and config.hc_count == 4
+            and config.hidden_size == 2048
+            and config.hc_lowrank == 256
+            and on_gfx906()
+        )
         self.vocab_size = config.vocab_size
         self._qsa_layer_ids = frozenset(
             layer_idx
             for layer_idx, layer_type in enumerate(config.layer_types)
-            if layer_type in _QSA_LAYER_TYPES
+            if layer_type == "indexed_attention"
             and getattr(config, "indexer_n_heads", None) is not None
         )
         # QSA layers execute serially and consume their selections before the
@@ -487,6 +579,7 @@ class Qwen4ExpModel(nn.Module):
                 layer_type=config.layer_types[layer_idx],
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
+                defer_hc_reduce=self.prefill_tp2,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -521,6 +614,7 @@ class Qwen4ExpModel(nn.Module):
             self.hyper_connection_mixer = None
 
         spec_config = vllm_config.speculative_config
+        self._aux_hidden_state_source = resolve_aux_hidden_state_source(spec_config)
         # MTP HC multi-stream outputs: when speculative method=="mtp" and the
         # model uses HC with hc_count>1, retain the pre-final-mixer multi-stream
         # hidden state [T, hc_count*H] so the MTP drafter can feed a real
@@ -539,10 +633,15 @@ class Qwen4ExpModel(nn.Module):
             )
         else:
             self._mtp_hidden_buffer = None
+        # --monokernel: the GDN layers of decode / MTP verify steps as persistent
+        # launches (specialized_decode); None runs the stock forward only
+        self.mono = build_specialized_decode(self, vllm_config)
 
     def process_weights_after_loading(self) -> None:
         buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
         if all(buffer is None or not buffer.is_meta for buffer in buffers):
+            if self.mono is not None:
+                self.mono.build()
             return
         # PLE parameters can live on CPU, and a PP stage can have no weights.
         device = next((p.device for p in self.parameters() if p.is_cuda), None)
@@ -555,6 +654,42 @@ class Qwen4ExpModel(nn.Module):
                     buffer, torch.empty_like(buffer, device=device)
                 )
 
+        if self.mono is not None:
+            self.mono.build()
+
+    def mono_forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None,
+        inputs_embeds: torch.Tensor | None,
+        query_start_loc: torch.Tensor | None,
+        ngram_context: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """A --monokernel step's forward, or None for the stock one.
+
+        The launches embed `input_ids` themselves. With the vision encoder loaded
+        the runner also passes `inputs_embeds`, but a step the launches take has
+        no prefill, so it has no image rows and `inputs_embeds` is the plain token
+        embedding of `input_ids`.
+        """
+        if (
+            self.mono is None
+            or getattr(self, "aux_hidden_state_layers", ())
+            or intermediate_tensors is not None
+            or input_ids is None
+        ):
+            return None
+        step = self.mono.plan(positions, input_ids, ngram_context)
+        if step is None:
+            return None
+        hidden_states = self.mono.forward(
+            step, input_ids, positions, query_start_loc, ngram_context
+        )
+        if self.mono.capture_warmup():
+            return None  # and the stock forward, for the size's PIECEWISE graph
+        return hidden_states
+
     def resize_forward_buffers(self, num_rows: int) -> None:
         # All target QSA layers share the same tensor object.
         for buffer in (self.topk_indices_buffer, self._mtp_hidden_buffer):
@@ -563,6 +698,11 @@ class Qwen4ExpModel(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def _reduce_hc_aux_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return hidden_states.unflatten(
+            -1, (self.config.hc_count, self.config.hidden_size)
+        ).mean(dim=1)
 
     def forward(
         self,
@@ -573,7 +713,13 @@ class Qwen4ExpModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
+        prefill_tp2: bool = False,
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor]
+        | IntermediateTensors
+        | tuple[torch.Tensor, list[torch.Tensor]]
+    ):
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -593,22 +739,44 @@ class Qwen4ExpModel(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
+        use_hc_mix = self._aux_hidden_state_source == "hc_mix"
+        aux_hidden_states: list[torch.Tensor] = []
+        if not use_hc_mix and 0 in self.aux_hidden_state_layers:
+            aux_hidden_states.append(self._reduce_hc_aux_hidden(hidden_states))
         block_output = None
         injection = None
         last_layer = None
+        # External additions require materialized full rows. Begin local HC
+        # only after the last PLE or deepstack addition.
+        prefill_start = None
+        if prefill_tp2:
+            prefill_start = max(
+                max(self.config.ple_layer_ids, default=0),
+                len(deepstack_input_embeds)
+                if deepstack_input_embeds is not None
+                else 0,
+            )
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
             last_layer = layer
-            hidden_states, block_output, injection = layer(
+            capture_here = use_hc_mix and layer_idx in self.aux_hidden_state_layers
+            layer_out = layer(
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
                 prev_injection=injection,
+                prefill_start=prefill_start,
                 positions=positions,
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                return_aux_hidden_state=capture_here,
             )
+            if capture_here:
+                hidden_states, block_output, injection, aux_state = layer_out
+                aux_hidden_states.append(aux_state)
+            else:
+                hidden_states, block_output, injection = layer_out
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
             ):
@@ -634,6 +802,14 @@ class Qwen4ExpModel(nn.Module):
                 block_output = None
                 injection = None
                 hidden_states = hidden_states + deepstack_embed
+            if not use_hc_mix and (layer_idx + 1) in self.aux_hidden_state_layers:
+                if block_output is not None and injection is not None:
+                    hidden_states = layer.mlp_hyper_connection.combine(
+                        hidden_states, block_output, injection
+                    )
+                    block_output = None
+                    injection = None
+                aux_hidden_states.append(self._reduce_hc_aux_hidden(hidden_states))
 
         if not get_pp_group().is_last_rank:
             # PP transports one tensor, not the delayed HC tuple. Materialize
@@ -648,29 +824,44 @@ class Qwen4ExpModel(nn.Module):
         # the sampled single stream and the materialized multi-stream state.
         final_mixer = self.hyper_connection_mixer
         assert final_mixer is not None
-        multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
-            hidden_states, block_output, injection
-        )
-        if self.use_hc_sequence_parallel:
-            if self.return_mtp_hidden:
-                # Gather LM-head and MTP states together when both are needed.
-                hidden_size = self.config.hidden_size
-                packed_hidden_states = torch.cat(
-                    [sample_hidden_states, multi_hidden], dim=-1
-                )
-                packed_hidden_states = sp_all_gather(packed_hidden_states)[
-                    :full_num_tokens
-                ]
-                sample_hidden_states, multi_hidden = packed_hidden_states.split(
-                    [hidden_size, self.config.hc_count * hidden_size], dim=-1
-                )
-                sample_hidden_states = sample_hidden_states.contiguous()
+        if prefill_start is not None and prefill_start < self.end_layer:
+            # The final mixer uses a different down projection (no injection
+            # columns). Restore full rows before its GEMMs, including the
+            # multi-stream input consumed by MTP.
+            assert injection is not None and block_output is not None
+            hidden_states = sp_gather_tokens(hidden_states, full_num_tokens)
+            injection = sp_gather_tokens(injection.contiguous(), full_num_tokens)
+            if block_output.shape[0] == full_num_tokens:
+                block_output = tensor_model_parallel_all_reduce(block_output)
             else:
-                sample_hidden_states = sp_all_gather(sample_hidden_states)[
-                    :full_num_tokens
-                ]
-        if self.return_mtp_hidden:
+                block_output = sp_gather_tokens(block_output, full_num_tokens)
+        if block_output is not None and injection is not None:
+            multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
+                hidden_states, block_output, injection
+            )
+        else:
+            multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
+        if use_hc_mix and self.config.num_hidden_layers in self.aux_hidden_state_layers:
+            aux_hidden_states.append(sample_hidden_states)
+        if self.use_hc_sequence_parallel:
+            mtp = [multi_hidden] if self._mtp_hidden_buffer is not None else []
+            gathered = sp_all_gather_packed(
+                [sample_hidden_states, *mtp, *aux_hidden_states], full_num_tokens
+            )
+            sample_hidden_states = gathered[0].contiguous()
+            if mtp:
+                multi_hidden = gathered[1]
+            aux_hidden_states = gathered[1 + len(mtp) :]
+        if self.return_mtp_hidden and not aux_hidden_states:
             return sample_hidden_states, multi_hidden
+        if self._mtp_hidden_buffer is not None:
+            # Capture the pre-final-mixer multi-stream hidden state
+            # [T, hc_count*H] for the MTP drafter (zero extra compute:
+            # this tensor is needed by the final mixer regardless).
+            num_tokens = multi_hidden.shape[0]
+            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if aux_hidden_states:
+            return sample_hidden_states, aux_hidden_states
         return sample_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -724,10 +915,16 @@ class Qwen4ExpForCausalLM(
     SupportsLoRA,
     SupportsMRoPE,
     SupportsPP,
+    SupportsEagle3,
     Qwen4ExpMixtureOfExperts,
     IsHybrid,
     SupportsReplaySSM,
 ):
+    # Maps PEFT lm_head LoRA targets onto vLLM embedding wrappers.
+    embedding_modules = {
+        "embed_tokens": "input_embeddings",
+        "lm_head": "output_embeddings",
+    }
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -789,6 +986,16 @@ class Qwen4ExpForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
+        hidden_states = self.model.mono_forward(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            kwargs.get("query_start_loc"),
+            kwargs.get("ngram_context"),
+        )
+        if hidden_states is not None:
+            return hidden_states
         # Only the target's final copy below publishes the new MTP state.
         # Its storage is free during this forward, including the last HC
         # mix, but must not be available to the subsequent draft forward.
@@ -806,8 +1013,28 @@ class Qwen4ExpForCausalLM(
         ):
             scratch = get_forward_context().additional_kwargs
             scratch["qwen4_hc_gate"] = self.model._mtp_hidden_buffer
+        # Select on real rows outside Dynamo. Keep graph capture and the
+        # latency-sensitive decode path on the original full-token layout.
+        run_model: Callable = self.model
+        if (
+            6144 <= positions.shape[-1] <= 16384
+            and self.vllm_config.parallel_config.tensor_parallel_size == 2
+            and self.model.prefill_tp2
+            # Only the four-tile layout matches the full projection's FP16
+            # reduction. MTP consumes every branch of the residual state.
+            and (positions.shape[-1] >= 14336 or not self.model.return_mtp_hidden)
+            and is_forward_context_available()
+            and get_forward_context().attn_metadata is not None
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
+            if comm is not None and not comm.disabled:
+                logger.info_once("Pipelining Qwen4Exp TP2 prefill HC on gfx906")
+                run_model = self.model.forward
+                kwargs["prefill_tp2"] = True
         try:
-            model_output = self.model(
+            model_output = run_model(
                 input_ids,
                 positions,
                 intermediate_tensors,
@@ -817,7 +1044,9 @@ class Qwen4ExpForCausalLM(
         finally:
             if scratch is not None:
                 del scratch["qwen4_hc_gate"]
-        if isinstance(model_output, tuple):
+        if isinstance(model_output, tuple) and isinstance(
+            model_output[1], torch.Tensor
+        ):
             sample_hidden_states, mtp_hidden_states = model_output
             # Keep the MTP state an explicit AOT output. The outer forward
             # copies it to the current buffer, including in a FULL graph.
@@ -1113,6 +1342,8 @@ class Qwen4ExpForConditionalGeneration(
         *,
         is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Reset the previous batch's scratch outside CUDA graph replay.
+        self._clear_deepstack_input_embeds()
         inputs_embeds = self._embed_text_input_ids(
             input_ids,
             self.language_model.embed_input_ids,
@@ -1172,7 +1403,7 @@ class Qwen4ExpForConditionalGeneration(
         else:
             deepstack_input_embeds = None
 
-        hidden_states = self.language_model(
+        return self.language_model(
             input_ids=input_ids,
             positions=positions,
             intermediate_tensors=intermediate_tensors,
@@ -1181,9 +1412,6 @@ class Qwen4ExpForConditionalGeneration(
             ngram_context=kwargs.get("ngram_context"),
             deepstack_input_embeds=deepstack_input_embeds,
         )
-        if inputs_embeds is not None and get_pp_group().is_first_rank:
-            self._clear_deepstack_input_embeds(inputs_embeds.size(0))
-        return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = self.hf_to_vllm_mapper | WeightsMapper(

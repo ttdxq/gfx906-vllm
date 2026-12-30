@@ -19,7 +19,7 @@
 #include <optional>
 #include <string>
 
-#include "ops.h"
+#include "gfx906/ops.h"
 
 namespace {
 

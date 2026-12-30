@@ -54,6 +54,7 @@ def _make_vllm_config(mm_config: _MultiModalConfig):
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(vision_config=vision_config),
         multimodal_config=mm_config,
+        get_multimodal_config=lambda: mm_config,
     )
     return SimpleNamespace(model_config=model_config, quant_config=None)
 

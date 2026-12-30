@@ -1062,8 +1062,9 @@ def _gguf_moe_prefill_token_tile(
     # Amortize unpacking across 64 routes when padding is a small fraction
     # of the batch. Both projections can reuse the same route alignment.
     if routed_tokens >= max(32768, 192 * experts) and (
-        (quant_type in (12, 13) and x.shape[1] == 2048 and rows == 1024)
+        (quant_type in (12, 13) and x.shape[1] == 2048 and rows in (512, 1024))
         or (quant_type in (13, 14) and x.shape[1] == 512 and rows in (1024, 2048))
+        or (quant_type in (13, 14) and x.shape[1] == 256 and rows == 2048)
     ):
         return 64
     # Q4/Q5 reuse packed blocks efficiently across 64 tokens. IQ/K loaders
@@ -1073,13 +1074,15 @@ def _gguf_moe_prefill_token_tile(
     return 32
 
 
-def _pad_gfx906_prefill_input(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    # Dense GDN output projections have 8 KiB rows on both sides of the
-    # GEMM. Offset the activation pitch by a cache line for large prefills.
+def _gguf_dense_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # Offset the pitch of GDN output projections by a cache line. With
+    # 4 KiB rows on TP2 both operands benefit from the offset.
     if (
         x.ndim == 2
-        and 4096 <= x.shape[0] <= 8192
-        and weight.shape == (2048, 4096)
+        and (
+            (weight.shape == (2048, 4096) and 4096 <= x.shape[0] <= 8192)
+            or (weight.shape == (2048, 2048) and 4032 <= x.shape[0] <= 16384)
+        )
         and x.dtype == weight.dtype == torch.float16
         and x.is_cuda
         and x.is_contiguous()
@@ -1093,8 +1096,10 @@ def _pad_gfx906_prefill_input(x: torch.Tensor, weight: torch.Tensor) -> torch.Te
 
             pad = cache_aliasing_pad_elems(x.shape[1], x.element_size())
             padded = x.new_empty((x.shape[0], x.shape[1] + pad))
-            return padded[:, : x.shape[1]].copy_(x)
-    return x
+            x = padded[:, : x.shape[1]].copy_(x)
+            if weight.shape[1] == 2048:
+                weight = torch.nn.functional.pad(weight, (0, pad))[:, :2048]
+    return x @ weight.T
 
 
 def _iq_mmq_beats_dequant(
@@ -1142,7 +1147,8 @@ def _use_gfx906_prefill_mmvq(x: torch.Tensor, weight: torch.Tensor) -> bool:
     cols = x.shape[1]
     return (
         8 < x.shape[0] <= _gguf_q8_gfx906_mmvq_max_batch(rows, cols)
-        and rows >= 32
+        # GDN alpha and beta each have 16 rows after tensor parallel sharding.
+        and (rows >= 32 or (rows == 16 and cols == 2048))
         and cols in (2048, 4096)
         and x.dtype == torch.float16
         and x.is_cuda
@@ -1217,7 +1223,7 @@ def _fused_mul_mat_gguf(
                 return torch.ops.vllm.qwen4_exp_gemv_gfx906(x, qweight)
         if ENABLE_GGUF_LINEAR_PROFILE:
             _gguf_linear_profile_hit("single_unquantized", x, [qweight], [qweight_type])
-        return _pad_gfx906_prefill_input(x, qweight) @ qweight.T
+        return _gguf_dense_mm(x, qweight)
     if ENABLE_GGUF_FORCE_DEQUANT_MATMUL:
         if ENABLE_GGUF_LINEAR_PROFILE:
             _gguf_linear_profile_hit(
@@ -3681,6 +3687,17 @@ class GGUFLinearMethod(LinearMethodBase):
                 out.add_(bias.to(dtype=out.dtype))
             return out
 
+        # GGUF quantizes dense rows. Even a 2D input can have gaps, e.g.
+        # the latent slice of an MLA cache row also containing RoPE keys.
+        if x.ndim == 2:
+            return self._apply_2d(layer, x.contiguous(), bias)
+        flat = x.reshape(-1, x.shape[-1]).contiguous()
+        out = self._apply_2d(layer, flat, bias)
+        return out.reshape(*x.shape[:-1], out.shape[-1])
+
+    def _apply_2d(
+        self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None
+    ) -> torch.Tensor:
         shard_id = getattr(layer.qweight, "shard_id", [])
 
         qkv_sizes = getattr(layer.qweight, "gguf_qkv_sizes", None)
@@ -3788,7 +3805,7 @@ def load_gguf_expert_weight(
     if shard_id not in ("w1", "w2", "w3") or weight.ndim != 3:
         raise ValueError(f"Invalid GGUF expert stack {shard_id}: {weight.shape}")
     if weight.shape[0] != config.num_experts or (
-        not down_type and (shard_id == "w2" or parallel.tp_size > 1)
+        down_type is None and (shard_id == "w2" or parallel.tp_size > 1)
     ):
         raise ValueError(
             f"Missing GGUF experts or down encoding for {layer.layer_name}"
@@ -3806,7 +3823,12 @@ def load_gguf_expert_weight(
         round_robin=parallel.use_ep
         and layer.expert_placement_strategy == "round_robin",
     )
-    if shard_id == "w2":
+    if shard_id == "w2" and down_type in UNQUANTIZED_TYPES:
+        # Dense tensors are indexed in elements, packed tensors in bytes.
+        if weight.size(2) != width:
+            raise ValueError(f"Invalid dense down width for {layer.layer_name}")
+        source = weight[plan.experts, :, plan.rows]
+    elif shard_id == "w2":
         block, stride = gguf.GGML_QUANT_SIZES[down_type]
         if weight.size(2) != width // block * stride:
             raise ValueError(f"Invalid packed down width for {layer.layer_name}")
@@ -3819,7 +3841,8 @@ def load_gguf_expert_weight(
         shape = list(source.shape)
         if shard_id != "w2":
             shape[1] *= 2
-        param.materialize(shape, dtype=source.dtype)
+        dtype = layer.params_dtype if source.is_floating_point() else source.dtype
+        param.materialize(shape, dtype=dtype)
         param.tensor_shape = (
             plan.local_experts,
             plan.local_width * (1 if shard_id == "w2" else 2),
@@ -3934,7 +3957,7 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         )
         set_weight_attrs(
             w2_qweight_type,
-            {"is_gguf_weight_type": True, "weight_type": 0, "ignore_warning": True},
+            {"is_gguf_weight_type": True, "weight_type": None, "ignore_warning": True},
         )
 
         set_weight_attrs(w2_qweight_type, extra_weight_attrs)

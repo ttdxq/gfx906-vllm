@@ -302,7 +302,7 @@ class ROCmHiSparseBackend(TorchHiSparseBackend):
     def create_cache_ops(self, runtime: HiSparseRuntime) -> ROCmCacheOps:
         return ROCmCacheOps(runtime.host_cache)
 
-    def gather_resident_rows(self, source, destination, row_ids):
+    def gather_device_rows(self, source, destination, row_ids):
         _gather(source, destination, row_ids)
 
 
@@ -738,7 +738,7 @@ def stream_ordered_prefill(
     physical = physical[:rows]
     keys.fill_(-1)
     counts.zero_()
-    source = cache.source_block_table
+    source = cache.host_block_table
     states = cache.runtime.request_state_indices
     _partition_ordered[(rows, triton.cdiv(width, 256))](
         indices,
@@ -840,7 +840,7 @@ def stream_prefill(cache, indices, requests, stream, row_bound: int):
                     indices[part],
                     requests[part],
                     runtime.request_state_indices,
-                    cache.source_block_table,
+                    cache.host_block_table,
                     cache.block_table,
                     None,
                     keys[:n],

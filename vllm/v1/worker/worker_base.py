@@ -210,6 +210,7 @@ class WorkerBase:
         connector = getattr(self.model_runner, "aux_output_connector", None)
         if connector is not None:
             connector.begin_step(metadata)
+            connector.flush()
 
     def release_late_interaction_query_cache(self, query_keys: list[str]) -> None:
         release_fn = getattr(
@@ -418,19 +419,19 @@ class WorkerWrapperBase:
         kv_cache_config = kv_cache_configs[self.global_rank]
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
-            self.worker.initialize_from_config(kv_cache_config)  # type: ignore
+            self.worker.initialize_from_config(kv_cache_config)
 
     def extend_kv_cache(self, num_blocks: int) -> bool:
         # The KV connector created here reads the current config.
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
-            return self.worker.extend_kv_cache(num_blocks)  # type: ignore
+            return self.worker.extend_kv_cache(num_blocks)
 
     def init_device(self):
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
             # To make vLLM config available during device initialization
-            self.worker.init_device()  # type: ignore
+            self.worker.init_device()
             hook = getattr(self._worker_extension_cls, "init_worker_extension", None)
             if callable(hook):
                 hook(self.worker)

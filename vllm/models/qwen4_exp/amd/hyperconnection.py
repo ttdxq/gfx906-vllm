@@ -34,6 +34,7 @@ from vllm.config import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
 )
+from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
@@ -43,7 +44,13 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
 from vllm.model_executor.models.utils import maybe_prefix
-from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
+from vllm.platforms.rocm import on_gfx906
+from vllm.utils.torch_utils import (
+    aux_stream,
+    current_stream,
+    direct_register_custom_op,
+    eager_bypass_custom_op,
+)
 
 from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
@@ -51,10 +58,6 @@ from ..common.hyperconnection import (
 )
 from .low_latency_gemm import Qwen4ExpHCGemvMethod, _hc_gemv
 from .ops.hc import (
-    _grouped_gemma_rmsnorm,
-    _hc_combine_norm,
-    _hc_gate_mix,
-    _hc_silu,
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
@@ -115,10 +118,10 @@ def _hc_decode_mix(
 
     if block is None:
         state = residual.new_empty(0)
-        xn = _grouped_gemma_rmsnorm(residual, norm, eps, count)
+        xn = grouped_gemma_rmsnorm(residual, norm, eps, count)
     else:
         assert injection is not None
-        state, xn = _hc_combine_norm(
+        state, xn = hc_combine_norm(
             residual,
             block,
             injection,
@@ -127,11 +130,21 @@ def _hc_decode_mix(
             count,
             pad_for_projection=down.shape[0] == 272,
         )
-    if gemv and 1 <= tokens <= 16:
+    # Only transpose both HC projections for large prefills. At smaller
+    # sizes retain the original down projection's FP16 reduction order.
+    wide_hc = (
+        (9 <= tokens <= 36 or 14336 <= tokens <= 16384)
+        and down.shape == (272, 8192)
+        and up.shape == (8192, 256)
+        and on_gfx906()
+    )
+    if wide_hc and tokens >= 14336:
+        projected = torch.mm(xn, down.T.contiguous())
+    elif gemv and 1 <= tokens <= 16:
         projected = _hc_gemv(xn, down)
     else:
         projected = rocm_unquantized_gemm_impl(xn, down)
-    lowrank = _hc_silu(projected[:, :rank], count)
+    lowrank = hc_silu(projected[:, :rank], count)
     workspace = None
     if tokens >= 256 and is_forward_context_available():
         workspace = get_forward_context().additional_kwargs.get("qwen4_hc_gate")
@@ -142,10 +155,18 @@ def _hc_decode_mix(
         and workspace.device == up.device
         and workspace.dtype == up.dtype
     ):
-        gate = torch.mm(lowrank, up.T, out=workspace[:tokens])
+        workspace = workspace[:tokens]
+    else:
+        workspace = None
+    # On gfx906, the NN tiles also win for the small-rank up projection
+    # during batched verification, including the cost of the transpose.
+    if wide_hc:
+        gate = torch.mm(lowrank, up.T.contiguous(), out=workspace)
+    elif workspace is not None:
+        gate = torch.mm(lowrank, up.T, out=workspace)
     else:
         gate = rocm_unquantized_gemm_impl(lowrank, up)
-    return state, _hc_gate_mix(xn, gate, count), projected[:, rank : rank + count]
+    return state, hc_gate_mix(xn, gate, count), projected[:, rank : rank + count]
 
 
 def _hc_decode_mix_fake(
@@ -191,8 +212,6 @@ def _hc_two_stage_combine_and_mix(
     hc_lowrank: int,
     max_tokens: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # The graph is compiled for a symbolic token count, so the choice between
-    # the skinny decode kernels and the Triton chain has to be made here.
     if 1 <= residual.shape[0] <= max_tokens:
         return rocm_aiter_ops.hc_two_stage_combine_and_mix(
             residual=residual,
@@ -206,45 +225,14 @@ def _hc_two_stage_combine_and_mix(
             eps=eps,
         )
 
-    out, xn = _hc_combine_norm(
+    out, xn = hc_combine_norm(
         residual, block_output, injection, norm_weight, eps, hc_count
     )
     down = rocm_unquantized_gemm_impl(xn, w_down_inject)
-    lowrank = _hc_silu(down[:, :hc_lowrank], hc_count)
+    lowrank = hc_silu(down[:, :hc_lowrank], hc_count)
     gate = rocm_unquantized_gemm_impl(lowrank, w_up)
-    block_input = _hc_gate_mix(xn, gate, hc_count)
+    block_input = hc_gate_mix(xn, gate, hc_count)
     return out, block_input, down[:, hc_lowrank : hc_lowrank + hc_count]
-
-
-def _hc_two_stage_combine_and_mix_fake(
-    residual: torch.Tensor,
-    block_output: torch.Tensor,
-    injection: torch.Tensor,
-    norm_weight: torch.Tensor,
-    w_down_inject: torch.Tensor,
-    w_down_inject_folded: torch.Tensor,
-    w_up: torch.Tensor,
-    eps: float,
-    hc_count: int,
-    hc_lowrank: int,
-    max_tokens: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Both paths return the injection as a column slice of the down output,
-    # and Inductor checks the real strides against these.
-    n, dim = residual.shape
-    down = residual.new_empty((n, w_down_inject.shape[0]))
-    return (
-        residual.new_empty(residual.shape),
-        residual.new_empty((n, dim // hc_count)),
-        down[:, hc_lowrank : hc_lowrank + hc_count],
-    )
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_hc_two_stage_combine_and_mix",
-    op_func=_hc_two_stage_combine_and_mix,
-    fake_impl=_hc_two_stage_combine_and_mix_fake,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -421,6 +409,79 @@ class GatedResidual(nn.Module):
 
         return hidden_states, block_input, injection
 
+    def prefill_tp2_mix(
+        self,
+        residual: torch.Tensor,
+        block: torch.Tensor,
+        injection: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Overlap TP2 reduction and gather with HC on disjoint token tiles.
+
+        Residual and injection stay local across layers. The TP projections
+        produce partial sums for all tokens and need all mixed rows back.
+        """
+        comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
+        main, side = current_stream(), aux_stream()
+        assert side is not None and comm is not None and not comm.disabled
+        tokens, width = block.shape
+        parts = 4 if tokens >= 14336 else 2
+        if tokens % 2:
+            block = torch.nn.functional.pad(block, (0, 0, 0, 1))
+        # Pair corresponding tiles of both ranks for each reduce-scatter.
+        # The last pair may be shorter, including a single padding row.
+        pairs = block.view(2, -1, width).chunk(parts, dim=1)
+        packed = [pair.contiguous() for pair in pairs]
+        reduced = [torch.empty_like(pair[0]) for pair in packed]
+        gathered = [torch.empty_like(pair) for pair in packed]
+        states = []
+        logits = []
+        # Retain each gather source until the main stream has joined the side
+        # stream, so the allocator cannot reuse it during the transfer.
+        mixed = []
+        side.wait_stream(main)
+        comm.reduce_scatter(reduced[0], packed[0], stream=side)
+        down = self.input_mix_weight_down_block_inject.weight.T.contiguous()
+        # On gfx906 the full-width up GEMM and the much shorter tile
+        # select different K reductions. Transpose the rank-256 activation
+        # instead of the weight to retain the full-batch FP16 result.
+        up = self.input_mix_weight_up.weight.T
+        if parts == 2:
+            up = up.contiguous()
+        start = 0
+        main.wait_stream(side)
+        for i, shard in enumerate(reduced):
+            if i + 1 < parts:
+                comm.reduce_scatter(reduced[i + 1], packed[i + 1], stream=side)
+            end = start + shard.shape[0]
+            state, xn = hc_combine_norm(
+                residual[start:end],
+                shard,
+                injection[start:end],
+                self.hc_norm.weight,
+                self.config.rms_norm_eps,
+                self.hc_count,
+            )
+            projected = torch.mm(xn, down)
+            lowrank = hc_silu(projected[:, : self.hc_lowrank], self.hc_count)
+            if parts == 4:
+                lowrank = lowrank.T.contiguous().T
+            gate = torch.mm(lowrank, up)
+            mixed.append(hc_gate_mix(xn, gate, self.hc_count))
+            # Join the next reduction before enqueueing this gather, so
+            # computing tile i+1 can overlap the transfer of tile i.
+            side.wait_stream(main)
+            main.wait_stream(side)
+            comm.all_gather(gathered[i], mixed[i], stream=side)
+            states.append(state)
+            rank = self.hc_lowrank
+            logits.append(projected[:, rank : rank + self.hc_count])
+            start = end
+        local_state = torch.cat(states)
+        local_injection = torch.cat(logits)
+        main.wait_stream(side)
+        full_input = torch.cat(gathered, dim=1).view(-1, width)[:tokens]
+        return local_state, full_input, local_injection
+
     def combine_and_mix(
         self,
         hidden_states: torch.Tensor,
@@ -447,7 +508,7 @@ class GatedResidual(nn.Module):
                 self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
             )
         ):
-            return torch.ops.vllm.qwen4_exp_hc_two_stage_combine_and_mix(
+            return _hc_two_stage_combine_and_mix(
                 hidden_states,
                 prev_block_output,
                 prev_injection,

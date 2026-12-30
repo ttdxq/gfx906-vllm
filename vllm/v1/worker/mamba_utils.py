@@ -11,6 +11,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncs,
     MambaStateCopyFuncsByType,
     get_conv_copy_spec,
+    get_positional_copy_spec,
     get_temporal_copy_spec,
     is_conv_state_dim_first,
 )
@@ -209,6 +210,7 @@ def _copy_mamba_state_block(
     TEMPORAL_TILES: tl.constexpr,
     SKIP_NULL_DESTINATION: tl.constexpr = False,
     NULL_DESTINATION_ID: tl.constexpr = NULL_BLOCK_ID,
+    checkpoint_blocks=None,
 ):
     """Copy one (layer, state-type) mamba state block between block columns.
 
@@ -219,6 +221,8 @@ def _copy_mamba_state_block(
       state[bt[dst_col], :conv_width - token_bias]`
     - temporal state: `token_bias` selects the accepted speculative column,
       `state[bt[src_col + token_bias]] -> state[bt[dst_col]]`
+    - positional state (conv_width < 0, `get_positional_copy_spec`): the
+      whole block as is, `state[bt[src_col]] -> state[bt[dst_col]]`
 
     The caller owns the decision logic (which columns, whether to copy); this
     device function only performs the byte copy for the given metadata slot.
@@ -247,7 +251,10 @@ def _copy_mamba_state_block(
     # Widen block ids to int64 before they reach `block_id * state_block_stride`
     # below: state_block_stride can exceed 2**31 bytes for large mamba caches,
     # and Triton would otherwise do the multiply in int32 and wrap.
-    dest_block_id = tl.load(block_table_base + dst_col).to(tl.int64)
+    if checkpoint_blocks is None:
+        dest_block_id = tl.load(block_table_base + dst_col).to(tl.int64)
+    else:
+        dest_block_id = tl.load(checkpoint_blocks + group_idx).to(tl.int64)
     if SKIP_NULL_DESTINATION and dest_block_id == NULL_DESTINATION_ID:
         return
     dst_addr = state_base_addr + dest_block_id * state_block_stride
@@ -347,10 +354,13 @@ def _copy_mamba_state_block(
             )
         return
 
-    # Temporal state: copy state[bt[src_col + token_bias]] -> state[bt[dst_col]]
+    # Temporal state: copy state[bt[src_col + token_bias]] -> state[bt[dst_col]];
+    # a positional state (conv_width < 0) holds every speculative token's entry
+    # in its one block, so it is copied from src_col whatever was accepted.
     # Body u64 range is partitioned across TEMPORAL_TILES CTAs to keep the
     # SMs filled at small batch.
-    actual_src_block_id = tl.load(block_table_base + src_col + token_bias).to(tl.int64)
+    src_bias = tl.where(conv_width < 0, 0, token_bias)
+    actual_src_block_id = tl.load(block_table_base + src_col + src_bias).to(tl.int64)
     src_addr = state_base_addr + actual_src_block_id * state_block_stride
     # Use natural block data size (inner_size * elem_size), NOT
     # state_block_stride which is the page stride and can exceed the
@@ -568,7 +578,7 @@ def preprocess_mamba_align_fused_kernel(
     tl.store(num_accepted_tokens_ptr + req_indices, 1, mask=mask & should_reset)
 
 
-@triton.jit(do_not_specialize=["num_reqs", "checkpoint_col"])
+@triton.jit(do_not_specialize=["num_reqs"])
 def precopy_mamba_align_fused_kernel(
     # Per-request-slot inputs (indexed by req_idx via idx_mapping), produced by
     # the V2 fused align preprocess kernel for the current step:
@@ -595,7 +605,7 @@ def precopy_mamba_align_fused_kernel(
     # TEMPORAL_TILES: see postprocess_mamba_fused_kernel. Default 1 preserves
     # the 2D-grid contract; > 1 requires a 3D grid.
     TEMPORAL_TILES: tl.constexpr = 1,
-    checkpoint_col=None,
+    checkpoint_blocks=None,
 ):
     """Pre-copy mamba state across block boundaries.
 
@@ -624,16 +634,14 @@ def precopy_mamba_align_fused_kernel(
 
     src_col = tl.load(src_col_ptr + req_idx)
     dst_col = tl.load(mamba_state_idx_ptr + req_idx)
-    if checkpoint_col is not None:
-        dst_col = checkpoint_col
     # Fresh state, or still writing the same block: kernels locate the initial
     # state in-block via num_accepted (preserved when no boundary is crossed),
     # so there is nothing to copy.
-    if src_col < 0 or src_col == dst_col:
+    if src_col < 0 or (checkpoint_blocks is None and src_col == dst_col):
         return
 
     token_bias = tl.load(token_bias_ptr + req_idx)
-    if checkpoint_col is not None:
+    if checkpoint_blocks is not None:
         token_bias = 0
     if ZERO_TEMPORAL_TOKEN_BIAS:
         conv_width = tl.load(state_conv_widths_ptr + state_idx)
@@ -658,7 +666,8 @@ def precopy_mamba_align_fused_kernel(
         COPY_BLOCK_SIZE,
         CONV_STATE_DIM_FIRST,
         TEMPORAL_TILES,
-        SKIP_NULL_DESTINATION=checkpoint_col is not None,
+        SKIP_NULL_DESTINATION=checkpoint_blocks is not None,
+        checkpoint_blocks=checkpoint_blocks,
     )
 
 
@@ -724,26 +733,39 @@ def validate_mamba_state_copy_funcs(
         )
 
 
+def _mamba2_ssm_scale_pages(spec: MambaSpec) -> int:
+    """Return 1 when a Mamba2 spec stores 8-bit SSM state with its scale page.
+
+    The FP32 `(heads, head_dim)` scale page directly follows the SSM state and
+    must move with it.
+    """
+    return int(
+        spec.mamba_type == MambaAttentionBackendEnum.MAMBA2
+        and spec.dtypes[1] in (torch.int8, torch.float8_e4m3fn)
+    )
+
+
 def _get_mamba_gpu_state_copy_funcs(
     spec: MambaSpec,
     layer: Any,
     copy_funcs: MambaStateCopyFuncsByType,
 ) -> MambaStateCopyFuncs:
     state_copy_funcs = copy_funcs[spec.mamba_type]
+    scale_pages = _mamba2_ssm_scale_pages(spec)
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
         if (
-            spec.mamba_type != MambaAttentionBackendEnum.MAMBA2
-            or len(spec.shapes) != 6
-            or len(spec.dtypes) != 6
+            len(spec.shapes) != 6 + scale_pages
+            or len(spec.dtypes) != len(spec.shapes)
             or state_copy_funcs != (get_conv_copy_spec, get_temporal_copy_spec)
         ):
             raise ValueError(
-                "ReplaySSM trackers require two canonical Mamba2 "
-                "states, three ring states and the ring trackers"
+                "ReplaySSM trackers require two canonical states, an optional "
+                "SSM scale page, three ring states and the ring trackers"
             )
-        # The rings and their trackers move together between block columns.
-        state_copy_funcs += (get_temporal_copy_spec,) * 4
-    return state_copy_funcs
+        # The scale page, the rings and their trackers move with the state
+        # between block columns.
+        return state_copy_funcs + (get_temporal_copy_spec,) * (4 + scale_pages)
+    return state_copy_funcs + (get_temporal_copy_spec,) * scale_pages
 
 
 @dataclasses.dataclass(slots=True)
@@ -905,7 +927,8 @@ class MambaSpecDecodeGPUContext:
         - state_inner_sizes: For conv states, elements per conv position (stride(1)),
           used to compute offset when slicing state[block, offset:]. For temporal
           states, this field is unused (set to 1).
-        - state_conv_widths: Conv dimension size for conv states, 0 for temporal states
+        - state_conv_widths: Conv dimension size for conv states, 0 for temporal
+          states, -1 for positional states (copied whole from the source block)
 
         The conv vs temporal state type is detected by inspecting the copy function
         name: functions containing "conv" are treated as conv states.
@@ -955,7 +978,7 @@ class MambaSpecDecodeGPUContext:
             f"expected {self.num_groups} block tables, got {len(block_tables)}"
         )
         replayssm_groups: list[tuple[list[Any], MambaSpec, torch.Tensor]] = []
-        has_baseline_layer = False
+        has_baseline_temporal_state = False
         for group_local_idx, mamba_group_id in enumerate(self.mamba_group_ids):
             kv_cache_group = kv_cache_config.kv_cache_groups[mamba_group_id]
             mixers: list[Any] = []
@@ -971,11 +994,17 @@ class MambaSpecDecodeGPUContext:
                     isinstance(attention, MambaBase)
                     and attention.use_replayssm_trackers
                 )
-                has_baseline_layer |= not uses_replayssm_trackers
+                # Tracker groups skip every layer's temporal-state copies, so the
+                # other Mamba layers may only hold conv states (e.g. a short conv
+                # that rolls back inside its widened conv window).
+                has_baseline_temporal_state |= (
+                    not uses_replayssm_trackers
+                    and get_temporal_copy_spec in state_copy_funcs
+                )
                 if uses_replayssm_trackers:
                     if len(kv_caches) != len(state_copy_funcs):
                         raise ValueError(
-                            "ReplaySSM trackers require six bound Mamba2 states"
+                            "ReplaySSM trackers require all bound cache states"
                         )
                     mixers.append(attention)
                 if len(kv_caches) < len(state_copy_funcs):
@@ -1003,9 +1032,10 @@ class MambaSpecDecodeGPUContext:
                     # Element size
                     self.state_elem_sizes[idx] = state.element_size()
 
-                    assert (
-                        copy_func is get_conv_copy_spec
-                        or copy_func is get_temporal_copy_spec
+                    assert copy_func in (
+                        get_conv_copy_spec,
+                        get_temporal_copy_spec,
+                        get_positional_copy_spec,
                     ), f"unexpected copy func: {copy_func}"
                     if copy_func is get_conv_copy_spec:
                         if state.dim() != 3:
@@ -1032,7 +1062,9 @@ class MambaSpecDecodeGPUContext:
                         # which gives the correct byte count even when the
                         # state tensor is as_strided with padded page strides
                         # (state_block_stride would be the page size, too big).
-                        self.state_conv_widths[idx] = 0
+                        self.state_conv_widths[idx] = (
+                            -1 if copy_func is get_positional_copy_spec else 0
+                        )
                         self.state_inner_sizes[idx] = (
                             state[0].numel() if state.dim() > 1 else 1
                         )
@@ -1072,9 +1104,10 @@ class MambaSpecDecodeGPUContext:
                 )
 
         assert idx == self.num_states
-        if replayssm_groups and has_baseline_layer:
+        if replayssm_groups and has_baseline_temporal_state:
             raise ValueError(
-                "mixed ReplaySSM tracker and baseline Mamba layers are unsupported"
+                "ReplaySSM trackers cannot mix with Mamba layers that keep a "
+                "temporal state without trackers"
             )
 
         # Cache per-group block-table base addresses and per-request stride.
@@ -1151,7 +1184,7 @@ class MambaSpecDecodeGPUContext:
         token_bias_gpu: torch.Tensor,
         idx_mapping: torch.Tensor | None,
         *,
-        checkpoint_col: int | None = None,
+        checkpoint_blocks: torch.Tensor | None = None,
     ) -> None:
         """Pre-copy each request's previous running block into its new window
         block before the forward pass (align boundary migration).
@@ -1163,13 +1196,13 @@ class MambaSpecDecodeGPUContext:
             token_bias_gpu: [max_reqs] accepted-token bias (num_accepted - 1).
             idx_mapping: optional [num_reqs] batch_idx -> req_state_idx.
                 None means batch order already equals request state order.
-            checkpoint_col: Copy a single split prefill's live state to this
-                logical checkpoint column when the scheduler allocated it.
+            checkpoint_blocks: Detached destination block per Mamba group for a
+                single split prefill. A null block leaves that group untouched.
 
         """
         if num_reqs == 0 or not self.is_initialized:
             return
-        assert checkpoint_col is None or num_reqs == 1
+        assert checkpoint_blocks is None or num_reqs == 1
         total_states = self.num_states
         grid = (num_reqs, total_states, _TEMPORAL_TILES)
         precopy_mamba_align_fused_kernel[grid](
@@ -1193,7 +1226,7 @@ class MambaSpecDecodeGPUContext:
             HAS_IDX_MAPPING=idx_mapping is not None,
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
-            checkpoint_col=checkpoint_col,
+            checkpoint_blocks=checkpoint_blocks,
         )
 
     def run_fused_postprocess_align(

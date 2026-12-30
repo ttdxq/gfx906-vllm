@@ -17,6 +17,7 @@ from vllm.config import (
     CUDAGraphMode,
     PassConfig,
 )
+from vllm.config.utils import is_runtime_default
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import is_torch_equal_or_newer
 
@@ -182,7 +183,7 @@ def run_model(
     model_kwargs = {"disable_custom_all_reduce": True, **model_kwargs}
 
     # No cudagraphs by default
-    if compilation_config.cudagraph_mode is None:
+    if is_runtime_default(compilation_config.cudagraph_mode):
         compilation_config.cudagraph_mode = CUDAGraphMode.NONE
 
     # V1 startup requires free_memory >= total * gpu_memory_utilization, so a

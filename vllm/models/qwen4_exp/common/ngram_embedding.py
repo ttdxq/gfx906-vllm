@@ -7,11 +7,14 @@ n-gram embedding table can be kept in pinned host memory and looked up through
 Unified Virtual Addressing on any CUDA-alike platform.
 """
 
+import mmap
 import threading
+import weakref
 from abc import ABC, abstractmethod
 from functools import partial
 from typing import ClassVar
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -23,6 +26,7 @@ from vllm.distributed import (
     get_etp_group,
     get_tp_group,
 )
+from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.forward_context import DPMetadata, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
@@ -56,9 +60,9 @@ from vllm.model_executor.parameter import (
 )
 from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_uva_available
-from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 from .ple import PLEVocabParallelEmbedding
 
@@ -329,7 +333,9 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
                 raise ValueError(
                     "A cached host PLE table must be pinned for UVA lookup."
                 )
-            layer._uva_weight = get_accelerator_view_from_cpu_tensor(layer.weight)
+            layer._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(
+                layer.weight
+            )
         if isinstance(layer, Qwen4ExpPLEEmbedding):
             layer.bind_file_shards()
 
@@ -543,7 +549,9 @@ class Qwen4ExpPLEGGUFEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         if layer.weight.numel() == 0:
             raise ValueError("GGUF PLE embedding table was not loaded")
         if isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding):
-            layer._uva_weight = get_accelerator_view_from_cpu_tensor(layer.weight)
+            layer._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(
+                layer.weight
+            )
         logger.info(
             "Loaded GGUF PLE table: type=%s, local_shape=%s, "
             "storage=%.2f GiB on %s, lookup_dtype=%s",
@@ -677,8 +685,10 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         )
         layer.register_parameter("weight_scale_2", weight_scale_2)
         if layer.weight_scale.is_pinned():
-            self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(
-                layer.weight_scale
+            self._uva_weight_scale = (
+                current_platform.get_accelerator_view_from_cpu_tensor(
+                    layer.weight_scale
+                )
             )
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
@@ -694,8 +704,10 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
                 raise ValueError(
                     "A cached host PLE weight scale must be pinned for UVA lookup."
                 )
-            self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(
-                layer.weight_scale
+            self._uva_weight_scale = (
+                current_platform.get_accelerator_view_from_cpu_tensor(
+                    layer.weight_scale
+                )
             )
         super().process_weights_after_loading(layer)
 
@@ -915,6 +927,57 @@ def _lookup_gguf_q4_0_ple_kernel(
     tl.store(output_ptr + row * EMBEDDING_DIM + dims, values, mask=dims < EMBEDDING_DIM)
 
 
+def _unregister_host_table(
+    cudart: CudaRTLibrary, mapping: mmap.mmap, pointer: int
+) -> None:
+    # Holds the mapping until CUDA has released the registration.
+    if cudart.cudaHostUnregister(pointer) != 0:
+        cudart.cudaGetLastError()
+        logger.warning("cudaHostUnregister of the PLE table failed")
+
+
+def _registered_host_table(
+    num_embeddings: int, embedding_dim: int, dtype: torch.dtype
+) -> torch.Tensor | None:
+    """Exact-size registered host table, or None to fall back to pin_memory=True.
+
+    The mapping is unregistered once the table and every view of it, including
+    the UVA view, are gone.
+    """
+    num_bytes = num_embeddings * embedding_dim * dtype.itemsize
+    if num_bytes == 0 or not current_platform.is_cuda_alike():
+        return None
+    try:
+        cudart = CudaRTLibrary()
+        mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        # A fork must not copy-on-write the pinned pages into the child.
+        mapping.madvise(mmap.MADV_DONTFORK)
+    except (AssertionError, AttributeError, OSError) as exc:
+        logger.warning_once("PLE table mapping failed (%s); using pin_memory.", exc)
+        return None
+    owner = np.frombuffer(mapping, dtype=np.uint8)
+    pointer = owner.ctypes.data
+    # Register, drain and unregister through one runtime handle.
+    if (result := cudart.cudaHostRegister(pointer, num_bytes)) != 0:
+        cudart.cudaGetLastError()
+        logger.warning_once(
+            "cudaHostRegister of the PLE table failed (error %d); using pin_memory.",
+            result,
+        )
+        return None
+    # Tensor views retain owner; its finalizer retains mapping until unregister.
+    finalizer = weakref.finalize(
+        owner, _unregister_host_table, cudart, mapping, pointer
+    )
+    finalizer.atexit = False  # type: ignore[misc]
+    table = torch.from_numpy(owner)
+    # The UVA view would otherwise silently use a private pinned copy.
+    if not table.is_pinned():
+        logger.warning_once("CUDA did not pin the PLE table; using pin_memory.")
+        return None
+    return table.view(dtype).view(num_embeddings, embedding_dim)
+
+
 class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
     """PLE table loaded into pinned CPU memory and looked up through UVA."""
 
@@ -948,11 +1011,10 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             data_parallel_rank=data_parallel_rank,
             reduce_results=reduce_results,
         )
-        self._uva_weight = (
-            get_accelerator_view_from_cpu_tensor(self.weight)
-            if not self.weight.is_meta and self.weight.numel()
-            else None
-        )
+        if not self.weight.is_meta:
+            self._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(
+                self.weight
+            )
         self._prefetch_stream: torch.cuda.Stream | None = None
         self._prefetch_buffer: torch.Tensor | None = None
         self._prefetch_alloc_lock = threading.Lock()
@@ -971,6 +1033,9 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             return torch.empty(
                 num_embeddings, embedding_dim, dtype=dtype, device="meta"
             )
+        table = _registered_host_table(num_embeddings, embedding_dim, dtype)
+        if table is not None:
+            return table
         host = torch.empty(
             num_embeddings,
             embedding_dim,

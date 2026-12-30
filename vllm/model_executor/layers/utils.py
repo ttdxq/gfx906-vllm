@@ -165,7 +165,9 @@ def _small_m_gemv_kernel(
 
 def _small_m_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     out = x.new_empty((x.shape[0], weight.shape[0]))
-    _small_m_gemv_kernel[(weight.shape[0], triton.cdiv(x.shape[0], 8))](
+    # Two or three complete tiles avoid masked reads for MTP verification.
+    tile = 6 if x.shape[0] in (12, 18) and weight.shape[1] >= 4096 else 8
+    _small_m_gemv_kernel[(weight.shape[0], triton.cdiv(x.shape[0], tile))](
         x,
         weight,
         out,
@@ -174,8 +176,8 @@ def _small_m_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         N=weight.shape[0],
         K=weight.shape[1],
         NUM_M=x.shape[0],
-        TILE_M=min(x.shape[0], 8),
-        MULTI_TILE=x.shape[0] > 8,
+        TILE_M=min(x.shape[0], tile),
+        MULTI_TILE=x.shape[0] > tile,
         BLOCK_K=triton.next_power_of_2(weight.shape[1]),
         num_warps=4,
         num_stages=1,
@@ -578,7 +580,10 @@ _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES = 256 * 1024 * 1024
 
 
 def _amd_l3_cache_bytes(cache_info: list | None = None) -> int | None:
-    """The GPU's L3 (memory-side) cache size in bytes, or None.
+    """The GPU's L3 (memory-side) cache size in bytes.
+
+    Returns 0 when the hardware has no level-3 data cache, and None when
+    the cache information cannot be read.
 
     The skinny-GEMM weight cap tracks this cache: past it a weight cannot
     stay resident, and the skinny kernel's cost at n activation rows (~n
@@ -605,17 +610,18 @@ def _amd_l3_cache_bytes(cache_info: list | None = None) -> int | None:
             "cache_properties", []
         ):
             return cache["cache_size"] * 1024  # amdsmi reports KB
-    return None
+    return 0
 
 
 @functools.lru_cache(maxsize=1)
-def _skinny_gemm_max_weight_bytes() -> int:
+def _skinny_gemm_max_weight_bytes() -> int | None:
     """Effective skinny-GEMM weight cap in bytes, evaluated once.
 
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES > 0 overrides; 0 (the default)
     derives the cap from the hardware L3 (memory-side) cache size,
     falling back to _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES where that cannot
-    be read. lmhead_skinny_guard_permits runs per decode step, so this is
+    be read. Hardware without a memory-side cache has no cache-derived
+    cap. lmhead_skinny_guard_permits runs per decode step, so this is
     computed on the first call only (env access in hot paths: #17067).
     Tests that change the env var or mock the hardware read must call
     cache_clear().
@@ -623,7 +629,10 @@ def _skinny_gemm_max_weight_bytes() -> int:
     env_bytes = envs.VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES
     if env_bytes > 0:
         return env_bytes
-    return _amd_l3_cache_bytes() or _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES
+    cache_bytes = _amd_l3_cache_bytes()
+    if cache_bytes == 0:
+        return None
+    return cache_bytes or _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES
 
 
 _skinny_guard_warned: set[tuple[tuple[int, ...], int]] = set()
@@ -640,20 +649,21 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     size, read from the hardware once at first use, 256 MiB on MI355X;
     see envs.py for what the cap controls and how to tune it) therefore
     skip the skinny path at 1 < n <= 5 and fall through to the generic
-    GEMM.
+    GEMM. Hardware without a memory-side cache has no cache-derived cap.
 
     n == 1 always keeps wvSplitK: the n=1 kernel variant shows no
     pathology on large weights, and its fall-through would be a numerics
     change with no speed win, so single-row calls stay on the stock path.
 
-    Returns True (keep wvSplitK) when n <= 1 or the weight is under the
-    cap; otherwise returns False after emitting a census WARNING (once per
-    (shape, n) per process) naming the redirected site.
+    Returns True (keep wvSplitK) when n <= 1, no automatic cap applies, or
+    the weight is under the cap; otherwise returns False after emitting a
+    census WARNING (once per (shape, n) per process) naming the redirected
+    site.
     """
     if n <= 1:
         return True
     max_bytes = _skinny_gemm_max_weight_bytes()
-    if weight.nbytes <= max_bytes:
+    if max_bytes is None or weight.nbytes <= max_bytes:
         return True
     key = (tuple(weight.shape), n)
     if key not in _skinny_guard_warned:
@@ -725,6 +735,10 @@ def _gfx906_unquantized_gemm_impl(
         and (
             (n <= 8 and (k >= 2048 or (k >= 512 and m >= 1024)))
             or use_gfx906_prefill_gemv(n, m, k)
+            # Both expert gates underfill rocBLAS tiles during batched
+            # verification. Preserve the GEMM reduction for longer prompts.
+            or (m == 256 and k == 2048)
+            or (m == 1 and k == 2048 and envs.VLLM_QWEN4EXP_SHARED_EXPERT_GATE_GEMV)
         )
     ):
         return _small_m_gemv(x_view, weight).view(*x.shape[:-1], m)
@@ -794,7 +808,8 @@ def rocm_unquantized_gemm_impl(
         x_view = x.reshape(-1, x.size(-1)).contiguous()
         return ops.wvSplitKrc(x_view, weight, cu_count, bias)
 
-    if use_aiter_triton_gemm(n, m, k, x.dtype):
+    # aiter's triton gemm_a16w16 only accepts 2D activations
+    if x.dim() == 2 and use_aiter_triton_gemm(n, m, k, x.dtype):
         from aiter.ops.triton.gemm_a16w16 import gemm_a16w16
 
         return gemm_a16w16(x, weight, bias)

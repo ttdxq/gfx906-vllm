@@ -733,6 +733,10 @@ def test_grouped_moe_prefill_tiles_match_legacy(qtype, block_size, tokens, top_k
         (13, 1024, 2048, 8),
         (13, 2048, 512, 1),
         (14, 2048, 512, 1),
+        (12, 512, 2048, 8),
+        (13, 512, 2048, 8),
+        (13, 2048, 256, 1),
+        (14, 2048, 256, 1),
     ],
 )
 @torch.inference_mode()
@@ -763,6 +767,13 @@ def test_large_kquant_moe_prefill_matches_smaller_batches(qtype, rows, cols, top
     for tile in (32, 64):
         actual = run(x, ids, tile)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    if gguf_layer.current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx906
+
+        if on_gfx906():
+            select = gguf_layer._gguf_moe_prefill_token_tile
+            assert select(x, qtype, ids.numel(), experts, rows) == 64
 
 
 @pytest.mark.parametrize(
@@ -1159,6 +1170,9 @@ def test_mmq_k_tail_ignores_adjacent_storage(qtype, cols, rows, num_tokens):
         (4160, 4096, 512),
         (8067, 1024, 2048),
         (8192, 1024, 2048),
+        (8193, 1024, 2048),
+        (16128, 6144, 2048),
+        (16384, 2048, 2048),
     ],
 )
 @torch.inference_mode()
@@ -1169,8 +1183,8 @@ def test_q8_0_mmq_full_tiles_match_partial_batch(tokens, rows, cols):
     packed = gguf.quantize(rng.standard_normal((rows, cols)).astype(np.float32), qtype)
     weight = torch.tensor(packed, device="cuda")
     torch.manual_seed(42)
-    # 8193 rows stay on the generic MMQ kernel and serve as exact reference.
-    ref_tokens = 8193
+    # Use the generic MMQ kernel just above the prefill tile limit.
+    ref_tokens = 16385
     x = torch.randn(ref_tokens, cols, device="cuda", dtype=torch.float16)
     x[::64].zero_()
     expected = ops.ggml_mul_mat_a8(weight, x, qtype, rows)[:tokens]

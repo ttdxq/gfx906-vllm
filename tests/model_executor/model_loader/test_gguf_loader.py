@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.config_utils import create_test_model_config
 from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -74,6 +75,40 @@ def test_single_projection_expert_mapping():
     mapping = RoutedExperts.build_expert_params_mapping("up_proj", "down_proj", None, 3)
     assert len(mapping) == 6
     assert {shard for _, _, _, shard in mapping} == {"w1", "w2"}
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_gguf_dense_expert_stacks(default_vllm_config, tmp_path, dtype):
+    from vllm.model_executor.model_loader.weight_utils import (
+        gguf_quant_weights_iterator,
+    )
+
+    model = tmp_path / "experts.gguf"
+    writer = gguf.GGUFWriter(model, "qwen2moe")
+    names = {}
+    width = 64
+    for proj in ("gate", "up", "down"):
+        name = f"blk.0.ffn_{proj}_exps.weight"
+        names[name] = f"model.layers.0.mlp.experts.0.{proj}_proj.weight"
+        shape = (9, 256, width) if proj == "down" else (9, width, 256)
+        writer.add_tensor(
+            name, np.broadcast_to(np.arange(shape[-1], dtype=dtype), shape).copy()
+        )
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    layer = _gguf_experts(1, 2, width)
+    weights = gguf_quant_weights_iterator(str(model), names)
+    relative = ((k.removeprefix(layer.layer_name + "."), v) for k, v in weights)
+    loaded = set(layer.load_weights(relative))
+    assert {"w13_qweight", "w2_qweight"} <= loaded
+    assert layer.w13_qweight.shape == (9, width, 256)
+    assert layer.w2_qweight.dtype == torch.float16
+    assert layer.w2_qweight.shape == (9, 256, width // 2)
+    expected = torch.arange(width // 2, width, dtype=torch.float16)
+    torch.testing.assert_close(layer.w2_qweight[0, 0].cpu(), expected)
 
 
 def test_gguf_expert_rejects_mixed_gate_up_encoding(default_vllm_config):
@@ -1090,3 +1125,360 @@ def test_qwen4_exp_mtp_gguf_preserves_dense_module_precision():
         "lm_head",
     ):
         assert is_layer_skipped_gguf(f"draft_model.{prefix}", draft.unquantized_modules)
+
+
+@pytest.mark.parametrize("arch", ["llama", "mistral"])
+@pytest.mark.parametrize("suffix", ["weight", "qweight"])
+def test_gguf_rope_row_order(arch, suffix):
+    config = create_test_model_config(
+        dict(
+            model_type=arch,
+            architectures=[
+                "LlamaForCausalLM" if arch == "llama" else "MistralForCausalLM"
+            ],
+            num_hidden_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+        )
+    )
+    adapter = gguf_adapters.get_weights_adapter(config)
+    names = adapter.build_name_map(config)
+    expected = {}
+    packed = {}
+    for proj, heads in (("q", 4), ("k", 2), ("v", 2)):
+        name = names[f"blk.0.attn_{proj}.weight"].removesuffix(".weight")
+        key = f"{name}.{suffix}"
+        weight = torch.arange(heads * 32 * 17).reshape(heads * 32, 17)
+        weight = weight.byte() if suffix == "qweight" else weight.float()
+        if suffix == "qweight":
+            type_key = f"{name}.qweight_type"
+            packed[type_key] = expected[type_key] = torch.tensor(8)
+        expected[key] = weight
+        packed[key] = (
+            weight.view(heads, 2, 16, 17).transpose(1, 2).reshape_as(weight)
+            if proj != "v"
+            else weight
+        )
+
+    actual = dict(adapter.transform_weights(iter(packed.items()), config))
+    assert actual.keys() == expected.keys()
+    for key, tensor in expected.items():
+        assert torch.equal(actual[key], tensor)
+
+
+@pytest.mark.parametrize(
+    "arch,model",
+    [
+        ("olmoe", "OlmoeForCausalLM"),
+        ("mellum", "MellumForCausalLM"),
+        ("minimax_m2", "MiniMaxM2ForCausalLM"),
+        ("qwen2_moe", "Qwen2MoeForCausalLM"),
+        ("qwen3_moe", "Qwen3MoeForCausalLM"),
+        ("deepseek_v2", "DeepseekV2ForCausalLM"),
+        ("deepseek_v3", "DeepseekV3ForCausalLM"),
+    ],
+)
+def test_gguf_stacked_expert_names(arch, model):
+    config = create_test_model_config(
+        dict(
+            model_type=arch,
+            architectures=[model],
+            num_hidden_layers=1,
+            first_k_dense_replace=0,
+            num_local_experts=4,
+            num_experts=4,
+            num_experts_per_tok=2,
+            n_routed_experts=4,
+        )
+    )
+    adapter = gguf_adapters.get_weights_adapter(config)
+    names = adapter.build_name_map(config)
+    minimax = arch == "minimax_m2"
+    block = "model.layers.0." + ("block_sparse_moe" if minimax else "mlp")
+    assert names["blk.0.ffn_gate_inp.weight"] == f"{block}.gate.weight"
+    if minimax:
+        assert names["blk.0.exp_probs_b.bias"] == f"{block}.e_score_correction_bias"
+    for proj, w in (("gate", "w1"), ("down", "w2"), ("up", "w3")):
+        leaf = w if minimax else f"{proj}_proj"
+        name = names[f"blk.0.ffn_{proj}_exps.weight"]
+        assert name == f"{block}.experts.0.{leaf}.weight"
+    stack = torch.zeros(4, 32, 34, dtype=torch.uint8)
+    key = names["blk.0.ffn_down_exps.weight"].removesuffix(".weight") + ".qweight"
+    [(loaded_name, loaded_stack)] = adapter.transform_weights([(key, stack)], config)
+    assert loaded_name == key
+    assert loaded_stack is stack
+
+
+@pytest.mark.parametrize("explicit", [None, False, True])
+def test_gguf_qwen3_moe_norm_topk_prob(tmp_path, explicit):
+    from transformers import Qwen3MoeConfig
+
+    from vllm.config import ModelConfig
+
+    model = tmp_path / "model.gguf"
+    writer = gguf.GGUFWriter(model, "qwen3moe")
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.close()
+    config = Qwen3MoeConfig(architectures=["Qwen3MoeForCausalLM"]).to_dict()
+    if explicit is None:
+        config.pop("norm_topk_prob")
+    else:
+        config["norm_topk_prob"] = explicit
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    actual = ModelConfig(
+        model=str(model), hf_config_path=str(tmp_path), skip_tokenizer_init=True
+    )
+    assert actual.hf_config.norm_topk_prob is (explicit is not False)
+
+
+@pytest.mark.parametrize("has_head", [True, False])
+def test_gguf_embedding_metadata_across_shards(tmp_path, has_head):
+    from transformers import Gemma3Config, Gemma3TextConfig
+
+    from vllm.transformers_utils.gguf_utils import maybe_patch_hf_config_from_gguf
+
+    config = Gemma3Config(
+        text_config=Gemma3TextConfig(vocab_size=4, tie_word_embeddings=has_head)
+    )
+    matrix = np.zeros((8, 32), dtype=np.float16)
+    first = tmp_path / "model-00001-of-00002.gguf"
+    second = tmp_path / "model-00002-of-00002.gguf"
+    for path in (first, second):
+        writer = gguf.GGUFWriter(path, "gemma3")
+        if path == first:
+            writer.add_token_list(list("abcdefgh"))
+            writer.add_tensor("token_embd.weight", matrix)
+        elif has_head:
+            writer.add_tensor("output.weight", matrix)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+    actual = maybe_patch_hf_config_from_gguf(str(first), config)
+    assert actual.text_config.vocab_size == 8
+    assert actual.text_config.tie_word_embeddings == (not has_head)
+    assert actual.tie_word_embeddings == (not has_head)
+
+
+def test_gguf_gemma3_norm():
+    config = create_test_model_config(
+        dict(
+            model_type="gemma3_text",
+            architectures=["Gemma3ForCausalLM"],
+            num_hidden_layers=1,
+        )
+    )
+    adapter = gguf_adapters.get_weights_adapter(config)
+    names = adapter.build_name_map(config)
+    weights = [
+        (names[k], torch.ones(4))
+        for k in (
+            "output_norm.weight",
+            "blk.0.attn_q_norm.weight",
+            "blk.0.ffn_gate.weight",
+        )
+    ]
+    norm, q_norm, gate = adapter.transform_weights(iter(weights), config)
+    assert torch.equal(norm[1], torch.zeros(4))
+    assert torch.equal(q_norm[1], torch.zeros(4))
+    assert torch.equal(gate[1], torch.ones(4))
+
+
+def test_gguf_gemma3_projector(tmp_path):
+    from transformers import Gemma3Config, Gemma3TextConfig
+
+    from vllm.config import ModelConfig
+    from vllm.model_executor.model_loader.weight_utils import (
+        gguf_quant_weights_iterator,
+    )
+
+    Gemma3Config(
+        text_config=Gemma3TextConfig(num_hidden_layers=1),
+        mm_tokens_per_image=4,
+        image_token_index=42,
+        architectures=["Gemma3ForConditionalGeneration"],
+    ).save_pretrained(tmp_path)
+    model = tmp_path / "gemma3.gguf"
+    writer = gguf.GGUFWriter(model, "gemma3")
+    writer.add_block_count(1)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.close()
+    kwargs = dict(model=str(model), tokenizer=str(tmp_path), skip_tokenizer_init=True)
+    assert ModelConfig(**kwargs).architecture == "Gemma3ForCausalLM"
+    mmproj = tmp_path / "mmproj-F16.gguf"
+    writer = gguf.GGUFWriter(mmproj, "clip")
+    writer.add_string(gguf.Keys.Clip.PROJECTOR_TYPE, "gemma3")
+    for key, value in {
+        "embedding_length": 32,
+        "feed_forward_length": 64,
+        "block_count": 1,
+        "attention.head_count": 2,
+        "image_size": 32,
+        "patch_size": 8,
+    }.items():
+        writer.add_uint32(f"clip.vision.{key}", value)
+    writer.add_float32("clip.vision.attention.layer_norm_epsilon", 1e-6)
+    for name in ("v.post_ln.weight", "mm.soft_emb_norm.weight"):
+        writer.add_tensor(name, np.ones(32, dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    config = ModelConfig(**kwargs)
+    assert config.hf_config.mm_tokens_per_image == 4
+    assert config.hf_config.image_token_index == 42
+    adapter = gguf_adapters.get_weights_adapter(config)
+    names = adapter.build_name_map(config)
+    assert names["token_embd.weight"] == "language_model.model.embed_tokens.weight"
+    assert names["v.blk.0.ffn_down.weight"].endswith(".mlp.fc1.weight")
+    assert names["v.blk.0.ffn_up.weight"].endswith(".mlp.fc2.weight")
+    weights = dict(
+        adapter.transform_mmproj_weights(
+            gguf_quant_weights_iterator(str(mmproj), names), config, names, mmproj
+        )
+    )
+    assert torch.equal(
+        weights["vision_tower.vision_model.post_layernorm.weight"], torch.ones(32)
+    )
+    assert torch.equal(
+        weights["multi_modal_projector.mm_soft_emb_norm.weight"], torch.zeros(32)
+    )
+    text = ModelConfig(**kwargs, language_model_only=True)
+    assert text.architecture == "Gemma3ForCausalLM"
+    assert (
+        adapter.build_name_map(text)["token_embd.weight"] == "model.embed_tokens.weight"
+    )
+
+
+def test_gguf_gpt2_conv1d_layout():
+    config = create_test_model_config(
+        dict(model_type="gpt2", architectures=["GPT2LMHeadModel"], n_layer=1)
+    )
+    adapter = gguf_adapters.get_weights_adapter(config)
+    name = "transformer.h.0.attn.c_attn"
+    dense = torch.arange(24).view(6, 4).float()
+    packed = torch.zeros(6, 34, dtype=torch.uint8)
+    weights = [(f"{name}.weight", dense), (f"{name}.qweight", packed)]
+    actual = dict(adapter.transform_weights(weights, config))
+    assert torch.equal(actual[f"{name}.weight"], dense.T)
+    assert actual[f"{name}.qweight"] is packed
+
+
+def test_gguf_batched_projection(default_vllm_config):
+    layer = linear.ReplicatedLinear(
+        32, 16, bias=False, quant_config=GGUFConfig(), disable_tp=True
+    )
+    weight = torch.arange(512, dtype=torch.float32).view(16, 32)
+    layer.weight_loader(layer.qweight_type, torch.tensor(gguf.GGMLQuantizationType.F32))
+    layer.weight_loader(layer.qweight, weight)
+    layer.quant_method.process_weights_after_loading(layer)
+    x = torch.arange(192, dtype=torch.float32).reshape(3, 2, 32).transpose(0, 1)
+    for value in (x, x.contiguous(), x[:0]):
+        actual = layer.quant_method.apply(layer, value)
+        assert torch.equal(actual, value @ weight.T)
+        assert torch.equal(layer(value)[0], actual)
+
+
+@pytest.mark.parametrize("rows", [2, 64])
+def test_gguf_mla_strided_kv_projection(default_vllm_config, rows):
+    """The cache stores 64 RoPE columns after each 512-wide latent row."""
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    rng = np.random.default_rng(123)
+    weights = rng.standard_normal((256, 512), dtype=np.float32)
+    with torch.device("cuda"):
+        layer = linear.ReplicatedLinear(
+            512,
+            256,
+            bias=False,
+            quant_config=GGUFConfig(),
+            params_dtype=torch.float16,
+            disable_tp=True,
+        )
+        layer.weight_loader(layer.qweight_type, torch.tensor(qtype))
+        layer.weight_loader(
+            layer.qweight, torch.tensor(gguf.quants.quantize(weights, qtype))
+        )
+        layer.quant_method.process_weights_after_loading(layer)
+        cache = torch.tensor(rng.standard_normal((rows, 576)), dtype=torch.float16)
+        latent = cache[:, :512]
+        expected = layer(latent.contiguous())[0].clone()
+        assert torch.equal(layer(latent)[0], expected)
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_gguf_tied_head(default_vllm_config, bias):
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+
+    config = GGUFConfig()
+    embedding = VocabParallelEmbedding(64, 32, quant_config=config, disable_tp=True)
+    head = ParallelLMHead(64, 32, bias=bias, quant_config=config, disable_tp=True)
+    original_bias = head.bias
+    tied = head.tie_weights(embedding)
+    assert tied.bias is original_bias
+    assert tied.qweight is embedding.qweight
+    assert tied.qweight_type is embedding.qweight_type
+
+
+def test_gguf_llama_f16_logprobs(tmp_path, vllm_runner):
+    """Load a local GQA checkpoint and compare the full next-token distribution."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from vllm import SamplingParams
+
+    config = LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        vocab_size=256,
+        hidden_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=256,
+    )
+    # The companion config predates the extended vocabulary and separate head.
+    companion = LlamaConfig.from_dict(config.to_dict())
+    companion.vocab_size = 128
+    companion.tie_word_embeddings = True
+    companion.save_pretrained(tmp_path)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(123)
+        model = LlamaForCausalLM(config).eval()
+    path = tmp_path / "llama.gguf"
+    writer = gguf.GGUFWriter(path, "llama")
+    names = gguf.get_tensor_name_map(gguf.MODEL_ARCH.LLAMA, 1)
+    for name, weight in model.state_dict().items():
+        key = names.get_name(name, try_suffixes=(".weight",))
+        assert key is not None
+        if key in ("blk.0.attn_q.weight", "blk.0.attn_k.weight"):
+            heads = 4 if key == "blk.0.attn_q.weight" else 2
+            weight = weight.view(heads, 2, 16, 128).transpose(1, 2).reshape_as(weight)
+        writer.add_tensor(key, weight.half().numpy())
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    prompt = [1, 30, 41, 18, 76, 34, 60]
+    with torch.no_grad():
+        expected = model(torch.tensor([prompt])).logits[0, -1].log_softmax(-1)
+    with vllm_runner(
+        str(path),
+        hf_config_path=str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="half",
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.3,
+        max_logprobs=config.vocab_size,
+    ) as runner:
+        params = SamplingParams(temperature=0, max_tokens=1, logprobs=config.vocab_size)
+        _, logprobs = runner.generate([prompt], params, return_logprobs=True)
+    actual = torch.tensor([logprobs[0][0][i].logprob for i in range(config.vocab_size)])
+    torch.testing.assert_close(actual, expected, atol=0.002, rtol=0)

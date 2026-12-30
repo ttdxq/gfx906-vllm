@@ -14,6 +14,7 @@ from torch import nn
 from transformers import Qwen4ExpTextConfig
 
 from vllm import _custom_ops as ops
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CompilationMode,
     CUDAGraphMode,
@@ -92,11 +93,13 @@ from ..common.qsa_indexer import (
     QSAIndexerMetadata,
     qsa_kv_cache_dtype,
 )
+from .ops.hc import hc_gate_mix
 from .qsa_indexer import QSAIndexer
 
 
 class _CacheOnlyPrefillComplete(Exception):
     """Internal early exit once cache-only MTP prefill finishes KV/index writes."""
+
 
 _QSA_ROPE_CACHE: WeakValueDictionary[tuple[Any, ...], RotaryEmbedding] = (
     WeakValueDictionary()
@@ -677,7 +680,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             output = torch.empty_like(query)
         else:
             rows = None
-        if cache.all_context_pages_resident and decodes < query.shape[0]:
+        if cache.all_context_pages_on_device and decodes < query.shape[0]:
             states = runtime.request_state_indices[requests.long()]
             self._attend(
                 layer,
@@ -970,7 +973,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         spec_config = vllm_config.speculative_config
         target_config = (
-            spec_config and spec_config.target_model_config
+            spec_config.target_model_config if spec_config is not None else None
         ) or model_config
         mm_config = target_config.multimodal_config
         rope_factor = mrope_positions_factor(vllm_config)
@@ -1159,6 +1162,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         return FullAttentionManager.layer_config(spec)
 
+    @eager_break_during_capture
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,
@@ -1357,51 +1361,63 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         projected, _ = self.o_proj(output)
         return projected
 
+    def attend_gated(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The fused-prepare path up to the output gate: (attention output, gate
+        logits), both [tokens, heads * head_dim]; forward applies
+        o_proj(output * sigmoid(gate))."""
+        assert self.use_fused_qsa_prepare
+        qkv, _ = self.qkv_proj(hidden_states)
+        num_tokens = hidden_states.shape[0]
+        # Norm/RoPE/gate and the K/V cache write happen inside the QSA run.
+        attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
+        gate = torch.empty_like(attn_output)
+        if torch.compiler.is_compiling():
+            torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
+                hidden_states,
+                positions,
+                qkv,
+                attn_output,
+                gate,
+                _encode_layer_name(self.layer_name),
+            )
+        else:
+            self._run_qsa(
+                hidden_states,
+                positions,
+                None,
+                None,
+                None,
+                attn_output,
+                qkv=qkv,
+                gate=gate,
+            )
+        return attn_output.view(num_tokens, -1), gate.view(num_tokens, -1)
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        *,
+        fused_gate: bool = False,
     ) -> torch.Tensor:
+        if self.use_fused_qsa_prepare:
+            flat_output, gate = self.attend_gated(positions, hidden_states)
+            if fused_gate:
+                return self.o_proj(hc_gate_mix(flat_output, gate, 1))[0]
+            return self._project_output(flat_output, gate)
         qkv, _ = self.qkv_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
-        encoded_layer_name = _encode_layer_name(self.layer_name)
-        if self.use_fused_qsa_prepare:
-            # Norm/RoPE/gate and the K/V cache write happen inside the op.
-            attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
-            gate = torch.empty_like(attn_output)
-            if current_platform.opaque_attention_op() and not (
-                self._direct_eager_attention
-                and not torch.compiler.is_compiling()
-                and type(qkv) is torch.Tensor
-                and qkv.is_cuda
-                and qkv.is_inference()
-            ):
-                torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
-                    hidden_states,
-                    positions,
-                    qkv,
-                    attn_output,
-                    gate,
-                    encoded_layer_name,
-                )
-            else:
-                qwen4_exp_qsa_prepare_with_output(
-                    hidden_states,
-                    positions,
-                    qkv,
-                    attn_output,
-                    gate,
-                    encoded_layer_name,
-                )
-            flat_output = attn_output.view(num_tokens, -1)
-            return self._project_output(flat_output, gate.view(num_tokens, -1))
 
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         query = q.view(num_tokens, self.num_heads, self.head_dim)
         key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
         attn_output = torch.empty_like(query)
-        if current_platform.opaque_attention_op():
+        if torch.compiler.is_compiling():
             torch.ops.vllm.qwen4_exp_qsa_with_output(
                 hidden_states,
                 positions,
@@ -1409,18 +1425,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 key,
                 value,
                 attn_output,
-                encoded_layer_name,
+                _encode_layer_name(self.layer_name),
             )
         else:
-            qwen4_exp_qsa_with_output(
-                hidden_states,
-                positions,
-                query,
-                key,
-                value,
-                attn_output,
-                encoded_layer_name,
-            )
+            self._run_qsa(hidden_states, positions, query, key, value, attn_output)
         flat_output = attn_output.view(num_tokens, -1)
         return self._project_output(flat_output, gate)
 

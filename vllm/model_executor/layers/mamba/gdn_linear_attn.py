@@ -276,6 +276,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         create_in_proj_ba: bool = True,
         gqa_interleaved_layout=False,
         use_chunk_prefill_on_gfx906: bool = False,
+        reduce_results: bool = True,
     ) -> None:
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -399,6 +400,7 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
             bias=False,
             input_is_parallel=True,
             quant_config=quant_config,
+            reduce_results=reduce_results,
             prefix=f"{prefix}.out_proj",
         )
 
@@ -613,6 +615,8 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         self,
         hidden_states: torch.Tensor,
         output: torch.Tensor | None = None,
+        *,
+        fused_norm: bool = False,
     ):
         num_tokens = hidden_states.size(0)
         grouped = None
@@ -754,7 +758,11 @@ class GatedDeltaNetAttention(nn.Module, MambaBase):
         z_shape_og = z.shape
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
         z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
+        if fused_norm:
+            # Eager TP2 prefill needs the same row reduction as compiled GDN.
+            core_attn_out = self.norm.forward_cuda(core_attn_out, z)
+        else:
+            core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         projected, _ = self.out_proj(core_attn_out)

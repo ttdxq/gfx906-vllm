@@ -20,15 +20,17 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+    RoutedExpertsSink,
+)
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
-from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     resolve_quant_method,
 )
-from vllm.model_executor.utils import copy_weight_
+from vllm.model_executor.utils import copy_weight_, kernel_parameters
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -85,7 +87,7 @@ class RoutedExperts(PluggableLayer):
     - Executing routed experts via quant_method.apply()
     """
 
-    # Hash-routing table, owned by the gate; set by FusedMoEFactory.
+    # Hash-routing table, owned by the gate.
     hash_indices_table: torch.Tensor | None = None
 
     def __init__(
@@ -125,6 +127,13 @@ class RoutedExperts(PluggableLayer):
         self.ckpt_gate_proj_name = ckpt_gate_proj_name
         self.ckpt_down_proj_name = ckpt_down_proj_name
         self.ckpt_up_proj_name = ckpt_up_proj_name
+        if moe_config.is_act_and_mul == (ckpt_up_proj_name is None):
+            raise ValueError(
+                f"{layer_name}: ckpt_up_proj_name={ckpt_up_proj_name!r} is "
+                f"inconsistent with activation {moe_config.activation.value!r}. "
+                "Gated MoE needs an up projection name; non-gated MoE must "
+                "pass None."
+            )
         self.is_fused_checkpoint_transposed = is_fused_checkpoint_transposed
         self.expert_map_manager = expert_map_manager
         self.hidden_size = moe_config.hidden_dim
@@ -152,9 +161,11 @@ class RoutedExperts(PluggableLayer):
         self.swiglu_alpha = swiglu_alpha
         self.swiglu_beta = swiglu_beta
         self.e_score_correction_bias = e_score_correction_bias
+        # Set by bind_routed_experts_capturer for monolithic kernels.
+        self.routing_sink: RoutedExpertsSink | None = None
         self.apply_router_weight_on_input = apply_router_weight_on_input
-        self.hash_indices_table = hash_indices_table
-        self._fused_shared_expert_quantizer = self._get_fused_shared_expert_quantizer()
+        # The gate owns this Parameter: keep it out of this module's parameters.
+        object.__setattr__(self, "hash_indices_table", hash_indices_table)
         # End random parameters
         self._loaded_expert_biases: set[str] = set()
 
@@ -163,6 +174,26 @@ class RoutedExperts(PluggableLayer):
             self.quant_config,
             self.moe_config,
         )
+
+        # Only set when FSE go through online quantization, with pre-quantized routed.
+        self.shared_expert_online_loader = None
+        online_config = getattr(self.quant_config, "online_quantization_config", None)
+        if (
+            online_config is not None
+            and self.expert_map_manager.num_fused_shared_experts > 0
+        ):
+            from vllm.model_executor.layers.quantization.online.shared_expert import (
+                OnlineSharedExpertLoader,
+            )
+
+            self.shared_expert_online_loader = OnlineSharedExpertLoader(
+                self.quant_config,
+                online_config,
+                self.quant_method,
+                self.moe_config.shared_expert_prefix,
+                self.moe_config.num_logical_experts,
+                self.expert_map_manager.num_fused_shared_experts,
+            )
 
         # Round up hidden size and update moe_config.
         # TODO: move roundup to _get_quant_method?
@@ -208,7 +239,10 @@ class RoutedExperts(PluggableLayer):
 
         self.quant_method.create_weights(layer=self, **moe_quant_params)
 
-        self.lora_base_layer_prefix = ""
+        loader = self.shared_expert_online_loader
+        if loader is not None and loader.stages_shared_experts:
+            loader.create_staging(self, params_dtype, weight_loader=self.weight_loader)
+
         self._flag_padding_for_reload()
 
     def _flag_padding_for_reload(self) -> None:
@@ -652,31 +686,6 @@ class RoutedExperts(PluggableLayer):
         # _to_scalar's reshape(()) would reject the size-2 weight_shape.
         param_data[expert_id] = loaded_weight
 
-    def _get_fused_shared_expert_quantizer(
-        self,
-    ) -> Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None:
-        """Return the quantizer for an online-quantized fused shared expert."""
-        online_config = getattr(self.quant_config, "online_quantization_config", None)
-        prefix = self.moe_config.shared_expert_prefix
-        if (
-            online_config is None
-            or prefix is None
-            or self.expert_map_manager.num_fused_shared_experts == 0
-        ):
-            return None
-        # FSE compatibility checks require every shared-expert projection to
-        # use the routed experts' weight key.
-        resolved = online_config.resolve_quant_method_cls(
-            LinearBase, f"{prefix}.down_proj"
-        )
-        if resolved is None:
-            return None
-        from vllm.model_executor.layers.quantization.online.base import (
-            ONLINE_SHARED_EXPERT_QUANTIZERS,
-        )
-
-        return ONLINE_SHARED_EXPERT_QUANTIZERS[resolved[3].weight]
-
     @overload
     def weight_loader(
         self,
@@ -754,10 +763,23 @@ class RoutedExperts(PluggableLayer):
                 copy_weight_(param.data[:, :dim1, :dim2], loaded_weight)
             return True if return_success else None
 
-        base_quant_method = (
-            getattr(self.quant_method, "requantization_source", None)
-            or self.quant_method
+        from vllm.model_executor.layers.quantization.online.moe_base import (
+            OnlineMoEMethodBase,
         )
+
+        base_quant_method = self.quant_method
+
+        # In case online MOE re-quantization is used, loading is handled
+        # by the original quant method.
+        if (
+            isinstance(base_quant_method, OnlineMoEMethodBase)
+            and base_quant_method.requantization_source is not None
+        ):
+            assert isinstance(
+                base_quant_method.requantization_source, FusedMoEMethodBase
+            )
+            base_quant_method = base_quant_method.requantization_source
+
         quant_method_name = base_quant_method.__class__.__name__
         global_expert_id = expert_id
         num_global_experts = (
@@ -785,39 +807,23 @@ class RoutedExperts(PluggableLayer):
         if expert_id == -1 and not use_global_sf:
             # Failed to load this param since it's not local to this rank
             return False if return_success else None
-
-        # A full-precision fused shared expert is quantized into the checkpoint
-        # layout, then loaded like a pre-quantized expert weight and scale.
-        if (
-            self._fused_shared_expert_quantizer is not None
-            and self.moe_config.num_logical_experts
-            <= global_expert_id
-            < self.moe_config.num_logical_experts
-            + self.expert_map_manager.num_fused_shared_experts
-            and weight_name.endswith("_weight")
-            and loaded_weight.is_floating_point()
-            and loaded_weight.dtype != param.dtype
-        ):
-            weight, weight_scale = self._fused_shared_expert_quantizer(
-                loaded_weight.to(self.moe_config.device)
-            )
-            stem = "w2" if shard_id == "w2" else "w13"
-            self.weight_loader(
-                getattr(self, f"{stem}_weight_scale"),
-                weight_scale,
-                f"{weight_name}_scale",
-                shard_id,
-                global_expert_id,
-                return_success=True,
-            )
-            loaded = self.weight_loader(
-                param, weight, weight_name, shard_id, global_expert_id, True
-            )
-            return loaded if return_success else None
         # Hereafter, `expert_id` is local physical id
 
+        if self.shared_expert_online_loader is not None:
+            param, expert_id, loaded = self.shared_expert_online_loader.load(
+                self,
+                param,
+                loaded_weight,
+                weight_name,
+                shard_id,
+                global_expert_id,
+                expert_id,
+            )
+            if loaded is not None:
+                return loaded if return_success else None
+
         # is_transposed: if the dim to shard the weight
-        # should be flipped. Required by GPTQ, compressed-tensors
+        # should be flipped. Required by GPTQ/AWQ (K-first format).
         # should be whatever dimension intermediate_size_per_partition is
         is_transposed = getattr(param, "is_transposed", False)
 
@@ -923,7 +929,7 @@ class RoutedExperts(PluggableLayer):
         if "ModelOpt" in quant_method_name:
             # Determine per-tensor weight scale patterns based on variant
             # Use the dedicated method instead of brittle string matching
-            uses_weight_scale_2 = self.quant_method.uses_weight_scale_2_pattern()
+            uses_weight_scale_2 = base_quant_method.uses_weight_scale_2_pattern()
             quant_method = getattr(param, "quant_method", None)
 
             # Call _load_per_tensor_weight_scale() to load per-tensor (scalar)
@@ -1002,7 +1008,7 @@ class RoutedExperts(PluggableLayer):
                 FusedMoeWeightScaleSupported.GROUP.value,
                 FusedMoeWeightScaleSupported.BLOCK.value,
             ]:
-                scale_refine = getattr(self.quant_method, "weight_scale_refine", None)
+                scale_refine = getattr(base_quant_method, "weight_scale_refine", None)
                 if (
                     quant_method == FusedMoeWeightScaleSupported.BLOCK.value
                     and scale_refine is not None
@@ -1062,39 +1068,43 @@ class RoutedExperts(PluggableLayer):
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
-        # Checkpoint names do not depend on LoRA wrapping: match plain names
-        # and drop PEFT's `base_layer` segment from incoming ones.
-        expert_mapping = [
-            (param, weight.replace(".base_layer.", "."), expert, shard)
-            for param, weight, expert, shard in self.get_expert_mapping(
-                include_fused=True
-            )
-        ]
+        expert_mapping = self.get_expert_mapping(include_fused=True)
         mapping_by_expert = _index_expert_mapping(expert_mapping)
         quant_method = getattr(self, "quant_method", None)
         source_method = getattr(quant_method, "requantization_source", None)
 
         for expert_name, loaded_weight in weights:
+            # checkpoint names do not depend on LoRA wrapping; accept PEFT's too
             qual_name = f"{self.layer_name}.{expert_name.replace('.base_layer.', '.')}"
+            has_single_experts_component = qual_name.count("experts.") == 1
             expert_key = qual_name.partition("experts.")[2].partition(".")[0]
             named_expert = (
                 mapping_by_expert.get(expert_key)
-                if qual_name.count("experts.") == 1
+                if has_single_experts_component
                 else None
+            )
+            # Checkpoint tensors may stack every expert under the module
+            # name without a per-expert index (``experts.gate_up_proj...``);
+            # they carry all experts in one tensor whatever their rank.
+            is_module_fused = has_single_experts_component and not (
+                expert_key.isdecimal()
             )
             # Encoded per-expert [N, K / block_size, bytes_per_block] weights
             # have the same rank as fused [E, N, K] weights. An explicit expert
             # name identifies the per-expert layout without treating N as E.
-            is_fused = loaded_weight.dim() == 3 and named_expert is None
+            is_fused = named_expert is None and (
+                loaded_weight.dim() == 3 or is_module_fused
+            )
             # Fused tensors and ambiguous names keep the full mapping.
             candidates = expert_mapping
-            if not is_fused and qual_name.count("experts.") == 1:
+            if not is_fused and has_single_experts_component:
                 candidates = named_expert or expert_mapping
 
             matched = False
             for param_name, weight_name, expert_id, shard_id in candidates:
                 if weight_name not in qual_name:
                     if matched and is_fused:
+                        # Fused tensors use the first contiguous run of matches.
                         break
                     continue
                 matched = True
@@ -1114,7 +1124,19 @@ class RoutedExperts(PluggableLayer):
                     and not _uses_global_input_scale(source_method, weight_name)
                 ):
                     continue
+                # Stacked MoNE checkpoints use gate_up_proj.weight_packed.
+                # Mapping gate_up_proj to w13_weight leaves an extra "weight.":
+                # w13_weight.weight_packed must become w13_weight_packed.
+                # Fused biases still require the model's weight mapper.
+                if not weight_name.endswith(".bias"):
+                    weight_name = weight_name.replace(".w13_weight.", ".w13_").replace(
+                        ".w2_weight.", ".w2_"
+                    )
                 param_name = weight_name.removeprefix(f"{self.layer_name}.")
+                if self.shared_expert_online_loader is not None:
+                    param_name = self.shared_expert_online_loader.redirect_param_name(
+                        param_name, shard_id, expert_id
+                    )
                 param = getattr(self, param_name, None)
                 if param is None:
                     if param_name.endswith(("w13_bias", "w2_bias")):
@@ -1156,7 +1178,7 @@ class RoutedExperts(PluggableLayer):
                         loaded_weight,
                         self.is_fused_checkpoint_transposed and uses_weight_layout,
                     )
-                    if shard_id in {"w1", "w3"}:
+                    if shard_id in {"w1", "w3"} and self.moe_config.is_act_and_mul:
                         # Repurpose expert_id for deconcatenating w1 and w3
                         experts_shard = fused_weight.chunk(2, dim=1)[expert_id]
                     else:
@@ -1176,6 +1198,16 @@ class RoutedExperts(PluggableLayer):
 
                 # Unified loading logic for fused and non-fused experts
                 loaded_experts = experts_shard.unbind()
+                if is_fused:
+                    # Redundant physical experts replicate their logical one.
+                    physical_to_logical = (
+                        EplbState.build_initial_global_physical_to_logical_map(
+                            len(loaded_experts),
+                            self.moe_config.num_experts
+                            - self.moe_config.num_logical_experts,
+                        )
+                    )
+                    loaded_experts = [loaded_experts[i] for i in physical_to_logical]
                 for expert_id, loaded_expert in enumerate(loaded_experts, start=start):
                     success = param.weight_loader(
                         param=param,
@@ -1212,8 +1244,8 @@ class RoutedExperts(PluggableLayer):
             num_experts=moe_config.num_logical_experts + num_fused_shared_experts,
             num_redundant_experts=num_redundant_experts,
             routed_experts_prefix="",
-            lora_base_layer_prefix=self.lora_base_layer_prefix,
             include_fused=include_fused,
+            is_gated=moe_config.is_act_and_mul,
         )
 
     @staticmethod
@@ -1226,27 +1258,29 @@ class RoutedExperts(PluggableLayer):
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
     ) -> list[tuple[str, str, int, str]]:
-        """Build the expert mapping, detecting the LoRA `base_layer.` prefix by
-        scanning `model`'s parameters.
+        """Build the expert mapping.
 
         Legacy entry point for models that still hand-roll `load_weights`; the
-        `RoutedExperts` weight loader uses `get_expert_mapping` /
-        `build_expert_params_mapping` instead (which take the prefix directly).
+        `RoutedExperts` weight loader uses `get_expert_mapping` instead, which
+        matches plain checkpoint names whatever the LoRA wrapping.
         See `build_expert_params_mapping` for the returned tuple format.
         """
-        has_base_layer = any(".base_layer." in n for n, _ in model.named_parameters())
-        prefix = "base_layer." if has_base_layer else ""
-        # These loaders index ``params_dict[full_name]``, so both sides get it.
-        return RoutedExperts.build_expert_params_mapping(
+        mapping = RoutedExperts.build_expert_params_mapping(
             ckpt_gate_proj_name,
             ckpt_down_proj_name,
             ckpt_up_proj_name,
             num_experts,
             num_redundant_experts,
             routed_experts_prefix,
-            lora_base_layer_prefix=prefix,
-            lora_base_layer_prefix_on_param_name=prefix,
         )
+
+        # All MoE layers of a model share the same FSE and quantization setup.
+        routed_experts = next(
+            (m for m in model.modules() if isinstance(m, RoutedExperts)), None
+        )
+        if routed_experts is None or routed_experts.shared_expert_online_loader is None:
+            return mapping
+        return routed_experts.shared_expert_online_loader.redirect_mapping(mapping)
 
     @staticmethod
     def build_expert_params_mapping(
@@ -1256,9 +1290,8 @@ class RoutedExperts(PluggableLayer):
         num_experts: int,
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
-        lora_base_layer_prefix: str = "",
-        lora_base_layer_prefix_on_param_name: str = "",
         include_fused: bool = False,
+        is_gated: bool = True,
     ) -> list[tuple[str, str, int, str]]:
         """Create expert parameter mapping for weight loading with redundant experts.
 
@@ -1271,15 +1304,9 @@ class RoutedExperts(PluggableLayer):
             ckpt_up_proj_name: Name of up projection in checkpoint
             num_experts: Number of logical (non-redundant) experts
             num_redundant_experts: Number of redundant experts
-            lora_base_layer_prefix: LoRA `base_layer.` prefix for the
-                `weight_name` (checkpoint) side
-            lora_base_layer_prefix_on_param_name: same, for the `param_name`
-                side. Independent because `get_expert_mapping` resolves
-                `param_name` via `getattr` against this layer's bare
-                `w13_weight`/`w2_weight` (no prefix), while
-                `make_expert_params_mapping` indexes the model-wide
-                `params_dict` (prefix included).
             include_fused: Prepend the fused pre-fused-checkpoint entries
+            is_gated: Whether w13 holds gate and up (gated activation) or a
+                single up projection. Selects the fused checkpoint layout.
             routed_experts_prefix: Prefix of the routed experts submodule
 
         Returns:
@@ -1306,15 +1333,19 @@ class RoutedExperts(PluggableLayer):
         if routed_experts_prefix != "":
             routed_experts_prefix = f"{routed_experts_prefix}."
 
-        w13 = (
-            f"experts.{lora_base_layer_prefix_on_param_name}{routed_experts_prefix}w13_"
-        )
-        w2 = f"experts.{lora_base_layer_prefix_on_param_name}{routed_experts_prefix}w2_"
+        w13 = f"experts.{routed_experts_prefix}w13_"
+        w2 = f"experts.{routed_experts_prefix}w2_"
 
         fused_mapping = []
         if include_fused:
             gate_up = None
-            if ckpt_gate_proj_name == "gate_proj" and ckpt_up_proj_name == "up_proj":
+            w13_shards: tuple[str, ...] = ("w1", "w3")
+            if not is_gated:
+                # Non-gated: the stacked checkpoint tensor is the up projection
+                # itself, nothing to split into gate and up.
+                gate_up = ckpt_gate_proj_name
+                w13_shards = ("w1",)
+            elif ckpt_gate_proj_name == "gate_proj" and ckpt_up_proj_name == "up_proj":
                 gate_up = "gate_up_proj"
             elif ckpt_gate_proj_name == "w1" and ckpt_up_proj_name == "w3":
                 gate_up = "w13"
@@ -1328,17 +1359,20 @@ class RoutedExperts(PluggableLayer):
             if gate_up is not None:
                 fused_mapping = [
                     # (param_name, weight_name, expert_id, shard_id)
-                    (f"{w13}weight", f"experts.{gate_up}", 0, "w1"),
-                    (f"{w13}weight", f"experts.{gate_up}", 1, "w3"),
+                    # expert_id doubles as the chunk index when splitting w13.
+                    *(
+                        (f"{w13}weight", f"experts.{gate_up}", chunk, shard_id)
+                        for chunk, shard_id in enumerate(w13_shards)
+                    ),
                     (f"{w2}weight", f"experts.{ckpt_down_proj_name}", 0, "w2"),
                 ]
+            if gate_up is not None and is_gated:
+                # Per-expert gate_up_proj tensors; the non-gated equivalent is
+                # already covered by the per-expert mapping below.
                 fused_mapping.extend(
                     (
                         w13,
-                        (
-                            f"experts.{physical_to_logical_map[expert_id]}."
-                            f"{gate_up}.{lora_base_layer_prefix}"
-                        ),
+                        f"experts.{physical_to_logical_map[expert_id]}.{gate_up}.",
                         expert_id,
                         shard_id,
                     )
@@ -1350,7 +1384,7 @@ class RoutedExperts(PluggableLayer):
             # (param_name, weight_name, expert_id, shard_id)
             (
                 w13 if weight_name in [ckpt_gate_proj_name, ckpt_up_proj_name] else w2,
-                f"experts.{physical_to_logical_map[expert_id]}.{weight_name}.{lora_base_layer_prefix}",
+                f"experts.{physical_to_logical_map[expert_id]}.{weight_name}.",
                 expert_id,
                 shard_id,
             )
@@ -1404,7 +1438,21 @@ class RoutedExperts(PluggableLayer):
                 torch.transpose(p.data, 1, 2), requires_grad=False
             )
 
-        weights = list(self.named_parameters())
+        # Kernel views of the params: live ones only, under their runtime names
+        # (an aliased checkpoint name such as `w13_weight_packed` is reported as
+        # `w13_weight`, which the name filters below expect).
+        weights = [
+            (f"{prefix}.{name}" if prefix else name, p)
+            for prefix, module in self.named_modules()
+            for name, p in kernel_parameters(module).items()
+        ]
+
+        # EPLB must use shards when original weight storage has been released.
+        # Use explicit metadata: some tensor subclasses lack untyped_storage().
+        localized_freed = getattr(self, "localized_freed_full_weight_names", ())
+        if localized_freed:
+            weights = [(name, p) for name, p in weights if name not in localized_freed]
+
         weights = [(name, _maybe_make_contiguous(name, p)) for name, p in weights]
 
         # `w13_input_scale` and `w2_input_scale` are global per-tensor
@@ -1448,7 +1496,7 @@ class RoutedExperts(PluggableLayer):
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None" = None,
         shared_experts_input: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Execute routed experts using the quantization method's apply function.
 
         This is called by the runner after router selection (for modular kernels)
@@ -1463,7 +1511,7 @@ class RoutedExperts(PluggableLayer):
             shared_experts_input: Input for shared experts (if any)
 
         Returns:
-            Output tensor from routed experts.
+            Finalized routed states or a deferred-finalize output.
 
         """
         assert not self.quant_method.is_monolithic

@@ -6,7 +6,8 @@ https://github.com/qwopqwop200/GPTQ-for-LLaMa
 #include <cstdint>
 #include <cstdio>
 
-#include "../../torch_utils.h"
+#include "torch_utils.h"
+#include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/ops.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -1378,77 +1379,6 @@ void gemm_half_q_half_cuda(cublasHandle_t cublas_handle, const half* a,
   }
 }
 
-__global__ void shuffle_4bit_kernel(uint32_t* __restrict__ b_q_weight,
-                                    const int size_k, const int size_n) {
-  auto n = blockIdx.x * THREADS_X + threadIdx.x;
-  if (n >= size_n) return;
-  int k = 0;
-  uint32_t* b_ptr = b_q_weight + n;
-  while (k < size_k) {
-    shuffle_4bit_8(b_ptr, size_n);
-    b_ptr += 1 * size_n;
-    k += 8;
-  }
-}
-
-__global__ void shuffle_8bit_kernel(uint32_t* __restrict__ b_q_weight,
-                                    const int size_k, const int size_n) {
-  auto n = blockIdx.x * THREADS_X + threadIdx.x;
-  if (n >= size_n) return;
-  int k = 0;
-  uint32_t* b_ptr = b_q_weight + n;
-  while (k < size_k) {
-    shuffle_8bit_4(b_ptr, size_n);
-    b_ptr += 1 * size_n;
-    k += 4;
-  }
-}
-
-__global__ void shuffle_2bit_kernel(uint32_t* __restrict__ b_q_weight,
-                                    const int size_k, const int size_n) {
-  auto n = blockIdx.x * THREADS_X + threadIdx.x;
-  if (n >= size_n) return;
-  int k = 0;
-  uint32_t* b_ptr = b_q_weight + n;
-  while (k < size_k) {
-    shuffle_2bit_16(b_ptr, size_n);
-    b_ptr += 1 * size_n;
-    k += 16;
-  }
-}
-
-__global__ void shuffle_3bit_kernel(uint32_t* __restrict__ b_q_weight,
-                                    const int size_k, const int size_n) {
-  auto n = blockIdx.x * THREADS_X + threadIdx.x;
-  if (n >= size_n) return;
-  int k = 0;
-  uint32_t* b_ptr = b_q_weight + n;
-  while (k < size_k) {
-    shuffle_3bit_32(b_ptr, size_n);
-    b_ptr += 3 * size_n;
-    k += 32;
-  }
-}
-
-void shuffle_exllama_weight(uint32_t* q_weight, int height, int width,
-                            int bit) {
-  dim3 blockDim, gridDim;
-  blockDim.x = THREADS_X;
-  blockDim.y = 1;
-  gridDim.x = DIVIDE(width, THREADS_X);
-  gridDim.y = 1;
-  auto shuffle_kernel = shuffle_4bit_kernel;
-  if (bit == 2) {
-    shuffle_kernel = shuffle_2bit_kernel;
-  } else if (bit == 3) {
-    shuffle_kernel = shuffle_3bit_kernel;
-  } else if (bit == 8) {
-    shuffle_kernel = shuffle_8bit_kernel;
-  }
-  const cudaStream_t stream = get_current_cuda_stream();
-  shuffle_kernel<<<gridDim, blockDim, 0, stream>>>(q_weight, height, width);
-}
-
 }  // namespace gptq
 }  // namespace vllm
 
@@ -1485,10 +1415,13 @@ torch::stable::Tensor gptq_gemm(torch::stable::Tensor a,
   return c;
 }
 
-void gptq_shuffle(torch::stable::Tensor q_weight, int64_t bit) {
-  const torch::stable::accelerator::DeviceGuard device_guard(
-      q_weight.get_device_index());
-  vllm::gptq::shuffle_exllama_weight((uint32_t*)q_weight.data_ptr(),
-                                     q_weight.size(0) * 32 / bit,
-                                     q_weight.size(1), bit);
+STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
+  ops.def(
+      "gptq_gemm(Tensor a, Tensor b_q_weight, Tensor b_gptq_qzeros, "
+      "Tensor b_gptq_scales, bool use_exllama, bool use_v2_format, int bit) "
+      "-> Tensor");
+}
+
+STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
+  ops.impl("gptq_gemm", TORCH_BOX(&gptq_gemm));
 }

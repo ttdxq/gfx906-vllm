@@ -190,7 +190,8 @@ QWEN4_MODEL_DIR=/path/to/Qwen4-35B-A3B-GGUF
   --served-model-name qwen4-35b \
   --port 8000 \
   --max-model-len auto \
-  --reasoning-parser qwen3_5
+  --reasoning-parser qwen4 \
+  --tool-call-parser qwen4 --enable-auto-tool-choice
 ```
 
 默认单卡、MTP 关闭。`auto` 按启动时可用显存适配上下文，最终长度见日志。复现上述约 223K 容量时，另加 `--max-num-seqs 1`、下文的 MTP=2 和单图配置。
@@ -208,7 +209,8 @@ HIP_VISIBLE_DEVICES=0,1 ./.venv/bin/vllm-gfx906 serve \
   --port 8000 \
   --tensor-parallel-size 2 \
   --max-model-len auto \
-  --reasoning-parser qwen3_5
+  --reasoning-parser qwen4 \
+  --tool-call-parser qwen4 --enable-auto-tool-choice
 ```
 
 使用其他两张卡时修改设备编号。双张 16 GiB gfx906 也有 Qwen4 Q4_K_M、图片与 MTP=2 的社区实测，见性能报告。
@@ -324,7 +326,8 @@ print(message.content or "")
 ```bash
 ./.venv/bin/vllm-gfx906 serve \
   "$QWEN4_MODEL_DIR/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" \
-  --served-model-name qwen4-35b --port 8000 --reasoning-parser qwen3_5 \
+  --served-model-name qwen4-35b --port 8000 \
+  --reasoning-parser qwen4 --tool-call-parser qwen4 --enable-auto-tool-choice \
   --max-model-len 1048576 --max-num-seqs 1 \
   --kv-cache-dtype float16 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":2}' \

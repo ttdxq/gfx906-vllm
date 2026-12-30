@@ -36,6 +36,8 @@ class Gemma4GGUFAdapter(BaseGGUFWeightsAdapter):
             "token_embd.weight": f"{prefix}embed_tokens.weight",
             "output_norm.weight": f"{prefix}norm.weight",
         }
+        if not text_config.tie_word_embeddings:
+            weights_map["output.weight"] = "lm_head.weight"
         for layer_idx, layer_type in enumerate(text_config.layer_types):
             gguf_prefix = f"blk.{layer_idx}"
             hf_prefix = f"{prefix}layers.{layer_idx}"
@@ -65,9 +67,7 @@ class Gemma4GGUFAdapter(BaseGGUFWeightsAdapter):
                     f"{gguf_prefix}.ffn_gate.weight": (
                         f"{hf_prefix}.mlp.gate_proj.weight"
                     ),
-                    f"{gguf_prefix}.ffn_up.weight": (
-                        f"{hf_prefix}.mlp.up_proj.weight"
-                    ),
+                    f"{gguf_prefix}.ffn_up.weight": (f"{hf_prefix}.mlp.up_proj.weight"),
                     f"{gguf_prefix}.ffn_down.weight": (
                         f"{hf_prefix}.mlp.down_proj.weight"
                     ),
@@ -104,9 +104,7 @@ class Gemma4GGUFAdapter(BaseGGUFWeightsAdapter):
                     # Router input scale and per-expert output scale. The
                     # model folds these into its routing math; skipping them
                     # silently leaves both at their ones init.
-                    f"{gguf_prefix}.ffn_gate_inp.scale": (
-                        f"{hf_prefix}.router.scale"
-                    ),
+                    f"{gguf_prefix}.ffn_gate_inp.scale": (f"{hf_prefix}.router.scale"),
                     f"{gguf_prefix}.ffn_down_exps.scale": (
                         f"{hf_prefix}.router.per_expert_scale"
                     ),
@@ -188,9 +186,9 @@ class Gemma4GGUFAdapter(BaseGGUFWeightsAdapter):
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Split fused GGUF MoE gate_up expert tensors into gate/up pairs.
 
-        Gemma4 GGUF stores one ``ffn_gate_up_exps`` tensor per layer holding
+        Gemma4 GGUF stores one `ffn_gate_up_exps` tensor per layer holding
         both projections of every expert.  The GGUF reader exposes it as an
-        expert-major ``[experts, 2 * intermediate, packed]`` block-packed
+        expert-major `[experts, 2 * intermediate, packed]` block-packed
         array; the MoE weight loader expects separate gate_proj/up_proj
         shards, so re-emit each fused tensor as its two dim-1 halves (gate
         first, up second) under both shard names.
@@ -230,10 +228,7 @@ class Gemma4GGUFAdapter(BaseGGUFWeightsAdapter):
         # must be permuted to [out, kh, kw, channels] before flattening;
         # flattening the raw layout scrambles the patch pixels.
         for name, weight in weights:
-            if (
-                name.endswith("patch_embedder.input_proj.weight")
-                and weight.ndim == 4
-            ):
+            if name.endswith("patch_embedder.input_proj.weight") and weight.ndim == 4:
                 weight = weight.permute(0, 2, 3, 1).flatten(1)
             yield name, weight
 
@@ -274,9 +269,7 @@ class Gemma4MtpGGUFAdapter(BaseGGUFWeightsAdapter):
                     f"{gguf_prefix}.ffn_gate.weight": (
                         f"{hf_prefix}.mlp.gate_proj.weight"
                     ),
-                    f"{gguf_prefix}.ffn_up.weight": (
-                        f"{hf_prefix}.mlp.up_proj.weight"
-                    ),
+                    f"{gguf_prefix}.ffn_up.weight": (f"{hf_prefix}.mlp.up_proj.weight"),
                     f"{gguf_prefix}.ffn_down.weight": (
                         f"{hf_prefix}.mlp.down_proj.weight"
                     ),

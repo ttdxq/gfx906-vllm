@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,10 +12,6 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.abstract import (
     MambaBase,
-    get_kv_cache_checkpoint_alignment,
-)
-from vllm.model_executor.layers.mamba.checkpoint import (
-    compute_mamba_prefill_checkpoints,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
@@ -24,7 +21,6 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.mamba2_attn import (
-    Mamba2AttentionMetadata,
     Mamba2AttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.short_conv_attn import (
@@ -57,14 +53,20 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
     state_seq_lens: torch.Tensor | None = None
+    mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
     ) -> dict[str, Any]:
-        return {
-            "is_prefilling": self.is_prefilling[:num_reqs],
-            "mamba_state_seq_lens": self.state_seq_lens,
-        }
+        kwargs: dict[str, Any] = {"is_prefilling": self.is_prefilling[:num_reqs]}
+        if (
+            self.mamba_prefill_checkpoints is not None
+            and (ckpts := self.mamba_prefill_checkpoints.get(kv_cache_group_id))
+            is not None
+        ):
+            kwargs["mamba_prefill_checkpoints"] = ckpts
+        kwargs["mamba_state_seq_lens"] = self.state_seq_lens
+        return kwargs
 
     def get_extra_attn_kwargs(
         self, attn_metadata_builder: Any, num_reqs: int
@@ -110,9 +112,10 @@ class MambaHybridModelState(DefaultModelState):
         # the postprocess copy machinery, so the per-step src columns and the
         # running state_idx are kept GPU-resident.
         self.prefix_caching = self.cache_config.enable_prefix_caching
+        self.num_speculative_tokens = vllm_config.num_spec_tokens_for_verification
         self._mamba_num_accepted_tokens_batch = (
             torch.ones(self.max_num_reqs, dtype=torch.int32, device=self.device)
-            if self.prefix_caching and vllm_config.num_speculative_tokens > 0
+            if self.prefix_caching and self.num_speculative_tokens > 0
             else None
         )
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
@@ -168,32 +171,6 @@ class MambaHybridModelState(DefaultModelState):
             for layer in mamba_layers.values()
         )
 
-    def get_split_prefill_checkpoint(
-        self, start: int, end: int, cache_prefill_end: int
-    ) -> tuple[int, int] | None:
-        """Return the scheduler's logical checkpoint position and block column."""
-        if end < cache_prefill_end:
-            return None
-        checkpoint_alignment = get_kv_cache_checkpoint_alignment(self.vllm_config)
-        cache = self.cache_config
-        if (
-            checkpoint_alignment is None
-            or cache.hash_block_size is None
-            or cache.cache_hit_alignment_tokens is None
-        ):
-            return None
-        assert cache.mamba_block_size is not None
-        offsets, cols = compute_mamba_prefill_checkpoints(
-            [end],
-            [end - start],
-            cache.hash_block_size,
-            cache.mamba_block_size,
-            checkpoint_alignment,
-            cache.cache_hit_alignment_tokens,
-            self.vllm_config.num_hash_lookahead_tokens,
-        )
-        return (start + offsets[0], cols[0]) if offsets[0] else None
-
     def align_split_prefill_chunk_end(self, start: int, end: int) -> int:
         block_size = self.cache_config.block_size
         assert block_size is not None
@@ -205,7 +182,7 @@ class MambaHybridModelState(DefaultModelState):
         return aligned_end if aligned_end > start else end
 
     def save_split_prefill_checkpoint(
-        self, input_batch: InputBatch, checkpoint_col: int
+        self, input_batch: InputBatch, checkpoint_blocks: dict[int, int]
     ) -> None:
         assert self._mamba_ctx is not None
         self._mamba_ctx.run_fused_precopy(
@@ -214,7 +191,14 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_state_idx_gpu,
             self._mamba_src_off_gpu,
             input_batch.idx_mapping,
-            checkpoint_col=checkpoint_col,
+            checkpoint_blocks=async_tensor_h2d(
+                [
+                    checkpoint_blocks.get(gid, 0)
+                    for gid in self._mamba_ctx.mamba_group_ids
+                ],
+                dtype=torch.int32,
+                device=self.device,
+            ),
         )
 
     def initialize_kv_cache(
@@ -359,7 +343,7 @@ class MambaHybridModelState(DefaultModelState):
         # compute them during actual (non-capture) forward execution.
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
-        if not for_capture and self.vllm_config.num_speculative_tokens > 0:
+        if not for_capture and self.num_speculative_tokens > 0:
             accepted_batch = self._mamba_num_accepted_tokens_batch
             if accepted_batch is None:
                 num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
@@ -383,10 +367,7 @@ class MambaHybridModelState(DefaultModelState):
             is_decode = (
                 ~is_prefilling_np
                 & (input_batch.num_scheduled_tokens > 0)
-                & (
-                    input_batch.num_scheduled_tokens
-                    <= self.vllm_config.num_speculative_tokens + 1
-                )
+                & (input_batch.num_scheduled_tokens <= self.num_speculative_tokens + 1)
             )
             num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
                 is_decode, num_draft_tokens_per_req, -1
@@ -429,6 +410,7 @@ class MambaHybridModelState(DefaultModelState):
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             state_seq_lens=state_seq_lens,
+            mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
@@ -448,23 +430,20 @@ class MambaHybridModelState(DefaultModelState):
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
+            pcp_partitioned=input_batch.pcp is not None,
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None
-            mamba_metadata = next(
-                (
-                    metadata
-                    for metadata in attn_metadata.values()
-                    if isinstance(metadata, Mamba2AttentionMetadata)
-                ),
-                None,
-            )
+            ctx = self._mamba_ctx
+            replayssm = None if ctx is None else ctx.replayssm
             # Autotune dummy runs and draft capture can omit Mamba metadata.
-            if mamba_metadata is not None:
+            replayssm_prefilling = (
+                None
+                if replayssm is None
+                else replayssm.prefilling_rows(attn_metadata, num_reqs)
+            )
+            if replayssm_prefilling is not None:
                 self._replayssm_query_start_loc = input_batch.query_start_loc
-                replayssm_prefilling = (
-                    torch.arange(num_reqs, device="cpu") >= mamba_metadata.num_decodes
-                )
                 async_tensor_h2d(
                     replayssm_prefilling, out=self._is_prefilling_gpu[:num_reqs]
                 )

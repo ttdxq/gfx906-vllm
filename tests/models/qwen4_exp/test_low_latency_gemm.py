@@ -232,24 +232,25 @@ def test_hc_decode_projection_boundaries(dist_init, monkeypatch, tokens, rank, c
 
 
 @pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 GGUF prefill")
+@pytest.mark.parametrize("tokens", [256, 16128])
 @torch.inference_mode()
-def test_hc_prefill_reuses_mtp_buffer_only_during_target(default_vllm_config):
+def test_hc_prefill_reuses_mtp_buffer_only_during_target(default_vllm_config, tokens):
     from types import SimpleNamespace
 
     from vllm.forward_context import get_forward_context, set_forward_context
     from vllm.models.qwen4_exp.amd.hyperconnection import _hc_decode_mix
-    from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM, Qwen4ExpModel
 
     torch.manual_seed(71)
 
     def rand(*shape):
         return torch.randn(*shape, device="cuda", dtype=torch.float16) * 0.01
 
-    residual = rand(256, 8192)
+    residual = rand(tokens, 8192)
     args = (
         residual,
-        rand(256, 2048),
-        rand(256, 4),
+        rand(tokens, 2048),
+        rand(tokens, 4),
         rand(8192),
         rand(272, 8192),
         rand(8192, 256),
@@ -261,6 +262,8 @@ def test_hc_prefill_reuses_mtp_buffer_only_during_target(default_vllm_config):
     workspace = torch.full_like(residual, torch.nan)
 
     class Backbone:
+        mono_forward = Qwen4ExpModel.mono_forward
+        mono = None
         _mtp_hidden_buffer = workspace
 
         def __call__(self, *inputs):
@@ -276,7 +279,7 @@ def test_hc_prefill_reuses_mtp_buffer_only_during_target(default_vllm_config):
         vllm_config=default_vllm_config,
     )
     with set_forward_context(None, default_vllm_config):
-        output = Qwen4ExpForCausalLM.forward(model, None, torch.arange(256))
+        output = Qwen4ExpForCausalLM.forward(model, None, torch.arange(tokens))
         assert "qwen4_hc_gate" not in get_forward_context().additional_kwargs
         torch.testing.assert_close(output, expected[1], atol=0, rtol=0)
         torch.testing.assert_close(workspace, expected[0], atol=0, rtol=0)
@@ -398,6 +401,16 @@ def test_gguf_f16_gdn_out_proj_gemv_matches_mm(tokens: int, rows: int, cols: int
     assert not used_gemv
 
 
+@pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 GGUF prefill")
+@torch.inference_mode()
+def test_gguf_tp_gdn_prefill_preserves_dense_projection():
+    torch.manual_seed(7319)
+    x = torch.randn(4032, 2048, device="cuda", dtype=torch.float16)
+    weight = torch.randn(2048, 2048, device="cuda", dtype=x.dtype) * 0.01
+    actual = _fused_mul_mat_gguf(x, weight, WeightType.F16)
+    torch.testing.assert_close(actual, x @ weight.T, atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 wave64 dot2")
 @torch.inference_mode()
 def test_planar_gdn_q8_preserves_fp16_projection(default_vllm_config):
@@ -504,7 +517,20 @@ def test_gguf_f16_gdn_out_proj_preserves_compiled_boundary(
 
 @pytest.mark.parametrize(
     "tokens,rows",
-    [(9, 32), (16, 512), (32, 1024), (48, 1024), (49, 1024), (64, 512), (65, 32)],
+    [
+        (9, 16),
+        (12, 16),
+        (24, 16),
+        (64, 16),
+        (65, 16),
+        (9, 32),
+        (16, 512),
+        (32, 1024),
+        (48, 1024),
+        (49, 1024),
+        (64, 512),
+        (65, 32),
+    ],
 )
 @torch.inference_mode()
 def test_short_prefill_q8_matches_mmq(tokens: int, rows: int):
@@ -523,7 +549,7 @@ def test_short_prefill_q8_matches_mmq(tokens: int, rows: int):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("tokens", [9, 16, 32, 36, 37, 64, 65])
+@pytest.mark.parametrize("tokens", [9, 12, 16, 18, 32, 36, 37, 64, 65])
 @torch.inference_mode()
 def test_short_prefill_projection_matches_fp32(tokens: int):
     from vllm.model_executor.layers import utils
@@ -542,6 +568,54 @@ def test_short_prefill_projection_matches_fp32(tokens: int):
         if on_gfx906() and tokens <= (64 if rows == 272 else 36):
             reference = torch.cat([_hc_gemv(part, w) for part in x.split(8)])
         torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "tokens,rows",
+    [(n, m) for n in (9, 16, 18, 24, 48, 64) for m in (1, 256)] + [(1152, 1)],
+)
+@torch.inference_mode()
+def test_gfx906_batched_expert_gates(tokens, rows):
+    from vllm.model_executor.layers import utils
+
+    torch.manual_seed(7319)
+    x = torch.randn(tokens, 2056, device="cuda", dtype=torch.float16)[:, :2048]
+    w = torch.randn(rows, 2048, device="cuda", dtype=x.dtype) * 0.01
+    with patch.object(utils, "_small_m_gemv", wraps=utils._small_m_gemv) as gemv:
+        actual = utils.rocm_unquantized_gemm_impl(x, w)
+    assert gemv.called == (on_gfx906() and tokens <= 64)
+    expected = torch.nn.functional.linear(x.cpu().float(), w.cpu().float()).to(x)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-3)
+    if on_gfx906() and tokens <= 64:
+        reference = torch.cat([_hc_gemv(part, w) for part in x.split(8)])
+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not on_gfx906(), reason="Requires gfx906 HC projections")
+@pytest.mark.parametrize("tokens", [9, 12, 24, 36])
+@torch.inference_mode()
+def test_hc_batched_verification_preserves_mix(tokens):
+    from vllm.models.qwen4_exp.amd import hyperconnection as hc
+
+    torch.manual_seed(71)
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.float16) * 0.01
+
+    args = (
+        rand(tokens, 8192),
+        rand(tokens, 2048),
+        rand(tokens, 4),
+        rand(8192),
+        rand(272, 8192),
+        rand(8192, 256),
+        1e-6,
+        4,
+        False,
+    )
+    with patch.object(hc, "on_gfx906", return_value=False):
+        reference = hc._hc_decode_mix(*args)
+    torch.testing.assert_close(hc._hc_decode_mix(*args), reference, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("tokens", [2, 3, 4, 5, 8, 9])

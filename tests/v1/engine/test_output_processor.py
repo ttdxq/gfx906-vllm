@@ -785,7 +785,9 @@ def test_logprobs_processor(
             break
 
         # Step the logprobs processor.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         requests_to_abort = processed_outputs.reqs_to_abort
         assert len(requests_to_abort) == 0
@@ -973,7 +975,9 @@ def test_stop_token(
             break
 
         # Step the Detokenizer.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         assert len(request_outputs) == 1
         # Stop token does not rely on abort
@@ -1083,7 +1087,9 @@ def test_stop_string(
             break
 
         # Step the Detokenizer.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         requests_to_abort = processed_outputs.reqs_to_abort
         for request_output in request_outputs:
@@ -1843,6 +1849,58 @@ def test_streaming_input_stop_is_chunk_boundary():
     req_state = processor.request_states["stream-req"]
     assert req_state.prompt_token_ids is not None
     assert req_state.prompt_token_ids[-2:] == [7, 8]
+
+
+def test_streaming_input_dropped_chunk_restores_prompt():
+    """A dropped chunk must not count toward the next turn's prefill."""
+    processor = OutputProcessor(None, collect_stats=False)
+    request_id = "stream-req"
+    queue = _add_streaming_request_with_queued_chunk(processor, request_id)
+    processor.add_request(_make_streaming_input_request(request_id, [11]), None)
+
+    def finish_turn(token_ids: list[int]) -> RequestOutput:
+        processor.process_outputs(
+            [EngineCoreOutput(request_id, token_ids, finish_reason=FinishReason.LENGTH)]
+        )
+        output = queue.get_nowait()
+        assert isinstance(output, RequestOutput)
+        return output
+
+    first = finish_turn([4, 5])
+    assert processor.get_num_queued_tokens() == 6
+
+    dropped = finish_turn([])
+    assert dropped.prompt_token_ids == first.prompt_token_ids
+    assert processor.get_num_queued_tokens() == 5
+
+    assert finish_turn([12]).prompt_token_ids == [1, 2, 3, 4, 11]
+
+
+def test_streaming_input_prompt_keeps_prior_output_tokens():
+    """Each turn's prompt includes all but the last output token of the prior
+    turns, without changing the prompt of already emitted outputs."""
+    processor = OutputProcessor(None, collect_stats=False)
+    queue = _add_streaming_request_with_queued_chunk(processor, "stream-req")
+    processor.add_request(_make_streaming_input_request("stream-req", [11]), None)
+
+    outputs = []
+    for new_token_ids in ([4, 5], [9, 10], [12]):
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="stream-req",
+                    new_token_ids=new_token_ids,
+                    finish_reason=FinishReason.STOP,
+                )
+            ]
+        )
+        outputs.append(queue.get_nowait())
+
+    assert [output.prompt_token_ids for output in outputs] == [
+        [1, 2, 3],
+        [1, 2, 3, 4, 7, 8],
+        [1, 2, 3, 4, 7, 8, 9, 11],
+    ]
 
 
 @pytest.mark.parametrize("finish_reason", [FinishReason.ABORT, FinishReason.ERROR])

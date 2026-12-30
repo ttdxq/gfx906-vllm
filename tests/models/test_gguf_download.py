@@ -170,37 +170,39 @@ class TestGGUFModelLoader:
         assert result == "/path/to/model.gguf"
         mock_isfile.assert_called_once_with("/path/to/model.gguf")
 
-    @patch("vllm.model_executor.model_loader.gguf_loader.hf_hub_download")
-    @patch("os.path.isfile", return_value=False)
-    def test_prepare_weights_https_url(self, mock_isfile, mock_hf_download):
+    @patch("vllm.connections.global_http_connection.download_file")
+    def test_prepare_weights_https_url(self, mock_download, local_qwen3_config):
         """Test _prepare_weights with HTTPS URL."""
         load_config = LoadConfig(load_format="gguf")
         loader = GGUFModelLoader(load_config)
 
-        mock_hf_download.return_value = "/downloaded/model.gguf"
-
-        # Create a simple mock ModelConfig with only the model attribute
-        model_config = MagicMock()
-        model_config.model = "https://huggingface.co/model.gguf"
-
-        result = loader._prepare_weights(model_config)
-        assert result == "/downloaded/model.gguf"
-        mock_hf_download.assert_called_once_with(
-            url="https://huggingface.co/model.gguf"
+        url = "https://huggingface.co/model.gguf"
+        model_config = ModelConfig(
+            model=url,
+            hf_config_path=local_qwen3_config,
+            tokenizer=local_qwen3_config,
+            skip_tokenizer_init=True,
         )
+        mock_download.side_effect = lambda url, path, **kw: path.write_bytes(b"GGUF")
+        result = loader._prepare_weights(model_config)
+        assert Path(result).read_bytes() == b"GGUF"
+        assert loader._prepare_weights(model_config) == result
+        mock_download.assert_called_once_with(url, Path(result), chunk_size=1024 * 1024)
 
-    @patch("vllm.model_executor.model_loader.gguf_loader.hf_hub_download")
-    @patch("os.path.isfile", return_value=False)
-    def test_prepare_weights_repo_filename(self, mock_isfile, mock_hf_download):
+    @patch("vllm.model_executor.model_loader.gguf_loader.hf_api")
+    def test_prepare_weights_repo_filename(self, mock_api, local_qwen3_config):
         """Test _prepare_weights with repo_id/filename.gguf format."""
         load_config = LoadConfig(load_format="gguf")
         loader = GGUFModelLoader(load_config)
 
+        mock_hf_download = mock_api.return_value.hf_hub_download
         mock_hf_download.return_value = "/downloaded/model.gguf"
-
-        # Create a simple mock ModelConfig with only the model attribute
-        model_config = MagicMock()
-        model_config.model = "unsloth/Qwen3-0.6B-GGUF/model.gguf"
+        model_config = ModelConfig(
+            model="unsloth/Qwen3-0.6B-GGUF/model.gguf",
+            hf_config_path=local_qwen3_config,
+            tokenizer=local_qwen3_config,
+            skip_tokenizer_init=True,
+        )
 
         result = loader._prepare_weights(model_config)
         assert result == "/downloaded/model.gguf"
@@ -291,6 +293,7 @@ class TestGGUFModelLoader:
         model_config = ModelConfig(
             model="vllm-project/gguf-test:IQ1_S",
             hf_config_path=local_qwen3_config,
+            revision="test-revision",
             tokenizer=local_qwen3_config,
             tokenizer_mode="skip",
         )
@@ -301,7 +304,7 @@ class TestGGUFModelLoader:
             "vllm-project/gguf-test",
             "IQ1_S",
             cache_dir=None,
-            revision=None,
+            revision="test-revision",
             ignore_patterns=["original/**/*"],
         )
 

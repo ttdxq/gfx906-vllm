@@ -747,6 +747,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
         num_reqs=1,
         idx_mapping=torch.tensor([1], dtype=torch.int32, device=device),
         query_start_loc=query_start,
+        logical_prefill_end=None,
     )
     model_state.preprocess_state(batch, (batch_table,), kv_config, computed_gpu)
     moved = previous_column >= 0 and previous_column != destination_column
@@ -994,6 +995,7 @@ def test_replayssm_resumed_prefill_resets_history_before_decode(
     num_spec, enable_prefix_caching
 ):
     """A resumed prefill replaces the SSM state, so decode must ignore old rings."""
+    from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
     from vllm.v1.worker.replayssm_utils import (
         ReplaySSMModelContext,
         _postprocess_replayssm_kernel,
@@ -1011,15 +1013,16 @@ def test_replayssm_resumed_prefill_resets_history_before_decode(
     trackers = torch.tensor([[7, 3]] * 3, dtype=torch.int32, device=device)
     cache = (state, x_ring, B_ring, dt_ring, trackers)
     original_cache = tuple(tensor.clone() for tensor in cache)
-    mixer = SimpleNamespace(
-        kv_cache=[torch.empty(3, 1, device=device), *cache],
-        A=-torch.ones(heads, device=device),
-        use_flashinfer_replayssm=False,
-        prefix="mixer",
-        replayssm_buffer_len=16,
-        mamba_config=MambaConfig(),
-        cache_config=SimpleNamespace(enable_prefix_caching=enable_prefix_caching),
-    )
+    mixer = MambaMixer2.__new__(MambaMixer2)
+    torch.nn.Module.__init__(mixer)
+    mixer.kv_cache = (torch.empty(3, 1, device=device), *cache)
+    mixer.A = -torch.ones(heads, device=device)
+    mixer.use_flashinfer_replayssm = False
+    mixer.ssm_state_quantized = False
+    mixer.prefix = "mixer"
+    mixer.replayssm_buffer_len = 16
+    mixer.mamba_config = MambaConfig()
+    mixer.cache_config = SimpleNamespace(enable_prefix_caching=enable_prefix_caching)
     spec = MambaSpec(
         block_size=128,
         shapes=tuple(tensor.shape[1:] for tensor in mixer.kv_cache),

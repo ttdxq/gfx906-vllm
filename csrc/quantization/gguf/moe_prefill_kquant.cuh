@@ -132,6 +132,7 @@ __global__ __launch_bounds__(512, 2) void moe_kquant_prefill(
       static_cast<size_t>(expert) * args.expert_stride);
   const auto* acts = static_cast<const block_q8_1*>(args.quant_x);
   const int blocks = args.cols / QK_K;
+  const int activation_stride = args.padded_cols / QK8_1;
   const int base = blockIdx.x * 128;
   const int tid = threadIdx.x;
   // One wave covers 32x16 or 8x128 outputs. Each lane owns four tokens.
@@ -155,7 +156,7 @@ __global__ __launch_bounds__(512, 2) void moe_kquant_prefill(
   for (int block = 0; block < blocks; ++block) {
     if (tid < Tokens * 8) {
       const int index = min(ids[tid / 8] / args.top_k, args.tokens - 1);
-      const auto& a = acts[(index * blocks + block) * 8 + tid % 8];
+      const auto& a = acts[index * activation_stride + block * 8 + tid % 8];
 #pragma unroll
       for (int part = 0; part < 2; ++part) {
         __builtin_memcpy(&x.values.word(tid % 8, tid / 8, part),
